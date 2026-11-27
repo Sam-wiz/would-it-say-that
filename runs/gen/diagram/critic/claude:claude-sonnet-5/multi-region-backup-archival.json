@@ -1,0 +1,343 @@
+{
+ "system": "multi-region-backup-archival",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "On-Premises Compromise Backed Up as the 'Good' State",
+   "components": [
+    "On-Premises Servers",
+    "Storage Gateway",
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket"
+   ],
+   "description": "If malware or ransomware compromises on-prem servers, the Storage Gateway faithfully uploads the already-encrypted/backdoored files into Primary S3 and CRR propagates them to Secondary S3, meaning both 'backup' copies become reinfection vectors rather than clean recovery points. This defeats the core purpose of the architecture since neither region holds a verified-clean recovery point.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Restore-Time Reinfection (No Integrity/Malware Gate on Restore Path)",
+   "components": [
+    "Primary S3 Bucket",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table",
+    "Cloud Resources (EC2)"
+   ],
+   "description": "There is no checksum validation, malware scanning, or sandboxed restore step between backup storage (S3/Aurora/DynamoDB) and the production restore path, so responders recovering from a ransomware event using AWS Backup recovery points unknowingly restore the same compromised data/webshells into rebuilt EC2 instances or Aurora clusters. This turns disaster recovery into a reinfection loop.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Storage Gateway Credential/Activation Key Compromise",
+   "components": [
+    "Storage Gateway",
+    "On-Premises Servers",
+    "Primary S3 Bucket"
+   ],
+   "description": "An attacker who steals the Storage Gateway's activation key or underlying IAM role can impersonate the gateway to AWS, inject malicious backup objects directly into Primary S3, or read in-flight backup data. This also gives a pivot from the on-prem network into the AWS backup trust boundary.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Storage Gateway Local Cache Plaintext Exposure",
+   "components": [
+    "Storage Gateway"
+   ],
+   "description": "The Storage Gateway VM maintains a local disk cache of backup data prior to upload to Primary S3; if this cache is not encrypted at rest and an attacker compromises the on-prem hypervisor or VM disk, they can read full backup contents (databases, file shares) without ever touching AWS APIs or credentials. This is an on-prem data exposure path entirely outside AWS-side controls like SSE-KMS.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated NFS/SMB/iSCSI Access to Storage Gateway",
+   "components": [
+    "Storage Gateway",
+    "On-Premises Servers"
+   ],
+   "description": "The file/volume gateway exposes NFS, SMB, or iSCSI shares to on-prem servers; if these interfaces lack authentication or network segmentation (flat VLAN), any compromised host on the local network can write arbitrary or malicious data directly into the backup stream without ever compromising the gateway's AWS credentials. This poisons Primary S3 and its downstream CRR copy from an untrusted internal host.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Ransomware-Style Deletion of Backups (No Object Lock/Vault Lock)",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket",
+    "AWS Backup"
+   ],
+   "description": "Without S3 Object Lock (WORM) or AWS Backup Vault Lock enabled, an attacker with stolen write/delete credentials can purge recovery points and backup objects in Primary S3/AWS Backup, and because secondary-region deletes aren't blocked by replication semantics, both the primary and DR copies can be destroyed in a single campaign. This eliminates the entire disaster-recovery safety net the architecture is meant to provide.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "AWS Backup Resource-Selection Scope Manipulation",
+   "components": [
+    "AWS Backup",
+    "Cloud Resources (EC2)",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table"
+   ],
+   "description": "An attacker with backup:PutBackupSelection/iam:PassRole access can quietly edit the tag-based resource selection so that critical EC2 instances, the Aurora cluster, or the DynamoDB table are excluded from future AWS Backup jobs. Unlike deleting existing recovery points, this creates a silent, forward-looking coverage gap that isn't noticed until a restore is actually needed.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Compromise of AWS Backup Service Role for Mass Exfiltration",
+   "components": [
+    "AWS Backup",
+    "Cloud Resources (EC2)",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table"
+   ],
+   "description": "The AWS Backup service role holds broad snapshot/read permissions across EC2, Aurora, and DynamoDB; an attacker who hijacks it (e.g., via a vulnerable automation Lambda) can trigger unauthorized backup jobs and copy the resulting recovery points/snapshots to an attacker-controlled destination. This yields full-fidelity copies of production databases and instances outside the organization's control.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Aurora Global Database Forced Failover/Promotion Abuse",
+   "components": [
+    "Aurora Primary Cluster",
+    "Aurora Secondary Cluster"
+   ],
+   "description": "An attacker holding rds:FailoverGlobalCluster or rds:RemoveFromGlobalCluster permissions can forcibly promote the Aurora Secondary Cluster to a standalone writer, causing split-brain writes between regions or redirecting application traffic to a region the attacker has pre-staged weaker controls in. This is a direct abuse of the Global Database's intended DR mechanism to cause data divergence or redirect trust.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-Region Replication Tampering/Propagated Corruption",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket"
+   ],
+   "description": "An attacker with write access to Primary S3 can inject corrupted or malicious backup objects that CRR automatically propagates to Secondary S3, silently poisoning the DR copy at the same time as the primary. Because replication is one-directional and automatic, there is no independent validation gate in the secondary region to catch the tampering.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Replication-Lag Anti-Forensics / Stale-Read Window",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket"
+   ],
+   "description": "Because S3 CRR is asynchronous, an attacker who tampers with or deletes evidence in Primary S3 immediately after an intrusion can do so before the change propagates, erasing traces in both regions before responders using the secondary bucket notice. Conversely, during an active incident responders relying on Secondary S3 may unknowingly work from stale, pre-compromise or inconsistent data, masking the true blast radius.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lifecycle Policy Manipulation for Stealth Deletion",
+   "components": [
+    "Primary S3 Bucket"
+   ],
+   "description": "An attacker with s3:PutLifecycleConfiguration can shorten the documented tiering policy (IA at 30 days, Glacier at 90 days, delete at 1 year) so that backups expire and are deleted far sooner than intended. Because the deletion executes as routine, policy-driven lifecycle behavior, it blends in with expected S3 activity and evades anomaly-based deletion alerts.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Glacier Expedited-Retrieval Economic/Availability DoS",
+   "components": [
+    "Primary S3 Bucket"
+   ],
+   "description": "Objects transitioned to Glacier after 90 days per the lifecycle policy can be mass-retrieved via s3:RestoreObject; an attacker with that permission can trigger large volumes of 'Expedited' retrievals to drive up retrieval costs or exhaust Glacier expedited-retrieval capacity. This leaves no expedited capacity available during a genuine disaster-recovery event, degrading actual RTO when it matters most.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Secondary Region Treated as Lower-Trust Boundary (Security Drift)",
+   "components": [
+    "Secondary S3 Bucket",
+    "Aurora Secondary Cluster",
+    "DynamoDB Replica Table"
+   ],
+   "description": "Bucket policies, SSE-KMS key policies, GuardDuty/CloudTrail coverage, and monitoring commonly drift or are never configured to parity in us-east-1 since operational focus stays on the primary region. An attacker who recognizes this asymmetry can target the secondary region directly to read the same replicated production data (Aurora reads, DynamoDB replica reads, S3 objects) with far less chance of detection.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unencrypted Backup Transfer from On-Prem to S3",
+   "components": [
+    "On-Premises Servers",
+    "Storage Gateway",
+    "Primary S3 Bucket"
+   ],
+   "description": "If the on-prem-to-gateway and gateway-to-S3 paths don't enforce TLS/VPN, a man-in-the-middle attacker on the corporate network or upstream ISP link can intercept backup payloads containing database dumps, credentials, or configs in transit before they ever reach Primary S3. This is distinct from the S3-side encryption-at-rest controls and bypasses them entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Storage Gateway Resource Exhaustion DoS",
+   "components": [
+    "Storage Gateway",
+    "On-Premises Servers"
+   ],
+   "description": "An attacker with on-prem network access can flood the Storage Gateway with bogus write traffic or saturate its local cache/disk, causing legitimate backup jobs from on-prem servers to fail or stall. The result is missed recovery points that silently widen the actual RPO beyond what the business believes it has, discovered only during a real recovery attempt.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Baseline Cloud Hygiene Gaps (IAM, S3 Policy, KMS, Logging, MFA)",
+   "components": [
+    "AWS Backup",
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket",
+    "Aurora",
+    "DynamoDB"
+   ],
+   "description": "Standard but critical misconfiguration risks apply across this stack: overly broad IAM roles for AWS Backup/CRR/Global Database enabling cross-resource elevation of privilege; missing S3 Block Public Access exposing backup archives; permissive or missing region-specific KMS key policies allowing decrypt or key-deletion DoS; absent CloudTrail data events/S3 access logging enabling repudiation of tampering; lack of MFA-delete/Backup Vault Lock allowing bulk vault destruction; and backup metadata/tags leaking infrastructure details for recon. These should be tracked as a consolidated hardening checklist rather than individual novel threats, but any one gap can undermine the backup-specific protections above.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering",
+    "Repudiation",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "{\"threats\": [{\"name\": \"Storage Gateway Credential/Activation Key Compromise\", \"components\": [\"Storage Gateway\", \"On-Premises Servers\", \"Primary S3 Bucket\"], \"description\": \"An attacker who compromises the on-prem Storage Gateway appliance or steals its activation key/IAM credentials can impersonate the gateway to AWS, read or tamper with backup data in transit, or inject malicious backup payloads into Primary S3. This also opens a pivot path from on-prem network compromise into the AWS backup environment.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"IAM Privilege Escalation via Overly Permissive Backup/Replication Roles\", \"components\": [\"AWS Backup\", \"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"Aurora\", \"DynamoDB\"], \"description\": \"AWS Backup, S3 CRR, Aurora Global Database, and DynamoDB Global Tables all rely on IAM service roles with broad cross-resource/cross-region permissions. If an attacker compromises a CI/CD pipeline, EC2 instance profile, or admin credential, these roles can be abused to exfiltrate or destroy backups across both regions, effectively gaining elevation of privilege over the entire backup estate.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Ransomware-Style Deletion of Backups (No Object Lock/Immutability)\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"AWS Backup\"], \"description\": \"Without S3 Object Lock (WORM) or AWS Backup Vault Lock enabled, an attacker with write/delete permissions (stolen credentials, compromised EC2 role) can delete or overwrite primary backups, and because deletes/lifecycle changes can replicate or be triggered independently in the secondary region, both copies could be destroyed, defeating the entire disaster-recovery purpose.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Cross-Region Replication Tampering or Hijacking\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\"], \"description\": \"An attacker who gains write access to the primary bucket can inject malicious or corrupted backup objects that get automatically propagated via CRR to the secondary bucket, silently corrupting the DR copy as well. If replication role permissions are misconfigured, an attacker could also redirect or read replicated data from the secondary bucket in a different trust boundary.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Unencrypted or Weakly Encrypted Data in Transit (On-Prem to Storage Gateway to S3)\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\", \"Primary S3 Bucket\"], \"description\": \"Backup data transfer from on-prem servers to the Storage Gateway and onward to S3 may traverse network paths without enforced TLS or VPN, allowing a man-in-the-middle attacker on the corporate network or ISP link to intercept sensitive backup data (databases, configs, credentials) in transit.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"S3 Bucket Policy Misconfiguration Leading to Public Exposure\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\"], \"description\": \"A misconfigured bucket policy, ACL, or missing Block Public Access setting on either the primary or replication-target bucket could expose full backup archives (potentially containing PII, credentials, or database dumps) to the internet, as has happened in numerous real-world S3 breaches.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Weak or Absent KMS Key Policies for Backup Encryption\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"AWS Backup\", \"Aurora\", \"DynamoDB\"], \"description\": \"If SSE-KMS keys used for S3, Aurora, and DynamoDB backups have overly permissive key policies or lack region-specific CMKs for the secondary region, an attacker who compromises any IAM principal with kms:Decrypt rights can decrypt backups across both regions, or a key deletion/disablement could render all backups permanently unrecoverable.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Compromise of AWS Backup Service Role Enabling Mass Exfiltration\", \"components\": [\"AWS Backup\", \"Cloud Resources (EC2)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"], \"description\": \"The AWS Backup service role has broad read/snapshot permissions across EC2, Aurora, and DynamoDB. An attacker who hijacks this role (e.g., via a vulnerable automation Lambda or over-permissioned user) could initiate unauthorized backup jobs, copy snapshots to an attacker-controlled account, or restore sensitive data outside the organization's control.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Aurora Global Database Replication Abuse for Data Exfiltration\", \"components\": [\"Aurora Primary Cluster\", \"Aurora Secondary Cluster\"], \"description\": \"An attacker with access to the secondary region (which may have weaker monitoring/controls than the heavily-watched primary) can read replicated production data from the Aurora Secondary Cluster, exploiting the common assumption that DR regions receive the same security scrutiny as primary regions.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"DynamoDB Global Table Write Conflicts / Malicious Writes Propagation\", \"components\": [\"DynamoDB Primary Table\", \"DynamoDB Replica Table\"], \"description\": \"Because Global Tables use multi-region active-active replication, an attacker who gains write access to either the primary or replica table can inject malicious items that propagate to the other region, and last-writer-wins conflict resolution could be exploited to silently overwrite legitimate data in both regions.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Lack of Logging/Monitoring Enabling Undetected Backup Tampering (Repudiation)\", \"components\": [\"Primary S3 Bucket\", \"AWS Backup\", \"Aurora\", \"DynamoDB\"], \"description\": \"If S3 server access logging, CloudTrail data events, and AWS Backup audit manager are not enabled, an insider or external attacker could delete, tamper with, or exfiltrate backups and restore jobs without leaving an attributable trail, allowing them to deny responsibility and delaying incident detection.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}, {\"name\": \"Lifecycle Policy Manipulation to Trigger Premature Data Deletion\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"An attacker with s3:PutLifecycleConfiguration permission could modify the lifecycle policy (transition to IA/Glacier/delete after 1 year) to drastically shorten retention, causing automated, policy-driven deletion of backups that appears as normal lifecycle behavior rather than an attack, achieving stealthy denial of service against recovery capability.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"On-Premises Server Compromise Leading to Poisoned Backup Source\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\"], \"description\": \"If an on-prem server is compromised (malware, ransomware), the Storage Gateway will faithfully back up the already-compromised/encrypted data into Primary S3 and replicate it to the secondary region, meaning the 'backup' itself becomes a vector for persisting the compromise and a ransomware encryption event could be backed up as the new 'good' state.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Denial of Service via Storage Gateway Resource Exhaustion\", \"components\": [\"Storage Gateway\", \"On-Premises Servers\"], \"description\": \"An attacker with network access to the on-prem environment could flood the Storage Gateway with bogus backup traffic or exploit its local cache/disk limits, causing backup jobs to fail or stall, resulting in missed recovery points and widening the actual RPO beyond business requirements.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Cross-Account/Cross-Region Snapshot Sharing Misconfiguration\", \"components\": [\"AWS Backup\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"], \"description\": \"Misconfigured backup vault access policies or snapshot sharing settings could allow an unintended external AWS account to access or copy Aurora/DynamoDB backup snapshots, leading to large-scale data exfiltration outside the organization's AWS boundary.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Insufficient MFA/Access Controls on Backup Vault Deletion\", \"components\": [\"AWS Backup\"], \"description\": \"Without MFA-delete or Backup Vault Lock enforced, an attacker who obtains valid IAM credentials (e.g., via phishing) could delete entire backup vaults or recovery points in bulk, instantly destroying the organization's recovery capability with a single API call.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Secondary Region Treated as Lower Trust Boundary (Security Drift)\", \"components\": [\"Secondary S3 Bucket\", \"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"], \"description\": \"Security configurations (bucket policies, encryption, monitoring, GuardDuty coverage) often drift or are forgotten in the secondary/DR region since it's not the 'primary' operational focus, giving attackers an easier, less-monitored entry point to reach the same sensitive replicated data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Supply Chain Compromise of Storage Gateway VM Image\", \"components\": [\"Storage Gateway\"], \"description\": \"If the Storage Gateway virtual appliance image or its update mechanism is compromised (e.g., tampered hypervisor image or malicious patch), an attacker gains a privileged foothold that can intercept, modify, or redirect all on-prem backup traffic before it ever reaches AWS.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Metadata/Tag-Based Information Disclosure\", \"components\": [\"Primary S3 Bucket\", \"AWS Backup\"], \"description\": \"Backup job metadata, S3 object tags, or resource names (e.g., exposed via overly permissive read-only IAM policies) can leak sensitive information about the organization's infrastructure, naming conventions, and data classification, aiding reconnaissance for further targeted attacks.\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 2123,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 3762,
+    "output_tokens_details": {
+     "thinking_tokens": 14
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 2123,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 3762,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 2123,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 2123
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "{\"generic\": [\"IAM Privilege Escalation via Overly Permissive Backup/Replication Roles\", \"S3 Bucket Policy Misconfiguration Leading to Public Exposure\", \"Lack of Logging/Monitoring Enabling Undetected Backup Tampering (Repudiation)\", \"Insufficient MFA/Access Controls on Backup Vault Deletion\", \"Metadata/Tag-Based Information Disclosure\", \"Weak or Absent KMS Key Policies for Backup Encryption\"], \"unsupported\": [\"Supply Chain Compromise of Storage Gateway VM Image\", \"Cross-Account/Cross-Region Snapshot Sharing Misconfiguration\", \"DynamoDB Global Table Write Conflicts / Malicious Writes Propagation\"], \"missing\": [\"AWS Backup resource-selection scope manipulation: attacker with iam:PassRole/backup:PutBackupSelection access changes tag-based resource selection so critical EC2/Aurora/DynamoDB resources are silently excluded from future backup jobs, creating an undetected coverage gap rather than deleting existing backups\", \"Restore-time poisoning: a clean recovery environment is re-infected when staff restore from Primary S3/Aurora/DynamoDB backups that were captured after an on-prem compromise, because the architecture has no integrity verification (checksum/malware scan) gate between backup storage and the restore path\", \"Aurora Global Database forced failover/promotion abuse: an attacker with rds:FailoverGlobalCluster or rds:RemoveFromGlobalCluster permissions promotes the Secondary Aurora Cluster to standalone/primary, causing split-brain writes or redirecting application traffic to an attacker-influenced region\", \"Storage Gateway local cache data-at-rest exposure: the gateway appliance stores a local disk cache of backup data in plaintext before upload to S3; compromise of the on-prem hypervisor/VM gives an attacker direct access to unencrypted backup contents without ever touching AWS\", \"Glacier retrieval economic denial of sustainability: the lifecycle policy transitions objects to Glacier after 90 days; an attacker with s3:RestoreObject permission triggers mass 'Expedited' retrievals across the Primary S3 Bucket to drive up cost or exhaust retrieval capacity ahead of a real disaster recovery event\", \"Cross-region replication lag timing/anti-forensics window: an attacker who tampers with or deletes malicious evidence in the Primary S3 Bucket before CRR propagates to the Secondary S3 Bucket can erase traces region-wide, or conversely exploit the lag to read stale/inconsistent secondary data during an active incident\", \"Storage Gateway protocol exposure on-prem: the NFS/SMB/iSCSI interface exposed to On-Premises Servers may lack authentication/network segmentation, letting any compromised host on the local network write arbitrary data into the backup stream without compromising the gateway itself\"], \"notes\": \"Overall the draft is thorough but skews toward boilerplate AWS/IAM/S3 hygiene findings that would appear in a threat model for nearly any backup or storage workload, diluting focus from what's distinctive here: a hybrid on-prem-to-cloud Storage Gateway ingest path feeding a dual-mechanism replication fabric (S3 CRR + Aurora Global Database + DynamoDB Global Tables) with an explicit tiered lifecycle policy. Three entries introduce components/behaviors the diagram doesn't actually depict (VM supply-chain/patch flow, cross-account sharing, bidirectional DynamoDB writes implied by the diagram's one-directional 'Global Table Replication' arrow) and should either be re-scoped or dropped. The missing items above are the ones most tied to this architecture's unique mechanics: AWS Backup's tag-based resource selection, Aurora Global Database's failover/promotion controls, the Storage Gateway's local cache, the Glacier tier named explicitly in the lifecycle annotation, and the replication-lag window inherent to async CRR. Recommend trimming the generic IAM/logging/KMS entries into a single consolidated 'baseline cloud hygiene' bucket so the report can spend more depth on the backup-specific scenarios.\"}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 5851,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 3811,
+    "output_tokens_details": {
+     "thinking_tokens": 2347
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 5851,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 3811,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 5851,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 5851
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "{\"threats\": [{\"name\": \"On-Premises Compromise Backed Up as the 'Good' State\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\", \"Primary S3 Bucket\", \"Secondary S3 Bucket\"], \"description\": \"If malware or ransomware compromises on-prem servers, the Storage Gateway faithfully uploads the already-encrypted/backdoored files into Primary S3 and CRR propagates them to Secondary S3, meaning both 'backup' copies become reinfection vectors rather than clean recovery points. This defeats the core purpose of the architecture since neither region holds a verified-clean recovery point.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Restore-Time Reinfection (No Integrity/Malware Gate on Restore Path)\", \"components\": [\"Primary S3 Bucket\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\", \"Cloud Resources (EC2)\"], \"description\": \"There is no checksum validation, malware scanning, or sandboxed restore step between backup storage (S3/Aurora/DynamoDB) and the production restore path, so responders recovering from a ransomware event using AWS Backup recovery points unknowingly restore the same compromised data/webshells into rebuilt EC2 instances or Aurora clusters. This turns disaster recovery into a reinfection loop.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Storage Gateway Credential/Activation Key Compromise\", \"components\": [\"Storage Gateway\", \"On-Premises Servers\", \"Primary S3 Bucket\"], \"description\": \"An attacker who steals the Storage Gateway's activation key or underlying IAM role can impersonate the gateway to AWS, inject malicious backup objects directly into Primary S3, or read in-flight backup data. This also gives a pivot from the on-prem network into the AWS backup trust boundary.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Storage Gateway Local Cache Plaintext Exposure\", \"components\": [\"Storage Gateway\"], \"description\": \"The Storage Gateway VM maintains a local disk cache of backup data prior to upload to Primary S3; if this cache is not encrypted at rest and an attacker compromises the on-prem hypervisor or VM disk, they can read full backup contents (databases, file shares) without ever touching AWS APIs or credentials. This is an on-prem data exposure path entirely outside AWS-side controls like SSE-KMS.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unauthenticated NFS/SMB/iSCSI Access to Storage Gateway\", \"components\": [\"Storage Gateway\", \"On-Premises Servers\"], \"description\": \"The file/volume gateway exposes NFS, SMB, or iSCSI shares to on-prem servers; if these interfaces lack authentication or network segmentation (flat VLAN), any compromised host on the local network can write arbitrary or malicious data directly into the backup stream without ever compromising the gateway's AWS credentials. This poisons Primary S3 and its downstream CRR copy from an untrusted internal host.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Ransomware-Style Deletion of Backups (No Object Lock/Vault Lock)\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"AWS Backup\"], \"description\": \"Without S3 Object Lock (WORM) or AWS Backup Vault Lock enabled, an attacker with stolen write/delete credentials can purge recovery points and backup objects in Primary S3/AWS Backup, and because secondary-region deletes aren't blocked by replication semantics, both the primary and DR copies can be destroyed in a single campaign. This eliminates the entire disaster-recovery safety net the architecture is meant to provide.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"AWS Backup Resource-Selection Scope Manipulation\", \"components\": [\"AWS Backup\", \"Cloud Resources (EC2)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"], \"description\": \"An attacker with backup:PutBackupSelection/iam:PassRole access can quietly edit the tag-based resource selection so that critical EC2 instances, the Aurora cluster, or the DynamoDB table are excluded from future AWS Backup jobs. Unlike deleting existing recovery points, this creates a silent, forward-looking coverage gap that isn't noticed until a restore is actually needed.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Compromise of AWS Backup Service Role for Mass Exfiltration\", \"components\": [\"AWS Backup\", \"Cloud Resources (EC2)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"], \"description\": \"The AWS Backup service role holds broad snapshot/read permissions across EC2, Aurora, and DynamoDB; an attacker who hijacks it (e.g., via a vulnerable automation Lambda) can trigger unauthorized backup jobs and copy the resulting recovery points/snapshots to an attacker-controlled destination. This yields full-fidelity copies of production databases and instances outside the organization's control.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Aurora Global Database Forced Failover/Promotion Abuse\", \"components\": [\"Aurora Primary Cluster\", \"Aurora Secondary Cluster\"], \"description\": \"An attacker holding rds:FailoverGlobalCluster or rds:RemoveFromGlobalCluster permissions can forcibly promote the Aurora Secondary Cluster to a standalone writer, causing split-brain writes between regions or redirecting application traffic to a region the attacker has pre-staged weaker controls in. This is a direct abuse of the Global Database's intended DR mechanism to cause data divergence or redirect trust.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"Cross-Region Replication Tampering/Propagated Corruption\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\"], \"description\": \"An attacker with write access to Primary S3 can inject corrupted or malicious backup objects that CRR automatically propagates to Secondary S3, silently poisoning the DR copy at the same time as the primary. Because replication is one-directional and automatic, there is no independent validation gate in the secondary region to catch the tampering.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Replication-Lag Anti-Forensics / Stale-Read Window\", \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\"], \"description\": \"Because S3 CRR is asynchronous, an attacker who tampers with or deletes evidence in Primary S3 immediately after an intrusion can do so before the change propagates, erasing traces in both regions before responders using the secondary bucket notice. Conversely, during an active incident responders relying on Secondary S3 may unknowingly work from stale, pre-compromise or inconsistent data, masking the true blast radius.\", \"stride\": [\"Repudiation\", \"Tampering\"]}, {\"name\": \"Lifecycle Policy Manipulation for Stealth Deletion\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"An attacker with s3:PutLifecycleConfiguration can shorten the documented tiering policy (IA at 30 days, Glacier at 90 days, delete at 1 year) so that backups expire and are deleted far sooner than intended. Because the deletion executes as routine, policy-driven lifecycle behavior, it blends in with expected S3 activity and evades anomaly-based deletion alerts.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Glacier Expedited-Retrieval Economic/Availability DoS\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"Objects transitioned to Glacier after 90 days per the lifecycle policy can be mass-retrieved via s3:RestoreObject; an attacker with that permission can trigger large volumes of 'Expedited' retrievals to drive up retrieval costs or exhaust Glacier expedited-retrieval capacity. This leaves no expedited capacity available during a genuine disaster-recovery event, degrading actual RTO when it matters most.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Secondary Region Treated as Lower-Trust Boundary (Security Drift)\", \"components\": [\"Secondary S3 Bucket\", \"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"], \"description\": \"Bucket policies, SSE-KMS key policies, GuardDuty/CloudTrail coverage, and monitoring commonly drift or are never configured to parity in us-east-1 since operational focus stays on the primary region. An attacker who recognizes this asymmetry can target the secondary region directly to read the same replicated production data (Aurora reads, DynamoDB replica reads, S3 objects) with far less chance of detection.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unencrypted Backup Transfer from On-Prem to S3\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\", \"Primary S3 Bucket\"], \"description\": \"If the on-prem-to-gateway and gateway-to-S3 paths don't enforce TLS/VPN, a man-in-the-middle attacker on the corporate network or upstream ISP link can intercept backup payloads containing database dumps, credentials, or configs in transit before they ever reach Primary S3. This is distinct from the S3-side encryption-at-rest controls and bypasses them entirely.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Storage Gateway Resource Exhaustion DoS\", \"components\": [\"Storage Gateway\", \"On-Premises Servers\"], \"description\": \"An attacker with on-prem network access can flood the Storage Gateway with bogus write traffic or saturate its local cache/disk, causing legitimate backup jobs from on-prem servers to fail or stall. The result is missed recovery points that silently widen the actual RPO beyond what the business believes it has, discovered only during a real recovery attempt.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Baseline Cloud Hygiene Gaps (IAM, S3 Policy, KMS, Logging, MFA)\", \"components\": [\"AWS Backup\", \"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"Aurora\", \"DynamoDB\"], \"description\": \"Standard but critical misconfiguration risks apply across this stack: overly broad IAM roles for AWS Backup/CRR/Global Database enabling cross-resource elevation of privilege; missing S3 Block Public Access exposing backup archives; permissive or missing region-specific KMS key policies allowing decrypt or key-deletion DoS; absent CloudTrail data events/S3 access logging enabling repudiation of tampering; lack of MFA-delete/Backup Vault Lock allowing bulk vault destruction; and backup metadata/tags leaking infrastructure details for recon. These should be tracked as a consolidated hardening checklist rather than individual novel threats, but any one gap can undermine the backup-specific protections above.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\", \"Repudiation\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 7358,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5429,
+    "output_tokens_details": {
+     "thinking_tokens": 1462
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 7358,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5429,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 7358,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 7358
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

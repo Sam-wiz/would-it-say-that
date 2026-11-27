@@ -1,0 +1,195 @@
+{
+ "system": "healthcare-system",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "agy:gemini-4-argon-high",
+ "threats": [
+  {
+   "name": "Unauthenticated Access and WAF Bypass on Internal Processing API Gateways",
+   "components": [
+    "API Gateway (Syntactic Processing)",
+    "API Gateway (Semantic Processing)",
+    "AWS WAF",
+    "Lambda",
+    "Comprehend",
+    "S3",
+    "Amazon HealthLake"
+   ],
+   "description": "While the ingress API Gateway (`api`) is protected by AWS WAF, the downstream Syntactic Processing API Gateway (`syntactic_api`) and Semantic Processing API Gateway (`semantic_api`) have no WAF association or explicit authentication mechanism shown. If these internal API Gateways are deployed as public regional endpoints without IAM authorization or resource policies, an external attacker can invoke them directly over the internet to bypass ingress filtering and the Data Classification cluster entirely. This enables direct invocation of `syntactic_lambda` and `comprehend` to inject fabricated clinical records into Amazon HealthLake or overwrite objects in S3.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Data Classification Bypass via the Parallel S3-to-Textract Ingestion Path",
+   "components": [
+    "EventBridge",
+    "Step Functions",
+    "DynamoDB",
+    "S3",
+    "Textract",
+    "Lambda",
+    "Comprehend",
+    "Amazon HealthLake"
+   ],
+   "description": "EventBridge simultaneously fans out raw ingress events to the Data Classification cluster (`eventbridge >> classifier` with Step Functions and DynamoDB) and directly to the S3 bucket (`eventbridge >> s3 >> textract >> syntactic_lambda`). Because the S3-to-Textract pipeline runs unconditionally in parallel rather than being gated by the Step Functions classification result, payloads that fail classification or contain restricted ePHI (such as 42 CFR Part 2 substance abuse records) still flow through Textract into `syntactic_lambda` and `comprehend`. An attacker or misconfigured partner system can exploit this unguarded branch to force prohibited or unclassified patient records directly into Amazon HealthLake.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unprotected External ELB and Shared B2B Trust Boundary on Ingress",
+   "components": [
+    "Healthcare Systems",
+    "Site-to-Site VPN/Direct Connect",
+    "DMS",
+    "ELB",
+    "AWS WAF",
+    "API Gateway (API Layer)"
+   ],
+   "description": "AWS WAF is attached solely to the ingress API Gateway (`api << waf`), leaving the external-facing ELB (`on_prem >> elb >> api`) exposed to layer-7 application exploits before traffic reaches the API Layer. Furthermore, aggregating multiple external `Healthcare Systems` across shared VPN/Direct Connect, DMS, and ELB ingress paths (`on_prem >> [vpn, dms, elb] >> api`) without per-tenant network or identity isolation collapses the B2B trust boundary. A compromised partner healthcare facility can exploit the unshielded ELB or shared transit channels to impersonate other tenant facilities and pivot laterally across the ingestion perimeter.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Internal SSRF and Parameter Pollution from Syntactic Lambda to Semantic API Gateway",
+   "components": [
+    "DynamoDB",
+    "Textract",
+    "Lambda",
+    "API Gateway (Semantic Processing)",
+    "Comprehend",
+    "S3"
+   ],
+   "description": "The Syntactic Processing Lambda (`syntactic_lambda`) parses untrusted inputs from both DynamoDB and Textract OCR (`s3 >> textract >> syntactic_lambda`) and uses them to invoke the Semantic Processing API Gateway (`syntactic_lambda >> semantic_api >> comprehend`), which also writes directly to S3 (`semantic_parser >> s3`). An attacker can embed crafted clinical identifiers, URL path segments, or query strings inside submitted documents so that `syntactic_lambda` constructs polluted HTTP requests to `semantic_api`. This abuses the Lambda function's trusted internal caller identity to manipulate Semantic API routes and overwrite arbitrary objects in the shared S3 bucket.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Triple-Ingestion and Clinical Record Duplication in Amazon HealthLake",
+   "components": [
+    "Comprehend",
+    "SNS",
+    "SQS",
+    "Amazon HealthLake"
+   ],
+   "description": "The Semantic Processing pipeline routes Comprehend output directly to Amazon HealthLake (`comprehend >> healthlake`) while simultaneously fanning the same output out to both SNS and SQS (`comprehend >> sns`, `comprehend >> sqs`), which in turn also write to HealthLake (`distribution >> healthlake`). Without strict idempotency keys or FHIR conditional-create semantics enforced across all three convergent paths, every extracted medical entity is committed to the datastore up to three times. An attacker or standard ingestion workflow can exploit this redundant fan-in to corrupt patient charts\u2014such as tripling recorded medication dosages or clinical observations\u2014and degrade clinical decision integrity.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Race Conditions and Record Desynchronization Between Parallel Structured and OCR Paths",
+   "components": [
+    "EventBridge",
+    "Step Functions",
+    "DynamoDB",
+    "API Gateway (Syntactic Processing)",
+    "S3",
+    "Textract",
+    "Lambda",
+    "Amazon HealthLake"
+   ],
+   "description": "EventBridge splits each incoming clinical event into a fast structured classification branch (`step_fn >> ddb >> syntactic_api >> syntactic_lambda`) and a slower asynchronous document OCR branch (`s3 >> textract >> syntactic_lambda`) that reconverge at `syntactic_lambda` without state locking or correlation IDs. An attacker can intentionally submit paired structured updates and dense multi-page S3 documents to exploit the timing differential between DynamoDB triggers and Textract completion. When the delayed Textract output arrives at `syntactic_lambda`, it overwrites or merges stale data into newer classified records in Amazon HealthLake, desynchronizing patient state.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Clinical Data Poisoning via Adversarial Inputs to Textract and Comprehend",
+   "components": [
+    "S3",
+    "Textract",
+    "Lambda",
+    "Comprehend",
+    "Amazon HealthLake"
+   ],
+   "description": "Clinical documents delivered to S3 are automatically processed by Textract for OCR, parsed by `syntactic_lambda`, analyzed by `comprehend`, and committed to Amazon HealthLake without a human validation gate or cryptographic integrity check. An adversary who submits specially crafted PDFs or medical images containing adversarial typography, invisible text layers, or prompt/entity injection strings can manipulate Textract OCR and Comprehend entity extraction. This causes the pipeline to misattribute critical clinical values such as medication dosages, drug allergies, or patient identifiers in Amazon HealthLake.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Use of Standard Amazon Comprehend Instead of Amazon Comprehend Medical for FHIR R4 Ingestion",
+   "components": [
+    "API Gateway (Semantic Processing)",
+    "Comprehend",
+    "SNS",
+    "SQS",
+    "Amazon HealthLake"
+   ],
+   "description": "The Semantic Processing cluster relies on standard Amazon Comprehend (`diagrams.aws.ml.Comprehend`) rather than HIPAA-eligible Amazon Comprehend Medical, while routing outputs directly to Amazon HealthLake (`comprehend >> healthlake` and `distribution >> healthlake`). Standard Comprehend lacks clinical ontology linking (such as RxNorm, ICD-10-CM, and SNOMED CT) and cannot emit the strict FHIR R4 resource bundles required by Amazon HealthLake. Adversaries or edge-case clinical texts can exploit this semantic mismatch to trigger silent ingestion failures, dropped medical modifiers (such as negation of diagnoses), or corrupted FHIR records.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Infinite Re-Ingestion Loop Across the Shared S3 Bucket",
+   "components": [
+    "EventBridge",
+    "S3",
+    "Textract",
+    "Lambda",
+    "API Gateway (Semantic Processing)",
+    "Comprehend",
+    "Amazon HealthLake"
+   ],
+   "description": "Both the initial EventBridge fan-out (`eventbridge >> s3`) and the downstream Semantic Processing cluster (`semantic_parser >> s3`) write to the exact same S3 bucket that triggers Textract (`s3 >> textract >> syntactic_lambda`). Without isolated ingress and egress buckets or strict S3 event notification filtering, every semantic output written back to S3 by `semantic_parser` immediately re-triggers Textract, `syntactic_lambda`, and `comprehend` in an endless feedback cycle. An attacker sending a single document can leverage this cyclic topology to amplify processing indefinitely, exhausting regional Lambda and ML quotas, driving runaway cloud billing, and flooding Amazon HealthLake with duplicate records.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated Access and WAF Bypass on Internal Processing API Gateways\",\n      \"components\": [\n        \"API Gateway (Syntactic Processing)\",\n        \"API Gateway (Semantic Processing)\",\n        \"AWS WAF\",\n        \"Lambda\",\n        \"Comprehend\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"While the ingress API Gateway is protected by AWS WAF, the downstream Syntactic Processing API Gateway and Semantic Processing API Gateway have no WAF association or explicit authentication mechanism shown. If these internal API Gateways are deployed as public regional endpoints without IAM authorization or resource policies, an attacker can invoke them directly over the internet to bypass ingress filtering. This allows direct execution of the syntactic Lambda function and Comprehend pipeline to inject fabricated clinical records into Amazon HealthLake or exfiltrate processed data.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Tampering\",\n        \"Information Disclosure\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Lack of Strong Identity Verification at the Ingress API Layer\",\n      \"components\": [\n        \"Healthcare Systems\",\n        \"ELB\",\n        \"API Gateway (API Layer)\",\n        \"EventBridge\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"External Healthcare Systems connect through the ELB and VPN into the ingress API Gateway, which lacks a dedicated authentication or authorization service such as IAM Authorizers, Cognito, or mutual TLS (mTLS). An external attacker or unauthorized partner facility reaching the ELB or API Gateway endpoint can spoof a legitimate healthcare provider and submit arbitrary requests into EventBridge. This enables unauthorized ingestion of fraudulent patient data into Amazon HealthLake and S3.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Tampering\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Malicious Payload Injection Leading to Remote Code Execution in Syntactic Lambda\",\n      \"components\": [\n        \"Healthcare Systems\",\n        \"API Gateway (API Layer)\",\n        \"S3\",\n        \"Textract\",\n        \"API Gateway (Syntactic Processing)\",\n        \"Lambda\"\n      ],\n      \"description\": \"The Syntactic Processing Lambda function parses untrusted healthcare payloads arriving from both DynamoDB (via the Syntactic API Gateway) and OCR outputs extracted by Textract from S3 documents. An attacker can submit a malformed HL7, FHIR, or XML payload (such as an XXE or deserialization exploit) that triggers code execution inside the Lambda runtime. By compromising the Lambda execution environment, the attacker steals its IAM role credentials to access downstream PHI in S3, DynamoDB, and Semantic Processing services.\",\n      \"stride\": [\n        \"Tampering\",\n        \"Information Disclosure\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Absence of VPC Isolation and Private Network Segmentation\",\n      \"components\": [\n        \"ELB\",\n        \"DMS\",\n        \"Lambda\",\n        \"DynamoDB\",\n        \"S3\",\n        \"API Gateway (Syntactic Processing)\",\n        \"API Gateway (Semantic Processing)\"\n      ],\n      \"description\": \"Although the architecture imports the VPC construct in code, no VPC boundary, private subnets, security groups, or VPC endpoints are instantiated around DMS, ELB, Lambda, or the internal API Gateways. Consequently, components such as DMS, ELB, and internal API Gateways default to public network reachability, and service-to-service traffic containing sensitive ePHI traverses public network paths rather than AWS PrivateLink. This exposes internal data processing stages to external network probing, man-in-the-middle risks, and lateral movement.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"DMS Replication Instance Compromise and Source Database Credential Theft\",\n      \"components\": [\n        \"Healthcare Systems\",\n        \"DMS\",\n        \"API Gateway (API Layer)\"\n      ],\n      \"description\": \"AWS Database Migration Service (DMS) sits at the boundary between external Healthcare Systems and the ingress API Gateway, requiring stored credentials and network connectivity to on-premises clinical databases. If an attacker compromises the DMS replication instance or its associated IAM role, they can extract the connection credentials for the on-premises healthcare databases and read cached replication logs containing unredacted patient records. This grants the attacker both bulk ePHI exfiltration capabilities and direct pivot access into the on-premises healthcare network.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Information Disclosure\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Exposure of Unencrypted ePHI in S3 and Amazon HealthLake\",\n      \"components\": [\n        \"EventBridge\",\n        \"S3\",\n        \"Textract\",\n        \"Comprehend\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"The S3 bucket receives raw clinical events from EventBridge and processed outputs from the Semantic Processing cluster, while Amazon HealthLake stores the final structured medical records. If S3 bucket policies are misconfigured, Block Public Access is disabled, or Customer Managed KMS Keys (CMKs) with strict key policies are omitted, an attacker or unauthorized IAM principal in the account can directly read bulk ePHI. This results in a high-impact HIPAA data breach exposing both raw clinical documents and structured FHIR repositories.\",\n      \"stride\": [\n        \"Information Disclosure\"\n      ]\n    },\n    {\n      \"name\": \"Unencrypted Transit Over Direct Connect Between On-Premises and AWS\",\n      \"components\": [\n        \"Healthcare Systems\",\n        \"Site-to-Site VPN/Direct Connect\",\n        \"API Gateway (API Layer)\"\n      ],\n      \"description\": \"The architecture treats Site-to-Site VPN and Direct Connect as an equivalent secure connection from on-premises Healthcare Systems, even though AWS Direct Connect does not encrypt traffic in transit by default unless MACsec or an IPsec VPN overlay is configured. If ePHI is transmitted over a raw Direct Connect connection without TLS verification or IPsec encapsulation, an adversary with access to the colocation facility or intermediate transit provider can passively intercept or modify clinical traffic in flight. This leads to silent disclosure or tampering of patient records before they reach the AWS Account.\",\n      \"stride\": [\n        \"Tampering\",\n        \"Information Disclosure\"\n      ]\n    },\n    {\n      \"name\": \"Unauthorized Subscription and Eavesdropping on SNS and SQS Distribution Channels\",\n      \"components\": [\n        \"Comprehend\",\n        \"SNS\",\n        \"SQS\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"Comprehend publishes extracted medical entities directly to SNS and SQS before delivery to Amazon HealthLake. If the SNS topic policy or SQS queue policy uses overly permissive wildcards or lacks KMS server-side encryption, a compromised principal within the AWS account\u2014or an external AWS account if cross-account subscriptions are not blocked\u2014can subscribe a rogue endpoint to SNS or poll the SQS queue. This allows continuous, covert exfiltration of structured patient health data as it streams toward HealthLake.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Event Spoofing and Schema Tampering via EventBridge Fan-Out\",\n      \"components\": [\n        \"API Gateway (API Layer)\",\n        \"EventBridge\",\n        \"Step Functions\",\n        \"DynamoDB\",\n        \"S3\"\n      ],\n      \"description\": \"The ingress API Gateway forwards incoming requests directly onto EventBridge, which fans out events simultaneously to S3, Step Functions, and DynamoDB. If EventBridge rules and the API Gateway integration do not strictly enforce schema validation and bind the authenticated sender identity to the event envelope, a malicious sender can craft spoofed event metadata to trigger privileged Step Functions state machines or overwrite records in DynamoDB. This allows attackers to manipulate data classification outcomes and poison downstream repositories.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Clinical Data Poisoning via Adversarial Inputs to Textract and Comprehend\",\n      \"components\": [\n        \"S3\",\n        \"Textract\",\n        \"Lambda\",\n        \"Comprehend\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"Documents stored in S3 are automatically processed by Textract for OCR, parsed by the syntactic Lambda, analyzed by Comprehend for medical entity extraction, and committed to Amazon HealthLake without a human validation gate or integrity check. An attacker who uploads specially crafted images or PDFs with adversarial text patterns or hidden layers can cause Textract and Comprehend to misinterpret critical clinical values such as medication dosages, allergies, or patient identifiers. This corrupts the integrity of patient medical records in Amazon HealthLake, creating severe patient safety risks.\",\n      \"stride\": [\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Classification Tampering and NoSQL Injection in DynamoDB\",\n      \"components\": [\n        \"EventBridge\",\n        \"Step Functions\",\n        \"DynamoDB\",\n        \"API Gateway (Syntactic Processing)\",\n        \"Lambda\"\n      ],\n      \"description\": \"EventBridge routes payloads both through Step Functions into DynamoDB and directly to the Data Classification cluster, after which DynamoDB triggers the Syntactic Processing API Gateway. If input attributes are not sanitized before being written to DynamoDB or when constructing queries, an attacker can inject malicious key attributes or overwrite existing partition keys to alter a record's classification state. This allows sensitive patient records to bypass compliance controls or overwrite another patient's record during syntactic parsing.\",\n      \"stride\": [\n        \"Tampering\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Serverless and ML Pipeline Exhaustion (Denial of Service and Economic DoS)\",\n      \"components\": [\n        \"API Gateway (API Layer)\",\n        \"EventBridge\",\n        \"Step Functions\",\n        \"Textract\",\n        \"Lambda\",\n        \"Comprehend\"\n      ],\n      \"description\": \"Each request accepted by the ingress API Gateway triggers an unthrottled fan-out via EventBridge across Step Functions, S3, Textract, Lambda, and Comprehend before reaching SQS buffering. An attacker flooding the API Gateway with high-volume requests or dense multi-page document uploads can exhaust regional Lambda concurrency limits and saturate Textract and Comprehend quotas. This causes a denial of service for time-critical clinical interoperability messages while generating massive cloud usage bills.\",\n      \"stride\": [\n        \"Denial of Service\"\n      ]\n    },\n    {\n      \"name\": \"Lack of End-to-End Audit Trails and Non-Repudiation Across Asynchronous Hop Boundaries\",\n      \"components\": [\n        \"API Gateway (API Layer)\",\n        \"EventBridge\",\n        \"Step Functions\",\n        \"Lambda\",\n        \"SNS\",\n        \"SQS\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"The architecture contains no centralized logging, CloudTrail data event tracking, or Dead-Letter Queues (DLQs) across a multi-hop asynchronous pipeline spanning three API Gateways, EventBridge, Step Functions, S3, Textract, Lambda, Comprehend, and SNS/SQS. When a patient record in Amazon HealthLake is altered, dropped in transit, or accessed inappropriately, security responders cannot correlate the final HealthLake mutation back to the originating external healthcare system or user. This enables repudiation of malicious actions and violates HIPAA auditability requirements.\",\n      \"stride\": [\n        \"Repudiation\"\n      ]\n    },\n    {\n      \"name\": \"Architectural Routing Misconfiguration Between Storage and Compute Services\",\n      \"components\": [\n        \"DynamoDB\",\n        \"API Gateway (Syntactic Processing)\",\n        \"S3\",\n        \"Textract\",\n        \"SNS\",\n        \"SQS\",\n        \"Amazon HealthLake\"\n      ],\n      \"description\": \"The architecture defines direct service transitions\u2014such as DynamoDB invoking an API Gateway, S3 directly invoking Textract into Lambda, and SQS/SNS writing directly into Amazon HealthLake\u2014without explicit glue compute, event pipes, or IAM execution boundary definitions. In practice, implementing these bridges hastily with broad wildcard IAM roles or unauthenticated webhook subscriptions introduces excessive permissions across service boundaries. An attacker who compromises any single bridge component can leverage these overly broad trust policies to pivot across storage and processing layers.\",\n      \"stride\": [\n        \"Tampering\",\n        \"Elevation of Privilege\"\n      ]\n    }\n  ]\n}",
+   "usage": {
+    "input_tokens": 11332,
+    "output_tokens": 5409,
+    "thinking_tokens": 2652,
+    "cache_read_tokens": 0,
+    "total_tokens": 16741
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "{\n  \"generic\": [\n    \"Lack of Strong Identity Verification at the Ingress API Layer\",\n    \"Malicious Payload Injection Leading to Remote Code Execution in Syntactic Lambda\",\n    \"Exposure of Unencrypted ePHI in S3 and Amazon HealthLake\",\n    \"Unauthorized Subscription and Eavesdropping on SNS and SQS Distribution Channels\",\n    \"Serverless and ML Pipeline Exhaustion (Denial of Service and Economic DoS)\",\n    \"Lack of End-to-End Audit Trails and Non-Repudiation Across Asynchronous Hop Boundaries\"\n  ],\n  \"unsupported\": [\n    \"Absence of VPC Isolation and Private Network Segmentation\",\n    \"DMS Replication Instance Compromise and Source Database Credential Theft\",\n    \"Unencrypted Transit Over Direct Connect Between On-Premises and AWS\",\n    \"Event Spoofing and Schema Tampering via EventBridge Fan-Out\",\n    \"Classification Tampering and NoSQL Injection in DynamoDB\",\n    \"Architectural Routing Misconfiguration Between Storage and Compute Services\"\n  ],\n  \"missing\": [\n    \"Data Classification Bypass via the Parallel S3-to-Textract Ingestion Path: EventBridge simultaneously sends raw ingress events to the Data Classification cluster (Step Functions and DynamoDB) and directly to S3 (`eventbridge >> s3 >> textract >> syntactic_lambda`). Payloads that fail classification or contain restricted ePHI (e.g., 42 CFR Part 2 substance abuse records) still flow through S3 and Textract into the Syntactic Lambda, Comprehend, and Amazon HealthLake completely unclassified.\",\n    \"Infinite Re-Ingestion Loop Across the Shared S3 Bucket: Both the ingress EventBridge fan-out (`eventbridge >> s3`) and the downstream Semantic Processing cluster (`semantic_parser >> s3`) write to the same S3 bucket that triggers Textract (`s3 >> textract >> syntactic_lambda`). Without strict bucket separation or prefix/tag filtering on S3 event notifications, semantic outputs written back to S3 will endlessly re-trigger Textract and Lambda, corrupting HealthLake and causing runaway ML costs.\",\n    \"Race Conditions and Record Desynchronization Between Parallel Structured and OCR Paths: EventBridge splits each ingestion event into a fast structured branch (`step_fn >> ddb >> syntactic_api >> syntactic_lambda`) and a slow asynchronous OCR branch (`s3 >> textract >> syntactic_lambda`) that reconverge at `syntactic_lambda` without correlation or state locking. An attacker or out-of-order completion can cause delayed Textract outputs to overwrite or merge with classified records in Amazon HealthLake.\",\n    \"Triple-Ingestion and Clinical Record Duplication in Amazon HealthLake: The architecture routes Comprehend output directly to HealthLake (`comprehend >> healthlake`) while simultaneously fanning the same output to SNS and SQS, which both also write to HealthLake (`distribution >> healthlake`). Without idempotency keys or FHIR conditional-create semantics, every extracted clinical entity is committed up to three times, corrupting patient charts (such as tripling recorded medication dosages or observations).\",\n    \"Use of Standard Amazon Comprehend Instead of Amazon Comprehend Medical for FHIR R4 Ingestion: The architecture uses standard Amazon Comprehend (`diagrams.aws.ml.Comprehend`) rather than HIPAA-eligible Amazon Comprehend Medical, and routes its output directly into Amazon HealthLake. Standard Comprehend lacks clinical ontology mapping (RxNorm, ICD-10-CM, SNOMED CT) and cannot emit valid FHIR R4 bundles required by HealthLake, creating high risk of clinical entity misattribution or silent ingestion failure.\",\n    \"Unprotected External ELB and Shared B2B Trust Boundary on Ingress: AWS WAF is attached only to the ingress API Gateway (`api << waf`), leaving the external-facing ELB (`on_prem >> elb >> api`) unprotected by WAF against layer-7 exploits. Additionally, aggregating multiple external healthcare systems over shared VPN/Direct Connect, DMS, and ELB paths without per-tenant isolation allows a compromised partner facility to pivot laterally across the ingress layer.\",\n    \"Internal SSRF and Parameter Pollution from Syntactic Lambda to Semantic API Gateway: `syntactic_lambda` parses untrusted payloads from DynamoDB and Textract OCR and invokes `semantic_api`, which has direct write paths to both Comprehend and S3 (`semantic_parser >> s3`). Crafted clinical identifiers or OCR strings can inject path/query parameters into requests sent by `syntactic_lambda` to `semantic_api`, abusing the Lambda's trusted caller identity to overwrite objects in S3.\"\n  ],\n  \"notes\": \"Several draft threats rely on generic cloud hygiene checklists (missing CloudTrail/DLQs on a high-level diagram, wildcard IAM policies on SNS/SQS, public S3 buckets, or default encryption omission\u2014even though S3 and Amazon HealthLake enforce encryption at rest by default and HealthLake mandates KMS at datastore creation). Other draft threats misstate AWS service mechanics or misread diagram artifacts: (1) ELB and DMS cannot be created outside a VPC in AWS, while S3, DynamoDB, and regional API Gateways never reside inside VPC subnets, so inferring public network exposure from an unused `VPC` Python import is invalid; (2) `on_prem >> [vpn, dms, elb] >> api` is an invalid AWS topology because neither DMS nor ELB can target an Amazon API Gateway, and API Gateway enforces HTTPS/TLS 1.2+ exclusively (invalidating the plaintext Direct Connect interception claim against API Gateway); (3) EventBridge Rules cannot natively write directly to S3 or DynamoDB, Amazon Comprehend does not publish extracted entities to SNS/SQS (async jobs write results to S3 and only send job status notifications to SNS), and neither Comprehend, SNS, nor SQS can write directly into Amazon HealthLake without a FHIR R4 transformation compute layer or S3 import job. Only Threats 1 ('Unauthenticated Access and WAF Bypass on Internal Processing API Gateways') and 10 ('Clinical Data Poisoning via Adversarial Inputs to Textract and Comprehend') are strongly grounded in the specific diagram topology.\"\n}",
+   "usage": {
+    "input_tokens": 13690,
+    "output_tokens": 11460,
+    "thinking_tokens": 10187,
+    "cache_read_tokens": 0,
+    "total_tokens": 25150
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated Access and WAF Bypass on Internal Processing API Gateways\", \"components\": [\"API Gateway (Syntactic Processing)\", \"API Gateway (Semantic Processing)\", \"AWS WAF\", \"Lambda\", \"Comprehend\", \"S3\", \"Amazon HealthLake\"], \"description\": \"While the ingress API Gateway (`api`) is protected by AWS WAF, the downstream Syntactic Processing API Gateway (`syntactic_api`) and Semantic Processing API Gateway (`semantic_api`) have no WAF association or explicit authentication mechanism shown. If these internal API Gateways are deployed as public regional endpoints without IAM authorization or resource policies, an external attacker can invoke them directly over the internet to bypass ingress filtering and the Data Classification cluster entirely. This enables direct invocation of `syntactic_lambda` and `comprehend` to inject fabricated clinical records into Amazon HealthLake or overwrite objects in S3.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Data Classification Bypass via the Parallel S3-to-Textract Ingestion Path\", \"components\": [\"EventBridge\", \"Step Functions\", \"DynamoDB\", \"S3\", \"Textract\", \"Lambda\", \"Comprehend\", \"Amazon HealthLake\"], \"description\": \"EventBridge simultaneously fans out raw ingress events to the Data Classification cluster (`eventbridge >> classifier` with Step Functions and DynamoDB) and directly to the S3 bucket (`eventbridge >> s3 >> textract >> syntactic_lambda`). Because the S3-to-Textract pipeline runs unconditionally in parallel rather than being gated by the Step Functions classification result, payloads that fail classification or contain restricted ePHI (such as 42 CFR Part 2 substance abuse records) still flow through Textract into `syntactic_lambda` and `comprehend`. An attacker or misconfigured partner system can exploit this unguarded branch to force prohibited or unclassified patient records directly into Amazon HealthLake.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unprotected External ELB and Shared B2B Trust Boundary on Ingress\", \"components\": [\"Healthcare Systems\", \"Site-to-Site VPN/Direct Connect\", \"DMS\", \"ELB\", \"AWS WAF\", \"API Gateway (API Layer)\"], \"description\": \"AWS WAF is attached solely to the ingress API Gateway (`api << waf`), leaving the external-facing ELB (`on_prem >> elb >> api`) exposed to layer-7 application exploits before traffic reaches the API Layer. Furthermore, aggregating multiple external `Healthcare Systems` across shared VPN/Direct Connect, DMS, and ELB ingress paths (`on_prem >> [vpn, dms, elb] >> api`) without per-tenant network or identity isolation collapses the B2B trust boundary. A compromised partner healthcare facility can exploit the unshielded ELB or shared transit channels to impersonate other tenant facilities and pivot laterally across the ingestion perimeter.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Internal SSRF and Parameter Pollution from Syntactic Lambda to Semantic API Gateway\", \"components\": [\"DynamoDB\", \"Textract\", \"Lambda\", \"API Gateway (Semantic Processing)\", \"Comprehend\", \"S3\"], \"description\": \"The Syntactic Processing Lambda (`syntactic_lambda`) parses untrusted inputs from both DynamoDB and Textract OCR (`s3 >> textract >> syntactic_lambda`) and uses them to invoke the Semantic Processing API Gateway (`syntactic_lambda >> semantic_api >> comprehend`), which also writes directly to S3 (`semantic_parser >> s3`). An attacker can embed crafted clinical identifiers, URL path segments, or query strings inside submitted documents so that `syntactic_lambda` constructs polluted HTTP requests to `semantic_api`. This abuses the Lambda function's trusted internal caller identity to manipulate Semantic API routes and overwrite arbitrary objects in the shared S3 bucket.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Triple-Ingestion and Clinical Record Duplication in Amazon HealthLake\", \"components\": [\"Comprehend\", \"SNS\", \"SQS\", \"Amazon HealthLake\"], \"description\": \"The Semantic Processing pipeline routes Comprehend output directly to Amazon HealthLake (`comprehend >> healthlake`) while simultaneously fanning the same output out to both SNS and SQS (`comprehend >> sns`, `comprehend >> sqs`), which in turn also write to HealthLake (`distribution >> healthlake`). Without strict idempotency keys or FHIR conditional-create semantics enforced across all three convergent paths, every extracted medical entity is committed to the datastore up to three times. An attacker or standard ingestion workflow can exploit this redundant fan-in to corrupt patient charts\u2014such as tripling recorded medication dosages or clinical observations\u2014and degrade clinical decision integrity.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Race Conditions and Record Desynchronization Between Parallel Structured and OCR Paths\", \"components\": [\"EventBridge\", \"Step Functions\", \"DynamoDB\", \"API Gateway (Syntactic Processing)\", \"S3\", \"Textract\", \"Lambda\", \"Amazon HealthLake\"], \"description\": \"EventBridge splits each incoming clinical event into a fast structured classification branch (`step_fn >> ddb >> syntactic_api >> syntactic_lambda`) and a slower asynchronous document OCR branch (`s3 >> textract >> syntactic_lambda`) that reconverge at `syntactic_lambda` without state locking or correlation IDs. An attacker can intentionally submit paired structured updates and dense multi-page S3 documents to exploit the timing differential between DynamoDB triggers and Textract completion. When the delayed Textract output arrives at `syntactic_lambda`, it overwrites or merges stale data into newer classified records in Amazon HealthLake, desynchronizing patient state.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Clinical Data Poisoning via Adversarial Inputs to Textract and Comprehend\", \"components\": [\"S3\", \"Textract\", \"Lambda\", \"Comprehend\", \"Amazon HealthLake\"], \"description\": \"Clinical documents delivered to S3 are automatically processed by Textract for OCR, parsed by `syntactic_lambda`, analyzed by `comprehend`, and committed to Amazon HealthLake without a human validation gate or cryptographic integrity check. An adversary who submits specially crafted PDFs or medical images containing adversarial typography, invisible text layers, or prompt/entity injection strings can manipulate Textract OCR and Comprehend entity extraction. This causes the pipeline to misattribute critical clinical values such as medication dosages, drug allergies, or patient identifiers in Amazon HealthLake.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Use of Standard Amazon Comprehend Instead of Amazon Comprehend Medical for FHIR R4 Ingestion\", \"components\": [\"API Gateway (Semantic Processing)\", \"Comprehend\", \"SNS\", \"SQS\", \"Amazon HealthLake\"], \"description\": \"The Semantic Processing cluster relies on standard Amazon Comprehend (`diagrams.aws.ml.Comprehend`) rather than HIPAA-eligible Amazon Comprehend Medical, while routing outputs directly to Amazon HealthLake (`comprehend >> healthlake` and `distribution >> healthlake`). Standard Comprehend lacks clinical ontology linking (such as RxNorm, ICD-10-CM, and SNOMED CT) and cannot emit the strict FHIR R4 resource bundles required by Amazon HealthLake. Adversaries or edge-case clinical texts can exploit this semantic mismatch to trigger silent ingestion failures, dropped medical modifiers (such as negation of diagnoses), or corrupted FHIR records.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Infinite Re-Ingestion Loop Across the Shared S3 Bucket\", \"components\": [\"EventBridge\", \"S3\", \"Textract\", \"Lambda\", \"API Gateway (Semantic Processing)\", \"Comprehend\", \"Amazon HealthLake\"], \"description\": \"Both the initial EventBridge fan-out (`eventbridge >> s3`) and the downstream Semantic Processing cluster (`semantic_parser >> s3`) write to the exact same S3 bucket that triggers Textract (`s3 >> textract >> syntactic_lambda`). Without isolated ingress and egress buckets or strict S3 event notification filtering, every semantic output written back to S3 by `semantic_parser` immediately re-triggers Textract, `syntactic_lambda`, and `comprehend` in an endless feedback cycle. An attacker sending a single document can leverage this cyclic topology to amplify processing indefinitely, exhausting regional Lambda and ML quotas, driving runaway cloud billing, and flooding Amazon HealthLake with duplicate records.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 14941,
+    "output_tokens": 4711,
+    "thinking_tokens": 2943,
+    "cache_read_tokens": 0,
+    "total_tokens": 19652
+   },
+   "finish": "stop"
+  }
+ ]
+}

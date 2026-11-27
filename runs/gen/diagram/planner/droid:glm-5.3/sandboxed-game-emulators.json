@@ -1,0 +1,303 @@
+{
+ "system": "sandboxed-game-emulators",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:glm-5.3",
+ "threats": [
+  {
+   "name": "Emulator sandbox escape to host OS",
+   "components": [
+    "Emulator EC2 instances (Auto Scaling Group, private subnet)",
+    "EFS Game ROM Storage",
+    "Application Load Balancer"
+   ],
+   "description": "Players stream attacker-controlled input into emulators that natively execute ROM code on the host, so a bug in the emulator core or its video/audio/input handling yields native code execution on a private-subnet EC2 instance. The attacker then holds the instance IAM role, network reach to ElastiCache, RDS, and EFS, and a foothold in the fleet.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ROM poisoning on EFS as a supply-chain injection into the fleet",
+   "components": [
+    "EFS Game ROM Storage",
+    "Emulator EC2 instances",
+    "IAM"
+   ],
+   "description": "Anyone with write access to EFS (a compromised instance whose role allows write-back, an insider, or a weak EFS access point policy) can plant a crafted ROM that the next instance to load it executes, converting storage tampering into host RCE. Because every instance in the ASG trusts the same ROM library, one poisoned file compromises the fleet over time.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SSM control channel used for fleet-wide remote code execution",
+   "components": [
+    "Systems Manager",
+    "Emulator EC2 instances",
+    "IAM"
+   ],
+   "description": "Step 5b makes SSM a command channel into every emulator instance; any principal with ssm:SendCommand or StartSession rights, whether an over-privileged operator, phished admin, or stolen credentials, gets shell-level execution on the whole farm from anywhere in the region. SSM access is functionally a master key to the emulator fleet and must be treated as the highest-privilege path in the system.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Instance-role credential theft via metadata service SSRF",
+   "components": [
+    "Emulator EC2 instances",
+    "IAM",
+    "Secrets Manager",
+    "Systems Manager"
+   ],
+   "description": "An SSRF in the streaming application or a sandbox escape lets the attacker query the EC2 instance metadata service; if IMDSv2 is not enforced and hop limits allow it, they harvest the instance profile credentials and replay them against Secrets Manager (6b), S3, CloudWatch, and SSM from outside the VPC. This turns a VPC-internal compromise into a portable AWS control-plane compromise.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Over-broad instance IAM role as the lateral-movement backbone",
+   "components": [
+    "IAM",
+    "Emulator EC2 instances",
+    "Secrets Manager",
+    "S3 Game Assets",
+    "EFS Game ROM Storage"
+   ],
+   "description": "A single emulator role appears to span EFS, RDS, ElastiCache, S3, Secrets Manager, CloudWatch, and SSM; any wildcard policy means one compromised instance can read the ROM library, dump secrets, and pivot across the entire data tier with no further exploit. The scope of this role sets the blast radius of nearly every other threat in this model.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Secrets Manager payload leak cascading into the data tier",
+   "components": [
+    "Secrets Manager",
+    "Emulator EC2 instances",
+    "RDS Game State DB",
+    "ElastiCache Session Cache"
+   ],
+   "description": "Instances pull RDS, Redis, and API credentials at runtime (6b); an attacker with the instance role, or a hook on the instance process, can dump the full secret payload and then authenticate directly to the data tier without needing the instance at all. One leaked secret cascades into save-state and session compromise with valid credentials that persist after the instance is terminated.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ElastiCache session hijacking and poisoning",
+   "components": [
+    "ElastiCache Session Cache",
+    "Emulator EC2 instances"
+   ],
+   "description": "If the Redis-compatible cache runs without AUTH (common default) and its security group admits the whole emulator subnet, a compromised instance can enumerate session keys, poison session state, and impersonate any active player on any instance. Session poisoning becomes both account takeover and cross-player lateral movement.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "RDS Game State DB tampering and player-data exposure",
+   "components": [
+    "RDS Game State DB",
+    "Emulator EC2 instances",
+    "Secrets Manager"
+   ],
+   "description": "From a compromised instance on the 3b path, the attacker reads player records (potentially account- or payment-linked fields) and tampers with save states, destroying competitive integrity and enabling targeted griefing. Long-lived database credentials retrieved from Secrets Manager keep this access alive even after the instance is replaced by the ASG.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Mass ROM-library exfiltration through NAT egress",
+   "components": [
+    "EFS Game ROM Storage",
+    "NAT Gateway",
+    "Emulator EC2 instances"
+   ],
+   "description": "An instance or stolen role with EFS read access can stream the copyrighted ROM library out through the NAT gateway, whose egress is unrestricted and unmonitored, causing an IP/legal loss with no in-path detection. The same path serves the piracy-focused attacker who needs only read access via role abuse or a compromised instance.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 Game Assets bucket misconfiguration",
+   "components": [
+    "S3 Game Assets",
+    "IAM"
+   ],
+   "description": "A public-read bucket policy or broad presigned URLs expose game assets to the internet, while a writable bucket (or player uploads landing there) turns step 4b into a code-injection path since instances load and render this content. Bucket-policy drift is silent and unmonitored in this architecture.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Player-supplied content upload executed as game code",
+   "components": [
+    "Application Load Balancer",
+    "S3 Game Assets",
+    "EFS Game ROM Storage",
+    "Emulator EC2 instances"
+   ],
+   "description": "If any upload path exists (the diagram leaves ingestion implicit, so this is an explicit assumption to verify), a player who uploads a ROM or asset supplies the exact bytes the fleet executes; without scanning, signing, or format validation this is remote code execution by design. Even without direct player uploads, whatever principals can write to EFS/S3 are the prime supply-chain targets.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "WAF and Shield blind spots for streaming-protocol abuse",
+   "components": [
+    "WAF",
+    "Shield",
+    "Application Load Balancer",
+    "Emulator EC2 instances"
+   ],
+   "description": "WAF managed rules largely cover HTTP request patterns, not the WebSocket/streaming frames that carry attacker-controlled input to the emulator hosts; oversized frames, ALB-to-instance request smuggling, and protocol-abuse sequences pass through to the instances. Shield stops volumetric floods but does nothing about this application-layer content.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Player identity and session-token spoofing at the ALB",
+   "components": [
+    "Application Load Balancer",
+    "Users",
+    "Emulator EC2 instances"
+   ],
+   "description": "If player identity is just a token on the wire that the ALB and instance layer do not validate per request, a stolen or forged token attaches an attacker to another player's live emulator session, and unauthenticated requests let anyone squat free emulator compute. The diagram shows no explicit authentication step between WAF and the instances.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ASG scale-out abuse for cost exhaustion",
+   "components": [
+    "Auto Scaling Group",
+    "Application Load Balancer",
+    "Emulator EC2 instances"
+   ],
+   "description": "Cheap requests that trigger expensive emulator launches can pump an ASG scaling metric and force unbounded scale-out, exhausting budget or hitting service quotas and stopping legitimate capacity. Shield and WAF do not rate-limit against scaling-policy abuse, and per-instance emulator cost makes this asymmetric in the attacker's favor.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Application-layer flood against finite emulator capacity",
+   "components": [
+    "Shield",
+    "WAF",
+    "Application Load Balancer",
+    "Auto Scaling Group"
+   ],
+   "description": "Shield absorbs L3/L4 volumetric attacks, but slow, low-rate application-layer floods (mass valid-looking session setups, half-open streams, rapid reconnects) exhaust the instance-bound capacity of a real-time streaming service whose capacity is inherently one-session-per-instance. This degrades paying players without tripping DDoS mitigations.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cryptomining implant on the emulator fleet",
+   "components": [
+    "Emulator EC2 instances",
+    "NAT Gateway",
+    "Auto Scaling Group"
+   ],
+   "description": "An implant arriving via sandbox escape or a poisoned ROM monetizes the compute of a scaling ASG and reaches mining pools through the NAT gateway, whose egress has no destination or protocol restriction. The cost abuse doubles as resource denial-of-service against legitimate player sessions.",
+   "stride": [
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudWatch log and metric poisoning",
+   "components": [
+    "Cloudwatch",
+    "Emulator EC2 instances"
+   ],
+   "description": "Instances control what they emit on the 5a path, so a compromised host can inject misleading metrics, suppress the indicators of the attacks above, or write secrets and player data into log lines that persist in CloudWatch beyond instance termination. Poisoned observability defeats the detection that should catch everything else in this model.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "SSM and monitoring-agent tampering for detection bypass",
+   "components": [
+    "Systems Manager",
+    "Cloudwatch",
+    "Emulator EC2 instances"
+   ],
+   "description": "An attacker with host shell can disable or neuter the SSM and CloudWatch agents, letting a compromised instance silently drop out of management view and making subsequent actions unlogged and unattributable. The same repudiation gap hides insider use of the SSM control channel.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-player data leakage on multi-tenant instances",
+   "components": [
+    "Emulator EC2 instances",
+    "Application Load Balancer",
+    "ElastiCache Session Cache"
+   ],
+   "description": "If instances host multiple concurrent players (tenancy is unspecified, so this is an assumption to verify), a sandbox escape or shared instance-state bug exposes other players' input streams, sessions, and save data rather than just the attacker's own. Tenancy-per-instance determines whether every escape in this model has single-player or multi-player blast radius.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted NAT egress as the shared C2 and exfiltration channel",
+   "components": [
+    "NAT Gateway",
+    "Emulator EC2 instances",
+    "VPC"
+   ],
+   "description": "The NAT gateway is the sole egress for the private subnet with no destination, protocol, or DNS filtering shown, so every implant gets unrestricted command-and-control, DNS tunneling, and exfiltration routes for ROMs, secrets, and player data. Because all instances share one egress IP, a single abusive instance can also get that address blocklisted, degrading the service for the whole fleet.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    {\n      \"name\": \"Emulator EC2 instances (Auto Scaling Group, private subnet)\",\n      \"description\": \"Directly execute untrusted game code from ROMs and serve player traffic. Compromise of one instance yields code execution, all its IAM permissions, and network reach into every data service in the data subnet.\",\n      \"priority\": \"high\"\n    },\n    {\n      \"name\": \"Game ROM library on EFS (Game ROM Storage)\",\n      \"description\": \"Likely copyrighted third-party content; also the code the emulators execute. Theft is a legal/IP loss; tampering turns the ROM library into a supply-chain injection point against every emulator instance.\",\n      \"priority\": \"high\"\n    },\n    {\n      \"name\": \"Secrets Manager contents\",\n      \"description\": \"Holds credentials the emulator instances fetch (step 6b), likely RDS, ElastiCache, S3, and API keys. One leaked secret cascades into the data tier and asset stores.\",\n      \"priority\": \"high\"\n    },\n    {\n      \"name\": \"Instance IAM roles and the IAM permission graph\",\n      \"description\": \"Emulator instances hold roles granting EFS, RDS, ElastiCache, S3, Secrets Manager, CloudWatch, and SSM permissions. Over-broad roles are the lateral-movement backbone of this architecture.\",\n      \"priority\": \"high\"\n    },\n    {\n      \"name\": \"Session data in ElastiCache (Session Cache)\",\n      \"description\": \"Live player session state; Redis is frequently unauthenticated or on weak tokens, and session poisoning enables instance impersonation and player-account takeover.\",\n      \"priority\": \"medium\"\n    },\n    {\n      \"name\": \"Game save states in RDS (Game State DB)\",\n      \"description\": \"Persisted player data, potentially including payment-linked or account-identifying fields, plus integrity-critical save data for competitive play.\",\n      \"priority\": \"medium\"\n    },\n    {\n      \"name\": \"Game assets in S3 (Game Assets)\",\n      \"description\": \"Static content; integrity matters if instances load and render it, and bucket misconfiguration exposes it publicly or allows tampering.\",\n      \"priority\": \"medium\"\n    },\n    {\n      \"name\": \"Systems Manager control channel\",\n      \"description\": \"SSM can push commands to every emulator instance (step 5b). Compromising SSM access or the SSM agent's trust path is a fleet-wide remote-code-execution primitive.\",\n      \"priority\": \"high\"\n    },\n    {\n      \"name\": \"NAT gateway egress\",\n      \"description\": \"Sole outbound path for the private subnet. Compromised instances exfiltrate ROMs, secrets, and player data through it, or abuse it for cryptomining callbacks.\",\n      \"priority\": \"medium\"\n    },\n    {\n      \"name\": \"Availability of the streaming game service\",\n      \"description\": \"Players play in real time; the ALB, the ASG, and the emulator instances are all single-points-of-failure for revenue-generating uptime.\",\n      \"priority\": \"medium\"\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"name\": \"Public ALB endpoint (via WAF and Shield)\",\n      \"description\": \"The only internet-facing route into the system (steps 1-2). Players send game requests and receive streamed video/input. All request content here is attacker-controlled.\",\n      \"exposure\": \"internet\"\n    },\n    {\n      \"name\": \"Emulator game-code execution surface\",\n      \"description\": \"Emulators natively execute ROM code loaded from EFS and assets from S3 (steps 4a/4b). If any ROM or asset upload path exists, this is code execution by design on the target host.\",\n      \"exposure\": \"depends on ROM ingestion path, which the diagram leaves implicit\"\n    },\n    {\n      \"name\": \"SSM agent on emulator instances\",\n      \"description\": \"Step 5b: SSM pushes control commands to instances. Any principal able to reach SSM's control plane for these instances inherits shell-level access to the farm.\",\n      \"exposure\": \"AWS API, reachable with stolen credentials anywhere\"\n    },\n    {\n      \"name\": \"Secrets Manager API\",\n      \"description\": \"Step 6b: instances pull secrets. Attackers with the instance role's credentials can replay those reads from anywhere in the region.\",\n      \"exposure\": \"AWS API\"\n    },\n    {\n      \"name\": \"Data-tier endpoints: ElastiCache, RDS, EFS\",\n      \"description\": \"Steps 3a/3b/4a. Reachable from the emulator subnet; compromise of any instance or an over-permissive security group makes these directly attackable.\",\n      \"exposure\": \"private subnet, VPC-internal\"\n    },\n    {\n      \"name\": \"S3 Game Assets bucket\",\n      \"description\": \"Step 4b. Potentially internet-reachable if bucket policy or presigned URLs are misconfigured, and writable if players upload content.\",\n      \"exposure\": \"AWS API, possibly internet\"\n    },\n    {\n      \"name\": \"CloudWatch logs and metrics\",\n      \"description\": \"Step 5a. Instances write observability data; log injection can poison alerts, and unredacted secrets in logs become a secondary leak path.\",\n      \"exposure\": \"AWS API\"\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"boundary\": \"Internet to WAF/Shield/ALB\",\n      \"description\": \"Crossing from untrusted player networks into AWS edge services. WAF and Shield filter volumetric and pattern attacks, but all application-layer traffic (streaming protocol, session tokens, input events) remains untrusted as it reaches the ALB.\",\n      \"crosses\": [\"user requests\", \"streamed content\"]\n    },\n    {\n      \"boundary\": \"ALB (public subnet) to emulator instances (private subnet)\",\n      \"description\": \"Load-balanced traffic crosses from the public-facing tier into the compute tier. Ingress rules here determine whether instances are reachable only on the streaming port or more broadly.\",\n      \"crosses\": [\"routed game requests\"]\n    },\n    {\n      \"boundary\": \"Emulator tier to data services subnet\",\n      \"description\": \"Every emulator instance can reach ElastiCache, RDS, and EFS. Security groups and Redis/AuthN settings decide whether one compromised instance means whole-tier compromise.\",\n      \"crosses\": [\"session data\", \"save states\", \"ROM reads\"]\n    },\n    {\n      \"boundary\": \"Instance IAM roles to AWS control plane\",\n      \"description\": \"Steps 6a/6b: instance profiles call Secrets Manager, S3, CloudWatch, and SSM. Instance-role credentials are a distinct boundary: stolen via SSRF or metadata-service abuse they become valid AWS API callers outside the VPC.\",\n      \"crosses\": [\"secrets reads\", \"permissions\", \"SSM control\"]\n    },\n    {\n      \"boundary\": \"Management plane to fleet\",\n      \"description\": \"CloudWatch and SSM (steps 5a/5b) connect the monitoring tier to instances. This is a bidirectional boundary: instances push metrics out, SSM pushes commands in. SSM access equals fleet control and must be modelled as the highest-privilege path in the system.\",\n      \"crosses\": [\"metrics\", \"control commands\"]\n    },\n    {\n      \"boundary\": \"Private subnet to internet via NAT Gateway\",\n      \"description\": \"The single egress choke point. Outbound is permitted broadly by default; nothing in the diagram restricts destination or protocol, so any compromised component can reach command-and-control or exfiltration endpoints.\",\n      \"crosses\": [\"outbound updates\", \"DNS\", \"potentially malicious callbacks\"]\n    },\n    {\n      \"boundary\": \"ROM/asset content into executed code\",\n      \"description\": \"Data from EFS and S3 (steps 4a/4b) crosses from 'stored content' into 'executing instructions' on the emulator. This content-to-code boundary is unique to this architecture and is the key trust transition: it converts storage integrity compromises into host compromises.\",\n      \"crosses\": [\"ROMs\", \"assets\"]\n    }\n  ],\n  \"attackers\": [\n    {\n      \"profile\": \"Malicious or curious player\",\n      \"capability\": \"Full control of client and of everything sent through the WAF/ALB\",\n      \"goals\": [\"Free compute for their own games or workloads\", \"Access other players' sessions or saves\", \"Burst resource limits and steal emulator time\"]\n    },\n    {\n      \"profile\": \"Player uploading content (if uploads exist)\",\n      \"capability\": \"Supplies ROMs or assets that the fleet will execute\",\n      \"goals\": [\"Arbitrary code execution on an emulator instance\", \"Crypto-mining inside the trusted private subnet\"]\n    },\n    {\n      \"profile\": \"Credential thief\",\n      \"capability\": \"Steals IAM role credentials via SSRF against the metadata service, leaked keys, or phishing\",\n      \"goals\": [\"Read Secrets Manager (6b)\", \"Use SSM for fleet-wide RCE (5b)\", \"Read S3/EFS ROM library\"]\n    },\n    {\n      \"profile\": \"Lateral mover after initial instance compromise\",\n      \"capability\": \"Shell on one emulator instance, holds its instance role, and sits inside the data subnet's trust zone\",\n      \"goals\": [\"Dump ElastiCache sessions\", \"Read or tamper with RDS save states\", \"Exfiltrate ROMs via NAT\", \"Move across the ASG\"]\n    },\n    {\n      \"profile\": \"IP/piracy-focused attacker\",\n      \"capability\": \"Read access to EFS or S3 (via role abuse or bucket misconfiguration)\",\n      \"goals\": [\"Mass-copy the copyrighted ROM library\", \"Publish assets\"]\n    },\n    {\n      \"profile\": \"Availability attacker\",\n      \"capability\": \"Internet-scale traffic toward the ALB, or a way to trigger expensive per-request operations\",\n      \"goals\": [\"Disrupt the real-time service\", \"Drive ASG scale-out for cost exhaustion\"]\n    },\n    {\n      \"profile\": \"Malicious insider or over-privileged operator\",\n      \"capability\": \"Legitimate SSM/IAM/Secrets Manager access\",\n      \"goals\": [\"Backdoor ROMs for supply-chain compromise\", \"Quietly harvest player data\"]\n    }\n  ],\n  \"steps\": [\n    {\n      \"order\": 1,\n      \"step\": \"Model the internet-facing request path (Users -> WAF -> Shield -> ALB -> emulators[0])\",\n      \"rationale\": \"Highest-exposure surface and the shortest path from attacker control to a host running untrusted code. Establish what the WAF does and does not filter (streaming protocols, WebSocket upgrades, oversized input frames), then how the ALB authenticates players before an instance is selected.\",\n      \"outputs\": [\"Threats for unauthenticated/underspecified player identity\", \"Rate-limit and DDoS residual risk\", \"Request-smuggling or protocol-abuse findings\"]\n    },\n    {\n      \"order\": 2,\n      \"step\": \"Threat-model the emulator instance as an execution sandbox\",\n      \"rationale\": \"The architecture's defining risk: emulators execute ROM code. Analyse escape from emulated game to host OS, then host to fleet via the shared IAM role and subnet.\",\n      \"outputs\": [\"Sandbox-escape and shared-instance risks\", \"Whether instances are single-tenant per session\", \"Per-instance and shared-state compromise blast radius\"]\n    },\n    {\n      \"order\": 3,\n      \"step\": \"Trace the content-to-code boundary (EFS ROMs, S3 assets -> emulators[1])\",\n      \"rationale\": \"This is the highest-impact trust crossing in the design. Determine who can write to EFS and S3, whether uploads are scanned, and what a poisoned ROM achieves on load.\",\n      \"outputs\": [\"ROM ingestion and integrity threats\", \"Bucket/EFS write-permission findings\", \"Supply-chain compromise scenarios\"]\n    },\n    {\n      \"order\": 4,\n      \"step\": \"Analyse the data tier (ElastiCache, RDS, EFS) from a compromised-instance perspective\",\n      \"rationale\": \"Assume step 2 succeeded, then walk steps 3a/3b: session hijacking in Redis, save-state tampering and player-data exposure in RDS, ROM theft from EFS. Check security-group scope and Redis AuthN as the mitigations under test.\",\n      \"outputs\": [\"Lateral-movement map from one instance to all three data stores\", \"AuthN/AuthZ gaps\", \"Data-exposure findings\"]\n    },\n    {\n      \"order\": 5,\n      \"step\": \"Model the AWS control-plane surface: IAM roles, Secrets Manager, and instance metadata\",\n      \"rationale\": \"Steps 6a/6b grant instances secrets and permissions. Examine role scope (least privilege vs. wildcard policies), Secrets Manager read paths, and metadata-service SSRF as the credential-theft route; every prior step's blast radius depends on this privilege ceiling.\",\n      \"outputs\": [\"Credential-theft scenarios\", \"Least-privilege gaps in instance roles\", \"Secrets-payload leak paths\"]\n    },\n    {\n      \"order\": 6,\n      \"step\": \"Threat-model the management plane (SSM and CloudWatch)\",\n      \"rationale\": \"Step 5b makes SSM a remote-execution channel into every instance. Analyse who can invoke SSM, whether agent tampering is detected, and whether CloudWatch (5a) would actually surface any of the attacks found in steps 2-5. Detection coverage closes the loop on the earlier findings.\",\n      \"outputs\": [\"Fleet-RCE-via-SSM scenarios\", \"Log-injection and alert-bypass risks\", \"Detection-coverage gaps for each prior threat\"]\n    },\n    {\n      \"order\": 7,\n      \"step\": \"Model egress and the NAT Gateway choke point\",\n      \"rationale\": \"Exfiltration and callbacks for every compromise found so far funnel through the NAT gateway. Assess whether egress is restricted, whether DNS/protocol filtering exists, and what the cost-abuse profile looks like for a mining implant on the ASG.\",\n      \"outputs\": [\"Exfiltration routes\", \"Command-and-control feasibility\", \"Egress-hardening recommendations\"]\n    },\n    {\n      \"order\": 8,\n      \"step\": \"Model availability and abuse-of-scale attacks against the ALB/ASG\",\n      \"rationale\": \"Real-time gaming is latency- and availability-sensitive. Examine request patterns that force ASG scale-out (cost exhaustion), Shield's residual gaps for application-layer floods, and single-instance session affinity as a failure multiplier.\",\n      \"outputs\": [\"Availability threat list\", \"Cost-exhaustion scenarios\", \"Scale-out abuse findings\"]\n    },\n    {\n      \"order\": 9,\n      \"step\": \"Consolidate: rank threats by likelihood x impact, map mitigations to components, and list open questions\",\n      \"rationale\": \"Produce the final model. Several high-impact threats depend on details the diagram leaves unspecified (ROM upload path, per-instance tenancy, egress controls, WAF rule set), so record each as an explicit assumption to verify.\",\n      \"outputs\": [\"Prioritised threat register\", \"Mitigation-to-component mapping\", \"Assumptions and open questions to confirm with the system owners\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 911,
+    "output_tokens": 3724,
+    "cache_read_input_tokens": 2432,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 7216,
+    "thinking_tokens": 0,
+    "ttft_ms": 2427
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "{\"threats\": [{\"name\": \"Emulator sandbox escape to host OS\", \"components\": [\"Emulator EC2 instances (Auto Scaling Group, private subnet)\", \"EFS Game ROM Storage\", \"Application Load Balancer\"], \"description\": \"Players stream attacker-controlled input into emulators that natively execute ROM code on the host, so a bug in the emulator core or its video/audio/input handling yields native code execution on a private-subnet EC2 instance. The attacker then holds the instance IAM role, network reach to ElastiCache, RDS, and EFS, and a foothold in the fleet.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"ROM poisoning on EFS as a supply-chain injection into the fleet\", \"components\": [\"EFS Game ROM Storage\", \"Emulator EC2 instances\", \"IAM\"], \"description\": \"Anyone with write access to EFS (a compromised instance whose role allows write-back, an insider, or a weak EFS access point policy) can plant a crafted ROM that the next instance to load it executes, converting storage tampering into host RCE. Because every instance in the ASG trusts the same ROM library, one poisoned file compromises the fleet over time.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"SSM control channel used for fleet-wide remote code execution\", \"components\": [\"Systems Manager\", \"Emulator EC2 instances\", \"IAM\"], \"description\": \"Step 5b makes SSM a command channel into every emulator instance; any principal with ssm:SendCommand or StartSession rights, whether an over-privileged operator, phished admin, or stolen credentials, gets shell-level execution on the whole farm from anywhere in the region. SSM access is functionally a master key to the emulator fleet and must be treated as the highest-privilege path in the system.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Instance-role credential theft via metadata service SSRF\", \"components\": [\"Emulator EC2 instances\", \"IAM\", \"Secrets Manager\", \"Systems Manager\"], \"description\": \"An SSRF in the streaming application or a sandbox escape lets the attacker query the EC2 instance metadata service; if IMDSv2 is not enforced and hop limits allow it, they harvest the instance profile credentials and replay them against Secrets Manager (6b), S3, CloudWatch, and SSM from outside the VPC. This turns a VPC-internal compromise into a portable AWS control-plane compromise.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Over-broad instance IAM role as the lateral-movement backbone\", \"components\": [\"IAM\", \"Emulator EC2 instances\", \"Secrets Manager\", \"S3 Game Assets\", \"EFS Game ROM Storage\"], \"description\": \"A single emulator role appears to span EFS, RDS, ElastiCache, S3, Secrets Manager, CloudWatch, and SSM; any wildcard policy means one compromised instance can read the ROM library, dump secrets, and pivot across the entire data tier with no further exploit. The scope of this role sets the blast radius of nearly every other threat in this model.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Secrets Manager payload leak cascading into the data tier\", \"components\": [\"Secrets Manager\", \"Emulator EC2 instances\", \"RDS Game State DB\", \"ElastiCache Session Cache\"], \"description\": \"Instances pull RDS, Redis, and API credentials at runtime (6b); an attacker with the instance role, or a hook on the instance process, can dump the full secret payload and then authenticate directly to the data tier without needing the instance at all. One leaked secret cascades into save-state and session compromise with valid credentials that persist after the instance is terminated.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"ElastiCache session hijacking and poisoning\", \"components\": [\"ElastiCache Session Cache\", \"Emulator EC2 instances\"], \"description\": \"If the Redis-compatible cache runs without AUTH (common default) and its security group admits the whole emulator subnet, a compromised instance can enumerate session keys, poison session state, and impersonate any active player on any instance. Session poisoning becomes both account takeover and cross-player lateral movement.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"RDS Game State DB tampering and player-data exposure\", \"components\": [\"RDS Game State DB\", \"Emulator EC2 instances\", \"Secrets Manager\"], \"description\": \"From a compromised instance on the 3b path, the attacker reads player records (potentially account- or payment-linked fields) and tampers with save states, destroying competitive integrity and enabling targeted griefing. Long-lived database credentials retrieved from Secrets Manager keep this access alive even after the instance is replaced by the ASG.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Mass ROM-library exfiltration through NAT egress\", \"components\": [\"EFS Game ROM Storage\", \"NAT Gateway\", \"Emulator EC2 instances\"], \"description\": \"An instance or stolen role with EFS read access can stream the copyrighted ROM library out through the NAT gateway, whose egress is unrestricted and unmonitored, causing an IP/legal loss with no in-path detection. The same path serves the piracy-focused attacker who needs only read access via role abuse or a compromised instance.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"S3 Game Assets bucket misconfiguration\", \"components\": [\"S3 Game Assets\", \"IAM\"], \"description\": \"A public-read bucket policy or broad presigned URLs expose game assets to the internet, while a writable bucket (or player uploads landing there) turns step 4b into a code-injection path since instances load and render this content. Bucket-policy drift is silent and unmonitored in this architecture.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Player-supplied content upload executed as game code\", \"components\": [\"Application Load Balancer\", \"S3 Game Assets\", \"EFS Game ROM Storage\", \"Emulator EC2 instances\"], \"description\": \"If any upload path exists (the diagram leaves ingestion implicit, so this is an explicit assumption to verify), a player who uploads a ROM or asset supplies the exact bytes the fleet executes; without scanning, signing, or format validation this is remote code execution by design. Even without direct player uploads, whatever principals can write to EFS/S3 are the prime supply-chain targets.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"WAF and Shield blind spots for streaming-protocol abuse\", \"components\": [\"WAF\", \"Shield\", \"Application Load Balancer\", \"Emulator EC2 instances\"], \"description\": \"WAF managed rules largely cover HTTP request patterns, not the WebSocket/streaming frames that carry attacker-controlled input to the emulator hosts; oversized frames, ALB-to-instance request smuggling, and protocol-abuse sequences pass through to the instances. Shield stops volumetric floods but does nothing about this application-layer content.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Player identity and session-token spoofing at the ALB\", \"components\": [\"Application Load Balancer\", \"Users\", \"Emulator EC2 instances\"], \"description\": \"If player identity is just a token on the wire that the ALB and instance layer do not validate per request, a stolen or forged token attaches an attacker to another player's live emulator session, and unauthenticated requests let anyone squat free emulator compute. The diagram shows no explicit authentication step between WAF and the instances.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"ASG scale-out abuse for cost exhaustion\", \"components\": [\"Auto Scaling Group\", \"Application Load Balancer\", \"Emulator EC2 instances\"], \"description\": \"Cheap requests that trigger expensive emulator launches can pump an ASG scaling metric and force unbounded scale-out, exhausting budget or hitting service quotas and stopping legitimate capacity. Shield and WAF do not rate-limit against scaling-policy abuse, and per-instance emulator cost makes this asymmetric in the attacker's favor.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Application-layer flood against finite emulator capacity\", \"components\": [\"Shield\", \"WAF\", \"Application Load Balancer\", \"Auto Scaling Group\"], \"description\": \"Shield absorbs L3/L4 volumetric attacks, but slow, low-rate application-layer floods (mass valid-looking session setups, half-open streams, rapid reconnects) exhaust the instance-bound capacity of a real-time streaming service whose capacity is inherently one-session-per-instance. This degrades paying players without tripping DDoS mitigations.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Cryptomining implant on the emulator fleet\", \"components\": [\"Emulator EC2 instances\", \"NAT Gateway\", \"Auto Scaling Group\"], \"description\": \"An implant arriving via sandbox escape or a poisoned ROM monetizes the compute of a scaling ASG and reaches mining pools through the NAT gateway, whose egress has no destination or protocol restriction. The cost abuse doubles as resource denial-of-service against legitimate player sessions.\", \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"CloudWatch log and metric poisoning\", \"components\": [\"Cloudwatch\", \"Emulator EC2 instances\"], \"description\": \"Instances control what they emit on the 5a path, so a compromised host can inject misleading metrics, suppress the indicators of the attacks above, or write secrets and player data into log lines that persist in CloudWatch beyond instance termination. Poisoned observability defeats the detection that should catch everything else in this model.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Repudiation\"]}, {\"name\": \"SSM and monitoring-agent tampering for detection bypass\", \"components\": [\"Systems Manager\", \"Cloudwatch\", \"Emulator EC2 instances\"], \"description\": \"An attacker with host shell can disable or neuter the SSM and CloudWatch agents, letting a compromised instance silently drop out of management view and making subsequent actions unlogged and unattributable. The same repudiation gap hides insider use of the SSM control channel.\", \"stride\": [\"Repudiation\", \"Tampering\"]}, {\"name\": \"Cross-player data leakage on multi-tenant instances\", \"components\": [\"Emulator EC2 instances\", \"Application Load Balancer\", \"ElastiCache Session Cache\"], \"description\": \"If instances host multiple concurrent players (tenancy is unspecified, so this is an assumption to verify), a sandbox escape or shared instance-state bug exposes other players' input streams, sessions, and save data rather than just the attacker's own. Tenancy-per-instance determines whether every escape in this model has single-player or multi-player blast radius.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted NAT egress as the shared C2 and exfiltration channel\", \"components\": [\"NAT Gateway\", \"Emulator EC2 instances\", \"VPC\"], \"description\": \"The NAT gateway is the sole egress for the private subnet with no destination, protocol, or DNS filtering shown, so every implant gets unrestricted command-and-control, DNS tunneling, and exfiltration routes for ROMs, secrets, and player data. Because all instances share one egress IP, a single abusive instance can also get that address blocklisted, degrading the service for the whole fleet.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 3077,
+    "output_tokens": 6749,
+    "cache_read_input_tokens": 3264,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 13812,
+    "thinking_tokens": 0,
+    "ttft_ms": 2536
+   },
+   "finish": "stop"
+  }
+ ]
+}

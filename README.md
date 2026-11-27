@@ -1,0 +1,55 @@
+# Would It Say That About Any System?
+
+Code, generations, judge decisions and human labels for the paper
+**"Would It Say That About Any System? Swap Tests Expose Generic Credit in LLM Threat-Model Evaluation"**
+(Samrudh Vandakudari, Pranav Aggarwal). Paper source and PDF: `paper/`.
+
+LLM threat models are usually scored by *coverage* of an expert threat list. We add three cheap controls
+to ACSE-Eval (and ten CNCF projects): a **swap test** (score each output against a different system's
+expert list), a **fixed checklist** of 20 generic STRIDE cloud threats, and two model-free **component
+templates** that attach canned threats to the system's own components.
+
+## Rebuild every table (no API calls)
+
+```bash
+bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> out/*.md
+```
+
+| Output | Paper |
+|---|---|
+| `out/acse_primary.md`, `out/acse_kimi.md`, `out/acse_gpt_direct.md` | Tables 1, 2, ablation, agent setups (per judge) |
+| `out/acse_kimi_paid.md` | Appendix: pilot with a different provider and judge |
+| `out/cncf_kimi.md`, `out/cncf_gpt_direct.md` | CNCF section |
+| `out/templates.md` | Component-template table, order test, baseline union |
+| `out/decompose.md` | Coverage decomposition and name-only split |
+| `out/validation.md` | Judge validation on paraphrases and near-miss decoys |
+| `out/judge_agreement.md` | Judge-agreement table and related kappas |
+
+## Layout
+
+- `src/`: generation (`run.py gen`), judging (`run.py judge`), judge validation, analysis scripts, the
+  blind labelling tool.
+- `data/acse-eval/`: ACSE-Eval (100 AWS systems with expert threat models). `data/cncf/`: CNCF
+  TAG-Security assessments.
+- `runs/gen/<input>/<setup>/<model>/<system>.json`: generated threat lists.
+- `runs/judge/<judge>/<rule>/<input>/<setup>/<model>/<system>.json`: per-reference judge decisions
+  for the own list and the random and nearest swapped lists.
+- `runs/validate/`: decoy and paraphrase items and the judges' decisions on them.
+- `runs/labels/`: human-labelling pairs, the blind labelling page, human labels, and the agreement
+  decision rule (`LABEL_RULE.md`). AI-suggested labels are excluded.
+- `runs_cncf/`: the same for CNCF.
+
+## Re-running generation or judging
+
+This needs your own API access. Keys are read from files in `../river-keys/` (outside the repo) or the
+directory in `RIVER_KEYS_DIR`, and are never included here. Agent CLIs (Claude Code, Codex,
+Antigravity and one commercial agent CLI) must be installed and logged in. They expose no seed or
+temperature control, so reruns will differ. Model identifiers and access dates are in the paper's
+appendix.
+
+## Licences
+
+- Code (`src/`, `make_tables.sh`): MIT (`LICENSE`).
+- ACSE-Eval data and everything derived from it (`data/acse-eval/`, `runs/`): CC BY-SA 4.0, as
+  required by ACSE-Eval's licence (`LICENSE-DATA`).
+- CNCF material (`data/cncf/`, `runs_cncf/`): CC BY 4.0, after the CNCF TAG-Security documentation.

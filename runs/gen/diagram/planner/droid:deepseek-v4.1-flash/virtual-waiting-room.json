@@ -1,0 +1,336 @@
+{
+ "system": "virtual-waiting-room",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Admission-token signing key theft or substitution leads to total queue bypass",
+   "components": [
+    "Secrets Manager",
+    "token_lambda",
+    "queue_lambda",
+    "IAM Roles"
+   ],
+   "description": "All four Lambda functions in the VPC read the same Secrets Manager store, so the signature/JWT/HMAC key that token_lambda uses to mint admission tokens is reachable from queue_lambda and any other function. An attacker who exploits the lowest-trust function (or who is granted ssm/secretsmanager:GetSecretValue by an over-broad shared role) reads that key, then signs tokens offline with arbitrary identities and expiry. With a valid key the attacker mints unlimited admissions, skips the queue entirely, and the counter/concurrency cap downstream is defeated.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Queue position tampering in shared ElastiCache Redis state",
+   "components": [
+    "ElastiCache Redis",
+    "queue_lambda",
+    "counter_lambda",
+    "VPC"
+   ],
+   "description": "Queue order is the fairness guarantee and it lives in a Redis instance that every VPC-attached function can reach on a shared key space. If the poll/enqueue handler lets a client influence its own position key, or if position updates are a non-atomic read-modify-write, an attacker can rewrite their own rank, delete or reorder peers, or inflate the counter. This grants unauthorized priority and is the primary monetizable objective for a scalper.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudFront bypass via direct execute-api endpoint leaves edge controls advisory",
+   "components": [
+    "CloudFront",
+    "Public API Gateway",
+    "queue_lambda",
+    "token_lambda",
+    "S3"
+   ],
+   "description": "The Public API Gateway stage has its own execute-api hostname; unless a resource policy, shared secret header, or WAF-locked origin is enforced, an attacker resolves the raw endpoint and calls enqueue, poll, and token routes directly. That skips any CloudFront-attached WAF, geo rule, header normalization, and rate limit, and lets the client forge X-Forwarded-For so CloudFront-derived client identity is meaningless. It also bypasses the CloudFront-to-S3 OAC path if the bucket is not read-restricted.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No single-use or identity binding on admission tokens enables hoarding and replay",
+   "components": [
+    "token_lambda",
+    "counter_lambda",
+    "ElastiCache Redis",
+    "DynamoDB"
+   ],
+   "description": "If issuance does not bind a token to a session/user and enforce one-time consumption atomically in Redis or DynamoDB, a bot can request tokens at scale, stockpile them, and replay each one repeatedly. Token replay also succeeds when the TTL is long relative to the purchase window. The attacker gains reserved capacity far beyond their share without ever gaining a legitimate queue position.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Session hijack and fixation through weak binding in DynamoDB session state",
+   "components": [
+    "session_lambda",
+    "Private API Gateway",
+    "DynamoDB"
+   ],
+   "description": "DynamoDB holds user identity, token binding, and PII in a single session table with no ownership condition on lookups in the worst case. An attacker who guesses or reuses a session ID, or who creates a session and then forces a victim's client to adopt it, gets session_lambda to write token binding for another user. This yields account takeover, access to the victim's queue position and admission, and disclosure of personal data.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-broad or shared Lambda execution role escalates low-trust functions into the token mint",
+   "components": [
+    "IAM Roles",
+    "queue_lambda",
+    "token_lambda",
+    "counter_lambda",
+    "session_lambda"
+   ],
+   "description": "The diagram attaches one IAM node to all four functions, implying a single broad role. A compromised queue_lambda can then invoke token_lambda, read the signing key, or assume/modify the role to gain counter and session writes it was never meant to have. Least-privilege separation between queue, token, counter, and session functions is what prevents a minor RCE from becoming full queue control.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Private API Gateway reachable from the public side, exposing counter and session functions",
+   "components": [
+    "Private API Gateway",
+    "counter_lambda",
+    "session_lambda",
+    "VPC",
+    "IAM Roles"
+   ],
+   "description": "The design splits public and private routes, but the diagram shows no enforced network path between them: no VPC endpoint resource policy, no custom domain restriction, and no evidence the stage is not publicly resolvable. If counter_lambda or session_lambda is reachable with the same IAM auth or no auth, an attacker calls counter decrements and session writes directly, bypassing queue_lambda's validation. The intended control plane then provides no isolation at all.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Forged or replayed EventBridge events drive counter and session changes out of band",
+   "components": [
+    "Eventbridge",
+    "counter_lambda",
+    "session_lambda",
+    "DynamoDB",
+    "IAM Roles"
+   ],
+   "description": "All four functions publish to one account-wide bus, and EventBridge events carry no proof of publisher origin. A rogue or compromised function, or any principal with PutEvents on the bus, can emit events shaped like legitimate counter decrements or session updates that downstream rules act on. It can also loop events to amplify invocations and cost if rules trigger Lambdas that re-publish.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated in-VPC Redis access exposes and rewrites all queue state",
+   "components": [
+    "ElastiCache Redis",
+    "VPC",
+    "Secrets Manager",
+    "Lambda"
+   ],
+   "description": "ElastiCache is reachable from any workload in the same subnet and security group, and if AUTH or in-transit TLS is not enabled, any compromised function or sidecar reads and rewrites every user's position. Secrets Manager holds Redis credentials, so a single function's secrets read also yields the datastore's keys if they are stored there. The blast radius of one workload compromise becomes the entire queue, not one user's entry.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Scalper bot flood consumes queue capacity and correlates accounts by shared signals",
+   "components": [
+    "CloudFront",
+    "Public API Gateway",
+    "queue_lambda",
+    "token_lambda",
+    "ElastiCache Redis"
+   ],
+   "description": "The edge has no visible bot-management control, so a scripted client can enqueue thousands of identities, poll quickly for position, and hoard admissions while looking like surge traffic. Without per-identity rate limiting and device/account correlation, proxy pools and disposable emails let the operator hold a disproportionate share of positions. The event is monetizable because the waiting room's fairness guarantee is what is being taken.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Volumetric flood exhausts Lambda concurrency, Redis connections, and drives cost amplification",
+   "components": [
+    "CloudFront",
+    "Public API Gateway",
+    "Lambda",
+    "ElastiCache Redis",
+    "DynamoDB",
+    "Eventbridge"
+   ],
+   "description": "A flood on the CloudFront and API Gateway entry points, or a direct call to the raw execute-api endpoint, scales unbounded Lambda invocations until account concurrency is exhausted, so the waiting room itself stops admitting legitimate users. Redis connection limits and DynamoDB write capacity saturate next, and every invocation plus data transfer adds spend at attacker-chosen rate. The attacker does not need to breach anything; the protection layer is the target.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Writable Secrets Manager secrets allow silent signing-key substitution",
+   "components": [
+    "Secrets Manager",
+    "IAM Roles",
+    "token_lambda"
+   ],
+   "description": "If any execution role has PutSecretValue or rotation rights on the token signing key, a compromised function replaces the key with attacker-controlled material instead of stealing it. Tokens minted by the legitimate flow then validate against the attacker's key or vice versa, and the substitution is invisible until users start failing. Rotation history is the only artifact that would reveal it.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Frontend JavaScript tampering in S3 poisons the token-fetch flow for every user",
+   "components": [
+    "S3",
+    "CloudFront",
+    "End Users"
+   ],
+   "description": "The waiting-room client is static content served through CloudFront from S3; if the bucket allows public read, over-broad object access, or any write path outside the pipeline, the attacker overwrites the JS bundle. Every user then loads code that exfiltrates admission tokens, redirects traffic to a phishing origin, or bypasses the poll loop. This is a single write that compromises all users at once.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lambda credential theft via SSRF to instance metadata",
+   "components": [
+    "Lambda",
+    "IAM Roles",
+    "VPC",
+    "DynamoDB",
+    "Secrets Manager"
+   ],
+   "description": "A request-driven function that fetches attacker-supplied URLs, or any SSRF in a dependency, can hit the instance metadata service and pull the function's temporary credentials if IMDSv1 is enabled or hop limits are loose. Those credentials carry whatever the shared role holds, so the attacker moves from code execution to reading secrets and rewriting queue and session state. Control-plane actions on IAM and Secrets Manager become reachable after that.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Non-atomic counter updates let issuance exceed the downstream concurrency cap",
+   "components": [
+    "counter_lambda",
+    "ElastiCache Redis",
+    "token_lambda",
+    "DynamoDB"
+   ],
+   "description": "counter_lambda and token_lambda both work against the same Redis counter, and if the check-and-increment is not a single atomic Redis operation, concurrent requests read the same pre-increment value. A burst then over-issues admissions past the configured cap, which is exactly the condition the waiting room exists to prevent. The downstream origin absorbs the overload while the counter's own record looks correct.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of Lambda layers, dependencies, or images",
+   "components": [
+    "Lambda",
+    "IAM Roles",
+    "Secrets Manager",
+    "ElastiCache Redis",
+    "Eventbridge"
+   ],
+   "description": "A poisoned layer, unpinned dependency, or swapped container image runs inside the VPC under the function's own role. Because Redis, DynamoDB, Secrets Manager, and EventBridge are all directly reachable from that runtime, the payload can read the signing key and rewrite queue state while producing no anomalous network behavior. Build-time access converts into persistent runtime access across all functions sharing the layer or role.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Rogue deployer or over-privileged CI/CD role rewrites code, secrets, and IAM",
+   "components": [
+    "IAM Roles",
+    "Secrets Manager",
+    "Lambda",
+    "CloudFront",
+    "Deployment pipeline"
+   ],
+   "description": "If the deployment role can update function code, write secrets, and pass roles, an insider can ship a backdoored token_lambda or alter the signing key and IAM trust policies while appearing as normal release activity. Control-plane actions bypass every runtime control, including origin lock-down and token single-use. Detection depends on pipeline and CloudTrail review, which is often absent on the deploy path.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Cross-user enumeration through shared queue and session key prefixes",
+   "components": [
+    "ElastiCache Redis",
+    "DynamoDB",
+    "queue_lambda",
+    "session_lambda"
+   ],
+   "description": "All users share the Redis key space and the DynamoDB session table, so a poll or lookup route that accepts a caller-supplied identity or position parameter and does not verify ownership returns other users' queue rank and session data. An attacker walks identifiers to enumerate positions, token bindings, and personal details. Missing per-user scoping turns a normal read path into bulk data exposure.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Tokens, session IDs, and PII leaked into CloudWatch logs and event payloads",
+   "components": [
+    "Lambda",
+    "CloudWatch logs",
+    "Eventbridge",
+    "API Gateway"
+   ],
+   "description": "Functions that log full request or response bodies, and EventBridge events that carry session or token material, put credentials and personal data into log groups readable by a broad set of principals. An attacker with any log-read permission harvests live tokens without touching Redis or secrets. Log retention and access scope determine how long and how widely this material is exposed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient detection coverage hides token-issuance spikes, position jumps, and secret reads",
+   "components": [
+    "CloudTrail",
+    "CloudWatch logs",
+    "Eventbridge",
+    "Secrets Manager",
+    "ElastiCache Redis"
+   ],
+   "description": "Without alerting on abnormal token issuance volume, sudden queue-position jumps, secret reads by unexpected roles, or unusual PutEvents rates, every attack above proceeds silently. Absent or tamperable audit records also let an actor deny actions after the fact. Detection gaps do not cause the breach but determine whether it runs for minutes or months.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"system\": \"Virtual Waiting Room on AWS\",\n  \"components\": [\n    \"CloudFront (distribution, edge cache, origin for S3 and Public API)\",\n    \"S3 (static waiting-room frontend assets)\",\n    \"Public API Gateway (queue_lambda, token_lambda routes)\",\n    \"Private API Gateway (counter_lambda, session_lambda routes)\",\n    \"Lambda: queue_lambda, token_lambda, counter_lambda, session_lambda (VPC-attached)\",\n    \"ElastiCache Redis (queue state: positions, counters, rate windows)\",\n    \"DynamoDB (session state)\",\n    \"EventBridge event bus (fan-out from all four Lambdas)\",\n    \"Secrets Manager (signing keys, Redis AUTH, shared secrets)\",\n    \"IAM Roles (API GW and Lambda execution roles)\"\n  ],\n  \"assets\": [\n    {\n      \"id\": \"A1\",\n      \"name\": \"Admission token signing key(s) in Secrets Manager\",\n      \"why\": \"Forging a valid token collapses the entire waiting-room control; whoever holds the key can mint unlimited admissions and bypass the queue for arbitrary users.\"\n    },\n    {\n      \"id\": \"A2\",\n      \"name\": \"Queue ordering and position state in Redis\",\n      \"why\": \"Integrity of positions is the fairness guarantee; tampering (reorder, jump, delete peers) grants unauthorized priority and is the primary monetizable objective for scalpers.\"\n    },\n    {\n      \"id\": \"A3\",\n      \"name\": \"DynamoDB session-state records (user identity, session/token binding, PII)\",\n      \"why\": \"Session hijack, fixation, or enumeration grants access as another user and leaks personal data.\"\n    },\n    {\n      \"id\": \"A4\",\n      \"name\": \"Token issuance and counter integrity (token_lambda, counter_lambda)\",\n      \"why\": \"Unlimited or skewed issuance breaks the concurrency cap that protects the downstream origin, defeating the system's purpose.\"\n    },\n    {\n      \"id\": \"A5\",\n      \"name\": \"All Secrets Manager secrets (Redis AUTH/TLS credentials, DB creds, JWT/HMAC keys)\",\n      \"why\": \"Single high-value secret store read by all four Lambdas; one compromised function yields the whole credential set.\"\n    },\n    {\n      \"id\": \"A6\",\n      \"name\": \"Lambda execution-role permissions and IAM trust policies\",\n      \"why\": \"Privilege escalation pivot: a queue function able to assume the token function's role or write secrets converts a low-sensitivity function into the token mint.\"\n    },\n    {\n      \"id\": \"A7\",\n      \"name\": \"Availability and cost ceiling of CloudFront, API Gateway, Lambda, Redis, DynamoDB\",\n      \"why\": \"The waiting room exists to absorb a thundering herd; a flood that exhausts Lambda concurrency or Redis connections takes down the protection layer and triggers cost amplification (unbounded invocation and data-transfer spend).\"\n    },\n    {\n      \"id\": \"A8\",\n      \"name\": \"EventBridge bus integrity (event authenticity and volume)\",\n      \"why\": \"All four functions publish to a shared bus; injected or replayed events can drive counter adjustments, session writes, or notification fan-out without passing through the queue.\"\n    },\n    {\n      \"id\": \"A9\",\n      \"name\": \"S3 static-content integrity (JS bundles served by CloudFront)\",\n      \"why\": \"Overwriting the frontend JS lets an attacker exfiltrate tokens, redirect traffic, or alter the token-fetch flow for every user.\"\n    },\n    {\n      \"id\": \"A10\",\n      \"name\": \"Audit and monitoring data (CloudTrail, Lambda logs, VPC flow logs, EventBridge archive)\",\n      \"why\": \"Absence or tampering blinds detection of the above; log content can also leak tokens, session IDs, and PII.\"\n    },\n    {\n      \"id\": \"A11\",\n      \"name\": \"Tenant/user isolation in shared queue and session structures\",\n      \"why\": \"All users share Redis keys and DynamoDB tables; a missing per-user scoping check turns normal read access into cross-user data exposure.\"\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"id\": \"E1\",\n      \"name\": \"CloudFront distribution (public internet)\",\n      \"surface\": \"HTTPS on the distribution domain; default and path behaviors to S3 and to Public API Gateway\"\n    },\n    {\n      \"id\": \"E2\",\n      \"name\": \"Public API Gateway routes (queue enqueue/poll, token issue)\",\n      \"surface\": \"POST/GET on execute-api or custom domain; request bodies, query params, position lookups\"\n    },\n    {\n      \"id\": \"E3\",\n      \"name\": \"Direct execute-api endpoint of Public API Gateway (CloudFront bypass)\",\n      \"surface\": \"If the stage is REGIONAL/EDGE without a resource policy restricting to the CloudFront origin, attackers can call the origin directly, skipping any CloudFront-attached WAF, geo rules, or rate limits\"\n    },\n    {\n      \"id\": \"E4\",\n      \"name\": \"Private API Gateway (counter_lambda, session_lambda)\",\n      \"surface\": \"Diagram shows no CloudFront edge to it, so treat its reachability as an unverified assumption: check for VPC endpoint resource policy, custom domain, or accidental public stage\"\n    },\n    {\n      \"id\": \"E5\",\n      \"name\": \"S3 static-content bucket\",\n      \"surface\": \"Direct object GET/PUT if the bucket grants public or over-broad access instead of enforcing CloudFront OAC only\"\n    },\n    {\n      \"id\": \"E6\",\n      \"name\": \"EventBridge PutEvents / bus API\",\n      \"surface\": \"Bus resource policy and identity-based policy; also Lambda-to-Lambda event injection if the bus is account-wide with permissive rules\"\n    },\n    {\n      \"id\": \"E7\",\n      \"name\": \"Secrets Manager API (GetSecretValue, PutSecretValue, rotation)\",\n      \"surface\": \"Resource policy plus execution-role permissions; writable secrets allow silent key substitution\"\n    },\n    {\n      \"id\": \"E8\",\n      \"name\": \"AWS control plane / IAM (console, CLI, AssumeRole)\",\n      \"surface\": \"Reachable via leaked long-lived keys or SSRF from a Lambda to the instance metadata service if IMDSv1 is enabled\"\n    },\n    {\n      \"id\": \"E9\",\n      \"name\": \"ElastiCache Redis endpoint (in-VPC)\",\n      \"surface\": \"Reachable from any workload in the same security group/subnet; AUTH and in-transit TLS state determine whether a compromised Lambda can read or rewrite all queue state\"\n    },\n    {\n      \"id\": \"E10\",\n      \"name\": \"DynamoDB session table (in-VPC workloads)\",\n      \"surface\": \"Direct item read/write by any principal holding a permitted role; conditional-write usage determines race safety\"\n    },\n    {\n      \"id\": \"E11\",\n      \"name\": \"Deployment pipeline and Lambda packaging (layers, container images, env vars)\",\n      \"surface\": \"Build-time write path into every function's runtime\"\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"id\": \"TB1\",\n      \"from\": \"Internet (untrusted)\",\n      \"to\": \"CloudFront edge\",\n      \"risk\": \"No trust in client identity, IP, headers, or TLS session; attacker controls all request content including X-Forwarded-For and Host.\"\n    },\n    {\n      \"id\": \"TB2\",\n      \"from\": \"CloudFront\",\n      \"to\": \"Public API Gateway origin\",\n      \"risk\": \"Origin must verify the request actually came from the distribution; otherwise the CDN's WAF/throttling is advisory and E3 bypasses it. Headers trusted from the edge (client IP, geo) are attacker-influenceable if the edge is skipped.\"\n    },\n    {\n      \"id\": \"TB3\",\n      \"from\": \"CloudFront\",\n      \"to\": \"S3 origin\",\n      \"risk\": \"Bucket must accept reads only via OAC; a public-read or writable bucket crosses this boundary the wrong way and enables content tampering (A9).\"\n    },\n    {\n      \"id\": \"TB4\",\n      \"from\": \"Public API Gateway (internet-facing)\",\n      \"to\": \"VPC-attached Lambda compute (queue_lambda, token_lambda)\",\n      \"risk\": \"Anonymous or lightly-authenticated input reaches code holding Redis, DynamoDB, EventBridge, and Secrets Manager permissions; input validation and per-user authorization live here.\"\n    },\n    {\n      \"id\": \"TB5\",\n      \"from\": \"Public API / public functions\",\n      \"to\": \"Private API / counter_lambda and session_lambda\",\n      \"risk\": \"The design intends a split control plane, but the diagram shows no enforced path between them; if session_lambda is reachable from the public side or shares a role with the public functions, the split provides no isolation.\"\n    },\n    {\n      \"id\": \"TB6\",\n      \"from\": \"Lambda (in VPC)\",\n      \"to\": \"AWS managed services (DynamoDB, Secrets Manager, EventBridge)\",\n      \"risk\": \"Traffic leaves the VPC; needs VPC endpoints or NAT, and IAM specifies who may call what. Over-broad role policies here are the main lateral-movement enabler (A6).\"\n    },\n    {\n      \"id\": \"TB7\",\n      \"from\": \"Lambda execution role\",\n      \"to\": \"Secrets Manager secrets\",\n      \"risk\": \"All four functions read the same store; without per-secret, per-function policies the least-trusted function can read the token signing key.\"\n    },\n    {\n      \"id\": \"TB8\",\n      \"from\": \"Lambda\",\n      \"to\": \"ElastiCache Redis (shared queue state)\",\n      \"risk\": \"In-VPC reachability plus AUTH/TLS determines whether a single compromised function can read or rewrite every user's position.\"\n    },\n    {\n      \"id\": \"TB9\",\n      \"from\": \"Lambda (publisher)\",\n      \"to\": \"EventBridge bus and downstream event targets\",\n      \"risk\": \"Events are self-asserted by the publisher; there is no inherent proof of origin, so a compromised or rogue function can forge events such as counter decrements or session updates.\"\n    },\n    {\n      \"id\": \"TB10\",\n      \"from\": \"User (tenant)\",\n      \"to\": \"User (tenant)\",\n      \"risk\": \"Shared Redis keys and DynamoDB table mean any missing owner check yields cross-user reads or writes on queue position, token, and session data.\"\n    },\n    {\n      \"id\": \"TB11\",\n      \"from\": \"AWS account / control plane and deployment pipeline\",\n      \"to\": \"All resources\",\n      \"risk\": \"API and Lambda runtime trust ultimately rests on IAM and on the deploy path; leaked keys or a poisoned build bypass every runtime control.\"\n    }\n  ],\n  \"attackers\": [\n    {\n      \"id\": \"T1\",\n      \"name\": \"Scalper / automated ticket bot operator\",\n      \"capability\": \"Scripted high-volume clients that enqueue thousands of times, poll quickly for position, and hoard tokens; motivated by resale value and hard to distinguish from legitimate surge traffic.\"\n    },\n    {\n      \"id\": \"T2\",\n      \"name\": \"Organized fraud group with proxy and bot-farm infrastructure\",\n      \"capability\": \"Residential proxy pools, many disposable email/identity sets, and request-shaping to look human; defeats IP- and simple fingerprint-based limiting.\"\n    },\n    {\n      \"id\": \"T3\",\n      \"name\": \"Volumetric and application-layer DoS actor\",\n      \"capability\": \"Floods E1/E2/E3 to exhaust Lambda concurrency, Redis connections, and API Gateway throttle, aiming to take the waiting room down and drive cost amplification on A7.\"\n    },\n    {\n      \"id\": \"T4\",\n      \"name\": \"Opportunistic cloud-credential attacker\",\n      \"capability\": \"Stolen or leaked IAM keys, publicly readable secrets, SSRF from a Lambda to the metadata service, or an unauthenticated admin route; objective is control-plane write access to IAM, Secrets Manager, or code.\"\n    },\n    {\n      \"id\": \"T5\",\n      \"name\": \"Malicious or compromised workload / supply-chain attacker\",\n      \"capability\": \"A poisoned Lambda layer, dependency, or container image, or exploited code in one function; lives inside the VPC and can reach Redis, DynamoDB, Secrets Manager, and the event bus under the function's own role.\"\n    },\n    {\n      \"id\": \"T6\",\n      \"name\": \"Curious or motivated end user\",\n      \"capability\": \"Reads and replays their own token, tampers with session IDs, replays captured queue responses, or probes for IDOR in position and session lookups; low sophistication, high volume of attempts.\"\n    },\n    {\n      \"id\": \"T7\",\n      \"name\": \"Malicious insider or rogue deployer\",\n      \"capability\": \"AWS console or pipeline access, or the ability to alter secrets, IAM policies, and function code; can operate while appearing as normal deployment activity.\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"order\": 1,\n      \"name\": \"Validate the architecture against reality\",\n      \"focus\": \"Confirm each claimed node, connection, and isolation control with actual configuration rather than the diagram. Specifically resolve: does CloudFront actually front both S3 and the Public API; is the Private API genuinely private (VPC endpoint, resource policy) and who can call it; do all four functions share one role or have distinct roles; are there VPC endpoints or NAT for DynamoDB, Secrets Manager, and EventBridge.\"\n    },\n    {\n      \"order\": 2,\n      \"name\": \"Map public reachability and enumerate entry points\",\n      \"focus\": \"Recon E1 to E11: resolve the distribution domain, discover the raw execute-api endpoint for the Public API stage, test S3 bucket listing and object access, test EventBridge PutEvents authorization from an external principal, and confirm whether any stage is unintentionally public. This establishes the true external attack surface.\"\n    },\n    {\n      \"order\": 3,\n      \"name\": \"Analyze the edge-to-origin boundary (TB1, TB2, TB3, E1, E3, E5)\",\n      \"focus\": \"Determine whether the Public API can be reached without CloudFront, whether origin requests are authenticated to the distribution, whether any WAF or bot control exists at all (none appears in the diagram), and whether the S3 bucket enforces OAC-only access with write protection.\"\n    },\n    {\n      \"order\": 4,\n      \"name\": \"Analyze queue-state integrity and fairness in Redis (A2, A11, TB8, E9)\",\n      \"focus\": \"Inspect key design, data structures, and the atomicity of position assignment and counter updates across queue_lambda, token_lambda, and counter_lambda. Look for read-modify-write races, cross-user key access without ownership checks, unauthenticated Redis access, and whether a client can influence its own position.\"\n    },\n    {\n      \"order\": 5,\n      \"name\": \"Analyze admission-token issuance and session lifecycle (A1, A3, A4, TB7, TB9, E2, E6)\",\n      \"focus\": \"Check token format, signing algorithm and key handling, TTL, binding to session and identity, single-use enforcement, and replay resistance. Then check session creation, fixation, and cross-user lookup in DynamoDB, including conditional-write usage under concurrency.\"\n    },\n    {\n      \"order\": 6,\n      \"name\": \"Analyze identity, secrets, and privilege escalation (A5, A6, TB7, TB10, E7, E8)\",\n      \"focus\": \"Enumerate every execution role and resource policy: which function can read which secret, whether PutSecretValue or rotation is permitted, whether any role can assume another or pass roles, whether write access to the token key or queue state exists, and whether IMDSv2 is required. Trace shortest paths from a low-trust function to the signing key.\"\n    },\n    {\n      \"order\": 7,\n      \"name\": \"Analyze event-driven trust and blast radius (A8, TB9, E6)\",\n      \"focus\": \"Review the bus policy, each rule's pattern and targets, whether events carry any authenticity signal, whether a publisher can forge events another function consumes, and whether a rule can loop or amplify (Lambdas publishing events that trigger Lambdas).\"\n    },\n    {\n      \"order\": 8,\n      \"name\": \"Analyze availability, rate limiting, and cost amplification (A7, T1, T2, T3)\",\n      \"focus\": \"Establish current throttle, concurrency, and connection limits; measure the cheapest request that forces the most downstream work in Redis, DynamoDB, and Lambda; check for a no-queue path to token issuance; and quantify worst-case invocation and data-transfer cost of an unmitigated flood.\"\n    },\n    {\n      \"order\": 9,\n      \"name\": \"Analyze network segmentation and data protection (A5, A10, A11, TB6, TB8)\",\n      \"focus\": \"Review subnet and security-group placement, Redis AUTH and in-transit TLS, encryption at rest for DynamoDB and S3, egress restrictions, NAT versus VPC endpoints, and whether any logging path writes tokens, session IDs, or PII into CloudWatch.\"\n    },\n    {\n      \"order\": 10,\n      \"name\": \"Analyze supply chain and deployment path (T5, T7, E11)\",\n      \"focus\": \"Cover dependency pinning, Lambda layer and image provenance, environment-variable secrets, the CI/CD role's permissions, and whether a build-time compromise yields persistent access to secrets and queue state.\"\n    },\n    {\n      \"order\": 11,\n      \"name\": \"Analyze detection and response coverage (A10)\",\n      \"focus\": \"Assess CloudTrail, GuardDuty, Lambda and API Gateway logs, Redis and DynamoDB metrics, and whether alerting exists for token-issuance spikes, position-jump anomalies, secret reads by unexpected roles, and unusual PutEvents volume.\"\n    },\n    {\n      \"order\": 12,\n      \"name\": \"Score, prioritize, and produce mitigations\",\n      \"focus\": \"Map findings to STRIDE and build attack trees for the two primary goals (obtain admission without waiting; take the waiting room down or inflate cost). Rank by likelihood times impact, map each to the owning component, and specify concrete controls: origin lock-down with a shared secret header plus resource policy, WAF bot control and per-identity rate limits, atomic queue operations in Redis, per-function least-privilege roles and per-secret policies, per-user scoping on every read and write, token single-use with short TTL, IMDSv2, and anomaly alerting.\"\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 800,
+    "output_tokens": 5707,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 2842,
+    "thinking_tokens": 0,
+    "ttft_ms": 2002
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Admission-token signing key theft or substitution leads to total queue bypass\",\n      \"components\": [\"Secrets Manager\", \"token_lambda\", \"queue_lambda\", \"IAM Roles\"],\n      \"description\": \"All four Lambda functions in the VPC read the same Secrets Manager store, so the signature/JWT/HMAC key that token_lambda uses to mint admission tokens is reachable from queue_lambda and any other function. An attacker who exploits the lowest-trust function (or who is granted ssm/secretsmanager:GetSecretValue by an over-broad shared role) reads that key, then signs tokens offline with arbitrary identities and expiry. With a valid key the attacker mints unlimited admissions, skips the queue entirely, and the counter/concurrency cap downstream is defeated.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Queue position tampering in shared ElastiCache Redis state\",\n      \"components\": [\"ElastiCache Redis\", \"queue_lambda\", \"counter_lambda\", \"VPC\"],\n      \"description\": \"Queue order is the fairness guarantee and it lives in a Redis instance that every VPC-attached function can reach on a shared key space. If the poll/enqueue handler lets a client influence its own position key, or if position updates are a non-atomic read-modify-write, an attacker can rewrite their own rank, delete or reorder peers, or inflate the counter. This grants unauthorized priority and is the primary monetizable objective for a scalper.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"CloudFront bypass via direct execute-api endpoint leaves edge controls advisory\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"queue_lambda\", \"token_lambda\", \"S3\"],\n      \"description\": \"The Public API Gateway stage has its own execute-api hostname; unless a resource policy, shared secret header, or WAF-locked origin is enforced, an attacker resolves the raw endpoint and calls enqueue, poll, and token routes directly. That skips any CloudFront-attached WAF, geo rule, header normalization, and rate limit, and lets the client forge X-Forwarded-For so CloudFront-derived client identity is meaningless. It also bypasses the CloudFront-to-S3 OAC path if the bucket is not read-restricted.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"No single-use or identity binding on admission tokens enables hoarding and replay\",\n      \"components\": [\"token_lambda\", \"counter_lambda\", \"ElastiCache Redis\", \"DynamoDB\"],\n      \"description\": \"If issuance does not bind a token to a session/user and enforce one-time consumption atomically in Redis or DynamoDB, a bot can request tokens at scale, stockpile them, and replay each one repeatedly. Token replay also succeeds when the TTL is long relative to the purchase window. The attacker gains reserved capacity far beyond their share without ever gaining a legitimate queue position.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Session hijack and fixation through weak binding in DynamoDB session state\",\n      \"components\": [\"session_lambda\", \"Private API Gateway\", \"DynamoDB\"],\n      \"description\": \"DynamoDB holds user identity, token binding, and PII in a single session table with no ownership condition on lookups in the worst case. An attacker who guesses or reuses a session ID, or who creates a session and then forces a victim's client to adopt it, gets session_lambda to write token binding for another user. This yields account takeover, access to the victim's queue position and admission, and disclosure of personal data.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Over-broad or shared Lambda execution role escalates low-trust functions into the token mint\",\n      \"components\": [\"IAM Roles\", \"queue_lambda\", \"token_lambda\", \"counter_lambda\", \"session_lambda\"],\n      \"description\": \"The diagram attaches one IAM node to all four functions, implying a single broad role. A compromised queue_lambda can then invoke token_lambda, read the signing key, or assume/modify the role to gain counter and session writes it was never meant to have. Least-privilege separation between queue, token, counter, and session functions is what prevents a minor RCE from becoming full queue control.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Private API Gateway reachable from the public side, exposing counter and session functions\",\n      \"components\": [\"Private API Gateway\", \"counter_lambda\", \"session_lambda\", \"VPC\", \"IAM Roles\"],\n      \"description\": \"The design splits public and private routes, but the diagram shows no enforced network path between them: no VPC endpoint resource policy, no custom domain restriction, and no evidence the stage is not publicly resolvable. If counter_lambda or session_lambda is reachable with the same IAM auth or no auth, an attacker calls counter decrements and session writes directly, bypassing queue_lambda's validation. The intended control plane then provides no isolation at all.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Forged or replayed EventBridge events drive counter and session changes out of band\",\n      \"components\": [\"Eventbridge\", \"counter_lambda\", \"session_lambda\", \"DynamoDB\", \"IAM Roles\"],\n      \"description\": \"All four functions publish to one account-wide bus, and EventBridge events carry no proof of publisher origin. A rogue or compromised function, or any principal with PutEvents on the bus, can emit events shaped like legitimate counter decrements or session updates that downstream rules act on. It can also loop events to amplify invocations and cost if rules trigger Lambdas that re-publish.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Unauthenticated in-VPC Redis access exposes and rewrites all queue state\",\n      \"components\": [\"ElastiCache Redis\", \"VPC\", \"Secrets Manager\", \"Lambda\"],\n      \"description\": \"ElastiCache is reachable from any workload in the same subnet and security group, and if AUTH or in-transit TLS is not enabled, any compromised function or sidecar reads and rewrites every user's position. Secrets Manager holds Redis credentials, so a single function's secrets read also yields the datastore's keys if they are stored there. The blast radius of one workload compromise becomes the entire queue, not one user's entry.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Scalper bot flood consumes queue capacity and correlates accounts by shared signals\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"queue_lambda\", \"token_lambda\", \"ElastiCache Redis\"],\n      \"description\": \"The edge has no visible bot-management control, so a scripted client can enqueue thousands of identities, poll quickly for position, and hoard admissions while looking like surge traffic. Without per-identity rate limiting and device/account correlation, proxy pools and disposable emails let the operator hold a disproportionate share of positions. The event is monetizable because the waiting room's fairness guarantee is what is being taken.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Volumetric flood exhausts Lambda concurrency, Redis connections, and drives cost amplification\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"Lambda\", \"ElastiCache Redis\", \"DynamoDB\", \"Eventbridge\"],\n      \"description\": \"A flood on the CloudFront and API Gateway entry points, or a direct call to the raw execute-api endpoint, scales unbounded Lambda invocations until account concurrency is exhausted, so the waiting room itself stops admitting legitimate users. Redis connection limits and DynamoDB write capacity saturate next, and every invocation plus data transfer adds spend at attacker-chosen rate. The attacker does not need to breach anything; the protection layer is the target.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Writable Secrets Manager secrets allow silent signing-key substitution\",\n      \"components\": [\"Secrets Manager\", \"IAM Roles\", \"token_lambda\"],\n      \"description\": \"If any execution role has PutSecretValue or rotation rights on the token signing key, a compromised function replaces the key with attacker-controlled material instead of stealing it. Tokens minted by the legitimate flow then validate against the attacker's key or vice versa, and the substitution is invisible until users start failing. Rotation history is the only artifact that would reveal it.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Frontend JavaScript tampering in S3 poisons the token-fetch flow for every user\",\n      \"components\": [\"S3\", \"CloudFront\", \"End Users\"],\n      \"description\": \"The waiting-room client is static content served through CloudFront from S3; if the bucket allows public read, over-broad object access, or any write path outside the pipeline, the attacker overwrites the JS bundle. Every user then loads code that exfiltrates admission tokens, redirects traffic to a phishing origin, or bypasses the poll loop. This is a single write that compromises all users at once.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Lambda credential theft via SSRF to instance metadata\",\n      \"components\": [\"Lambda\", \"IAM Roles\", \"VPC\", \"DynamoDB\", \"Secrets Manager\"],\n      \"description\": \"A request-driven function that fetches attacker-supplied URLs, or any SSRF in a dependency, can hit the instance metadata service and pull the function's temporary credentials if IMDSv1 is enabled or hop limits are loose. Those credentials carry whatever the shared role holds, so the attacker moves from code execution to reading secrets and rewriting queue and session state. Control-plane actions on IAM and Secrets Manager become reachable after that.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Non-atomic counter updates let issuance exceed the downstream concurrency cap\",\n      \"components\": [\"counter_lambda\", \"ElastiCache Redis\", \"token_lambda\", \"DynamoDB\"],\n      \"description\": \"counter_lambda and token_lambda both work against the same Redis counter, and if the check-and-increment is not a single atomic Redis operation, concurrent requests read the same pre-increment value. A burst then over-issues admissions past the configured cap, which is exactly the condition the waiting room exists to prevent. The downstream origin absorbs the overload while the counter's own record looks correct.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Supply-chain compromise of Lambda layers, dependencies, or images\",\n      \"components\": [\"Lambda\", \"IAM Roles\", \"Secrets Manager\", \"ElastiCache Redis\", \"Eventbridge\"],\n      \"description\": \"A poisoned layer, unpinned dependency, or swapped container image runs inside the VPC under the function's own role. Because Redis, DynamoDB, Secrets Manager, and EventBridge are all directly reachable from that runtime, the payload can read the signing key and rewrite queue state while producing no anomalous network behavior. Build-time access converts into persistent runtime access across all functions sharing the layer or role.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Rogue deployer or over-privileged CI/CD role rewrites code, secrets, and IAM\",\n      \"components\": [\"IAM Roles\", \"Secrets Manager\", \"Lambda\", \"CloudFront\", \"Deployment pipeline\"],\n      \"description\": \"If the deployment role can update function code, write secrets, and pass roles, an insider can ship a backdoored token_lambda or alter the signing key and IAM trust policies while appearing as normal release activity. Control-plane actions bypass every runtime control, including origin lock-down and token single-use. Detection depends on pipeline and CloudTrail review, which is often absent on the deploy path.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Cross-user enumeration through shared queue and session key prefixes\",\n      \"components\": [\"ElastiCache Redis\", \"DynamoDB\", \"queue_lambda\", \"session_lambda\"],\n      \"description\": \"All users share the Redis key space and the DynamoDB session table, so a poll or lookup route that accepts a caller-supplied identity or position parameter and does not verify ownership returns other users' queue rank and session data. An attacker walks identifiers to enumerate positions, token bindings, and personal details. Missing per-user scoping turns a normal read path into bulk data exposure.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Tokens, session IDs, and PII leaked into CloudWatch logs and event payloads\",\n      \"components\": [\"Lambda\", \"CloudWatch logs\", \"Eventbridge\", \"API Gateway\"],\n      \"description\": \"Functions that log full request or response bodies, and EventBridge events that carry session or token material, put credentials and personal data into log groups readable by a broad set of principals. An attacker with any log-read permission harvests live tokens without touching Redis or secrets. Log retention and access scope determine how long and how widely this material is exposed.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Insufficient detection coverage hides token-issuance spikes, position jumps, and secret reads\",\n      \"components\": [\"CloudTrail\", \"CloudWatch logs\", \"Eventbridge\", \"Secrets Manager\", \"ElastiCache Redis\"],\n      \"description\": \"Without alerting on abnormal token issuance volume, sudden queue-position jumps, secret reads by unexpected roles, or unusual PutEvents rates, every attack above proceeds silently. Absent or tamperable audit records also let an actor deny actions after the fact. Detection gaps do not cause the breach but determine whether it runs for minutes or months.\",\n      \"stride\": [\"Repudiation\", \"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 4308,
+    "output_tokens": 6092,
+    "cache_read_input_tokens": 9472,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 3469,
+    "thinking_tokens": 0,
+    "ttft_ms": 1814
+   },
+   "finish": "stop"
+  }
+ ]
+}

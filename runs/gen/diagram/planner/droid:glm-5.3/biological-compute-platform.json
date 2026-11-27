@@ -1,0 +1,315 @@
+{
+ "system": "biological-compute-platform",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:glm-5.3",
+ "threats": [
+  {
+   "name": "Researcher account takeover via Cognito leads to bulk PHI exfiltration from S3",
+   "components": [
+    "Cognito Authentication",
+    "IAM Access Control",
+    "S3 Encrypted Data",
+    "KeyManagementService Encryption"
+   ],
+   "description": "An attacker credential-stuffs or phishes a researcher's Cognito sign-in (the only internet-facing entry), obtains a valid identity-pool token, and inherits the IAM role that grants read access to S3 Encrypted Data and Analysis. Because KMS decrypts transparently for authorized roles, the encryption layer offers no barrier, so the attacker can bulk-download every patient object they can list. Mitigations that matter here are MFA enforcement, short token lifetimes, per-identity session tagging, S3 access logging with anomaly alarms, and egress/quantity limits on the researcher role.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito identity-pool role confusion grants a patient identity researcher-level permissions",
+   "components": [
+    "Cognito Authentication",
+    "IAM Access Control",
+    "S3 Encrypted Data"
+   ],
+   "description": "If the identity pool maps both user classes to the same authenticated role, or if a patient can set a custom role ARN on GetCredentialsForIdentity, a patient account is escalated to the researcher role that reads all of S3 and Analysis. The patient-vs-researcher trust boundary collapses at the single IAM node, turning a low-value patient account into full PHI access. The fix is separate authenticated and unauthenticated roles, trust policies pinned to specific role ARNs, and S3 condition keys (e.g., aws:PrincipalTag or cognito-identity.amazonaws.com:sub) that scope each identity to its own objects.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "KMS key administration or grant creation bypasses all storage-level access controls",
+   "components": [
+    "KeyManagementService Encryption",
+    "S3 Encrypted Data",
+    "FSx Lustre",
+    "EFS",
+    "DynamoDB Audit & Metadata",
+    "IAM Access Control"
+   ],
+   "description": "A principal with kms:PutKeyPolicy, kms:CreateGrant, or an over-broad kms:Decrypt on the platform key can decrypt data in S3, FSx Lustre, EFS, and the DynamoDB audit table regardless of S3 bucket policies or DynamoDB IAM conditions. Compromise of an IAM administrative path therefore equals wholesale PHI disclosure and audit-record exposure. Defense is a key policy that separates key administrators from key users, restricts grants to named job roles, requires encryption contexts distinguishing data classes, and alarms on any key-policy or grant API call.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lateral movement from one compromised HPC node reads all staged PHI on FSx Lustre",
+   "components": [
+    "EC2 Node 1-3 (HPC Cluster)",
+    "FSx Lustre",
+    "S3 Encrypted Data",
+    "Sagemaker ML"
+   ],
+   "description": "All three HPC nodes and SageMaker mount the same FSx Lustre filesystem holding decrypted working copies of patient data, and Node 1 writes results back to S3. RCE on any single node, via patient-submitted analysis code or a scheduler exploit, immediately exposes every other job's staged data and the node's instance role for S3 writes, and the flat cluster network lets the attacker pivot to peer nodes. Containment requires per-job Lustre ACLs and separate scratch directories, node-level security groups, IMDSv2 with hop limits, least-privilege per-node roles, and scratch-data erasure between jobs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SageMaker model artifacts memorize and leak patient PHI",
+   "components": [
+    "Sagemaker ML",
+    "HPC EC2 nodes",
+    "S3 Encrypted Data",
+    "Analysis"
+   ],
+   "description": "The SageMaker ML instance trains directly on patient data from the HPC cluster and writes artifacts back to S3 where researchers can consume them. Models trained on small cohorts can memorize records, so model inversion or membership inference against a downloaded artifact reconstructs PHI without ever touching the raw S3 objects, silently bypassing the entire IAM and KMS access model. The same path enables poisoning: a compromised training input stage yields a model that corrupts downstream clinical and research conclusions. Mitigations are differential privacy or cohort-size floors on training, restricting artifact download, and integrity/provenance checks on training data.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Hostile AWS Batch job or tampered job definition exfiltrates S3 via the task role",
+   "components": [
+    "AWS Batch",
+    "StepFunctions Workflow Orchestration",
+    "S3 Encrypted Data",
+    "EFS",
+    "IAM Access Control"
+   ],
+   "description": "Batch pulls data straight from S3 and mounts EFS, so whoever can submit or modify a job definition controls code that runs with the job role's storage credentials. An attacker with Batch submit permissions, or code execution inside a container, uses the task role to read S3 and EFS, exfiltrate staged PHI, or write tampered results back into the pipeline. The fix is per-job roles scoped to specific S3 prefixes, job-definition immutability (signed or write-restricted), no shared long-lived credentials, and egress-only VPC endpoints that block arbitrary outbound traffic from compute environments.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated patient uploads poison the analysis pipeline and ML training data",
+   "components": [
+    "S3 Encrypted Data",
+    "Patients (uploads)",
+    "AWS Batch",
+    "Sagemaker ML",
+    "Analysis"
+   ],
+   "description": "Patients write directly into the primary storage bucket that feeds Batch and the HPC/SageMaker training path, so a malicious or malformed upload is not just stored data but an execution and integrity input. A crafted file (path-traversal keys, polyglot payloads, injected records) can exploit parsers in Batch containers or corrupt the training corpus, silently skewing every downstream result without any confidentiality breach. Defense is presigned-URL-scoped prefixes, object-key validation, content-type and schema checks before data enters S3 staging, and provenance metadata recorded so poisoned inputs are traceable.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Presigned-URL abuse and object overwrite let one patient clobber another's data",
+   "components": [
+    "S3 Encrypted Data",
+    "Patients (uploads)",
+    "Cognito Authentication",
+    "IAM Access Control"
+   ],
+   "description": "If upload URLs are minted with wildcard prefixes or long expiry, or if the bucket lets identities overwrite objects they do not own, an attacker with a patient account can overwrite another patient's submission or push files outside their prefix. Beyond destroying data integrity for downstream analysis, overwrite access enables targeted substitution attacks (e.g., swapping a clinical dataset) that are hard to detect. Fixes are S3 Object Ownership enforced with per-patient prefixes, short-lived presigned URLs bound to exact keys and content types, S3 versioning, and conditional writes.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Compute or researcher roles can modify or delete DynamoDB audit records",
+   "components": [
+    "DynamoDB Audit & Metadata",
+    "Analysis",
+    "Compliance Checker",
+    "AWS Batch",
+    "Sagemaker ML"
+   ],
+   "description": "Analysis, the HPC nodes, SageMaker, and Batch all write toward the same DynamoDB audit and metadata table, and any role granted both write and delete/update permissions can scrub evidence after an intrusion. This makes every preceding attack effectively unaccountable, since the backstop that would have flagged unauthorized S3 reads or job tampering is the first thing the attacker removes. The fix is write-only or append-only permissions for compute roles, deny policies on DeleteItem/UpdateItem for everyone except an independent compliance-role, DynamoDB point-in-time recovery, and CloudTrail/CloudWatch as an external immutable log.",
+   "stride": [
+    "Repudiation",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-job data residue on FSx Lustre and EFS scratch space leaks PHI between workloads",
+   "components": [
+    "FSx Lustre",
+    "EFS",
+    "AWS Batch",
+    "HPC EC2 nodes"
+   ],
+   "description": "EFS feeds Batch and FSx Lustre feeds the HPC cluster, but neither the diagram nor typical defaults guarantee that scratch directories are wiped or access-isolated per job. One job's leftover decrypted patient files become readable to the next job's owner, an attacker submitting their own job, or anyone with the mount path, turning legitimate compute into an unintended PHI sharing channel. Fixes are per-job isolated directories with restrictive ACLs, automated scratch cleanup on job completion, and separate filesystems for Batch and HPC workloads.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Step Functions state machine tampering alters orchestration to redirect or expose results",
+   "components": [
+    "StepFunctions Workflow Orchestration",
+    "AWS Batch",
+    "HPC EC2 nodes",
+    "S3 Encrypted Data"
+   ],
+   "description": "The state machine orchestrates both Batch and the HPC cluster, so anyone able to call UpdateStateMachine or StartExecution with modified definitions can alter which job runs, what data it reads, and where outputs go. A tampered definition can silently redirect patient-data reads to an attacker-controlled S3 prefix, wrap legitimate steps with a data-stealing step, or feed one patient's data into another's workflow. The fix is a dedicated development role for state-machine edits that no compute or user role can assume, plus execution logging and alerting on definition changes.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Analysis outputs re-identify patients from small cohorts and become a sanctioned exfiltration channel",
+   "components": [
+    "Analysis",
+    "DynamoDB Audit & Metadata",
+    "Sagemaker ML",
+    "Researchers"
+   ],
+   "description": "Researchers have IAM-granted access to Analysis outputs, and those results are written to the audit/metadata store, but the architecture shows no differential-privacy or k-anonymity layer between the raw data and researcher-facing aggregates. An attacker holding a researcher session can issue repeated small-cohort or filtered queries until aggregate outputs disclose individual patients, which is a PHI disclosure that bypasses S3 protections entirely because the exfiltration is via the sanctioned analysis path. Fixes are minimum-cohort-size thresholds enforced by the Analysis component, differential privacy, per-researcher query logging into the audit table, and rate limits on raw (non-aggregate) access.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SSRF from a compromised HPC node or SageMaker notebook steals instance metadata credentials",
+   "components": [
+    "EC2 Node 1-3 (HPC Cluster)",
+    "Sagemaker ML",
+    "IAM Access Control",
+    "S3 Encrypted Data"
+   ],
+   "description": "If the HPC nodes or SageMaker instance allow IMDSv1, user-submitted analysis code with SSRF can fetch instance-profile credentials from the metadata endpoint without any hop limit. Those credentials carry the node's S3 and KMS decrypt permissions, giving the attacker programmatic PHI access that survives the original RCE being patched. IMDSv2 enforcement with token-based requests and hop limit, combined with minimal instance profiles and CloudTrail alarms on unusual GetObject volume, blocks the path.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Platform insider or cloud admin quietly reads all patient data without tripping controls",
+   "components": [
+    "IAM Access Control",
+    "KeyManagementService Encryption",
+    "S3 Encrypted Data",
+    "Compliance Checker"
+   ],
+   "description": "An operator with IAM or KMS administrative rights sits inside every trust boundary by design, able to grant themselves decrypt permissions or assume a broad role, then return it, in a way the Compliance Checker only catches if it is genuinely independent and checks CloudTrail in real time. Since the audit store is DynamoDB within the same account, an insider with table access can also suppress the evidence trail afterward. Mitigations are separation of duties with two-person approval on key-policy and admin-role changes, external immutable logging, and alerting on any policy-elevation event regardless of who performed it.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "EFS and FSx mount targets reachable from over-permissive security groups inside the VPC",
+   "components": [
+    "EFS",
+    "FSx Lustre",
+    "AWS Batch",
+    "HPC EC2 nodes"
+   ],
+   "description": "The mount targets for EFS and FSx Lustre are reachable over the cluster network, and if their security groups are open to the whole VPC rather than only Batch and the HPC nodes, any compromised resource in the VPC can attempt mounts and read staged PHI. The diagram's shared high-performance storage cluster makes this especially risky since EFS (Batch) and FSx (HPC) both hold the same sensitive content with typically weaker controls than S3. Fixes are tight security groups listing only the intended compute environments, enforcement of encrypted-in-transit mounts, and VPC segmentation between the Batch and HPC paths.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Compromised or poisoned SageMaker notebook on the HPC cluster becomes a cluster-wide pivot",
+   "components": [
+    "Sagemaker ML",
+    "HPC EC2 Node 1-3",
+    "FSx Lustre",
+    "S3 Encrypted Data",
+    "Analysis"
+   ],
+   "description": "The SageMaker ML instance connects to all three HPC nodes and reads from FSx Lustre, so a compromised notebook or malicious training script reaches the entire cluster and its shared data in one step. From there the attacker can tamper with jobs running on any node, write altered results back to S3, and post misleading entries to Analysis and the audit metadata table, corrupting both data integrity and the compliance record. Fixes are SageMaker execution-role scoping, network isolation (no internet egress from the notebook), and restricting the SageMaker-to-node channels to required scheduler ports only.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Compute pipeline DoS floods Batch and the HPC cluster to disrupt clinical and research availability",
+   "components": [
+    "AWS Batch",
+    "StepFunctions Workflow Orchestration",
+    "HPC EC2 Node 1-3",
+    "S3 Encrypted Data"
+   ],
+   "description": "An attacker with job-submission rights, or a compromised patient account able to trigger S3 event-driven processing, floods the Batch queue and Step Functions executions with junk jobs, saturating the three HPC nodes and stalling all legitimate analysis. Because the cluster is only three nodes with no autoscaling shown, the platform's availability for time-sensitive clinical workflows is fragile to even a modest flood. Fixes are submission quotas and rate limits per identity, fair-share scheduling, input validation before jobs enter the queue, and capacity alarms on queue depth.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cognito token theft and replay extends a stolen session beyond the user's awareness",
+   "components": [
+    "Cognito Authentication",
+    "IAM Access Control",
+    "Researchers"
+   ],
+   "description": "Cognito tokens stored in browser sessions or intercepted via a researcher's compromised endpoint can be replayed for the token lifetime, and if refresh tokens are long-lived without revocation, the attacker holds persistent researcher access even after the user resets their password. Because the IAM layer grants S3 and Analysis read based purely on the token, the replayed session is indistinguishable from legitimate access unless the audit table records session-level anomalies. Fixes are short access-token lifetimes, device-token binding, refresh-token rotation and revocation on anomaly, and CloudTrail monitoring for impossible-travel or unusual API patterns.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Compliance Checker lacks independence or is disabled by the very roles it monitors",
+   "components": [
+    "Compliance Checker",
+    "S3 Encrypted Data",
+    "DynamoDB Audit & Metadata",
+    "IAM Access Control"
+   ],
+   "description": "The Compliance Checker reads from S3 and writes to the DynamoDB audit table, but the architecture gives no evidence it runs under a separate role or account that compute and researcher roles cannot touch. An attacker who compromises any shared role can disable or alter its alarm rules, so the one control meant to catch the earlier attacks (bulk S3 reads, audit deletion, job tampering) fails silently exactly when needed. Fixes are a dedicated audit account or role with a deny-all override for other principals, tamper-evident configuration, and canary alarms that fire when the Checker itself stops reporting.",
+   "stride": [
+    "Repudiation",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    {\n      \"name\": \"Patient health data in S3 (S3 Encrypted Data)\",\n      \"description\": \"The primary sensitive asset: PHI submitted by Health Data Patients. Confidentiality is the top concern; integrity of submitted data matters for downstream clinical and research results.\",\n      \"impact\": \"Breach causes HIPAA/GDPR-class regulatory exposure and patient harm; corruption silently poisons every downstream analysis and model.\"\n    },\n    {\n      \"name\": \"Audit trail and metadata in DynamoDB (Audit & Metadata)\",\n      \"description\": \"Compliance evidence: who accessed what, job history, provenance metadata. Its integrity and availability are compliance-critical.\",\n      \"impact\": \"Tampering erases evidence of unauthorized access or falsifies provenance; deletion destroys the ability to prove compliance.\"\n    },\n    {\n      \"name\": \"Encryption keys and KMS key policies\",\n      \"description\": \"KeyManagementService controls confidentiality of data at rest in S3, FSx, EFS, and DynamoDB. Key admin roles are equivalent to data access.\",\n      \"impact\": \"Anyone with kms:Decrypt or key-admin rights bypasses S3 object-level controls.\"\n    },\n    {\n      \"name\": \"High-performance scratch data on FSx Lustre and EFS\",\n      \"description\": \"Working copies of patient data staged for the HPC cluster and Batch jobs. Often less protected than S3 but holds the same sensitive content.\",\n      \"impact\": \"Shared filesystems with broad mount targets become lateral-movement read points for PHI.\"\n    },\n    {\n      \"name\": \"SageMaker ML models and training artifacts\",\n      \"description\": \"The SageMaker ML instance trains on patient data; the model itself can memorize or leak PHI (model inversion, membership inference), and artifacts are written back to S3.\",\n      \"impact\": \"A hostile or poisoned model compromises research integrity; a leaking model is a PHI disclosure.\"\n    },\n    {\n      \"name\": \"Compute pipeline control plane (Step Functions, AWS Batch, HPC EC2 nodes)\",\n      \"description\": \"Orchestration state machines, job definitions, and the three EC2 HPC nodes. Availability and integrity of this layer keep results trustworthy.\",\n      \"impact\": \"Job tampering can exfiltrate data or alter results; a hijacked node is a launch point for everything else.\"\n    },\n    {\n      \"name\": \"IAM roles and Cognito identity pools\",\n      \"description\": \"IAM (Access Control) mediates researcher access to S3 and Analysis; Cognito authenticates both user classes. These are the keys to the kingdom.\",\n      \"impact\": \"A forged or escalated identity defeats every downstream control.\"\n    },\n    {\n      \"name\": \"Research outputs and Analysis results\",\n      \"description\": \"Analytics (Analysis) results written toward the audit/metadata store and consumable by researchers.\",\n      \"impact\": \"Leakage of aggregate results can re-identify patients from small cohorts.\"\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"name\": \"Cognito Authentication (patient and researcher sign-in)\",\n      \"description\": \"The only internet-facing user entry. Attacker-controlled patient or researcher accounts, token theft, or weak sign-up/forgotten-password flows land here first.\",\n      \"attack_surface\": \"Credential stuffing, account takeover, JWT replay, identity-pool role confusion between the two user classes.\"\n    },\n    {\n      \"name\": \"S3 data submission endpoint (patients >> primary_storage)\",\n      \"description\": \"Patients upload directly to S3. Presigned URLs, bucket policies, and object-level controls decide whether an upload can be forged, overwritten, or used to deliver malware into the pipeline.\",\n      \"attack_surface\": \"Malicious file uploads consumed by Batch/HPC, object overwrite of another patient's data, path traversal keys.\"\n    },\n    {\n      \"name\": \"IAM Access Control (auth_group[1] >> S3 and Analysis)\",\n      \"description\": \"The authorization gate after Cognito. Researcher permissions to S3 and Analysis are defined here.\",\n      \"attack_surface\": \"Over-broad IAM policies, role assumption chains, confused-deputy via credentials obtained from Cognito identity pools.\"\n    },\n    {\n      \"name\": \"AWS Batch and Step Functions APIs\",\n      \"description\": \"Compute orchestration accepts job submissions and state-machine executions. Compromised credentials or an overly permissive execution role let an attacker run code that mounts storage.\",\n      \"attack_surface\": \"Hostile job definitions, state-machine tampering, container escape from a Batch compute environment.\"\n    },\n    {\n      \"name\": \"HPC EC2 nodes (Node 1-3) and SageMaker instance\",\n      \"description\": \"Direct compute entry: SSH/session-manager access, scheduler ports, SageMaker notebooks/endpoint. All nodes read from FSx Lustre and write results back to S3.\",\n      \"attack_surface\": \"SSRF/RCE in user-submitted analysis code, notebook abuse, shared filesystem traversal between jobs.\"\n    },\n    {\n      \"name\": \"EFS and FSx Lustre mount targets\",\n      \"description\": \"Shared filesystems mounted by Batch (EFS) and the HPC cluster (FSx). Anything in the same VPC with the right network path and NFS/Lustre permissions can reach staged PHI.\",\n      \"attack_surface\": \"Overly permissive security groups, unencrypted mounts, stale credentials on FSx.\"\n    },\n    {\n      \"name\": \"DynamoDB audit and metadata table\",\n      \"description\": \"Written by the Compliance Checker and Analysis, read for compliance reporting. Application-level access via roles shared with compute components.\",\n      \"attack_surface\": \"Roles with both read and delete access can scrub audit history after an intrusion.\"\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"name\": \"Internet to Cognito/IAM\",\n      \"description\": \"Untrusted user input crosses into the identity layer. Everything past Cognito authentication is within one trust decision.\",\n      \"enforcement\": \"Cognito user pool settings, MFA, token lifetimes, identity-pool role mapping.\"\n    },\n    {\n      \"name\": \"Patient role vs researcher role\",\n      \"description\": \"Two user classes with different rights: patients submit and own their data; researchers read data and analysis results. The IAM layer (auth_group[1]) must keep them strictly separated.\",\n      \"enforcement\": \"IAM policy separation, S3 object ownership and condition keys.\"\n    },\n    {\n      \"name\": \"Identity layer to storage (IAM >> S3)\",\n      \"description\": \"Authorization boundary into encrypted data. A single permissive role crossing this boundary exposes all patient data regardless of encryption, since KMS decrypts for authorized roles.\",\n      \"enforcement\": \"Least-privilege policies, S3 Block Public Access, KMS key conditions (aws:PrincipalTag, encryption context).\"\n    },\n    {\n      \"name\": \"Storage to compute pipeline (S3 >> Batch; S3/FSx/EFS >> HPC)\",\n      \"description\": \"Data leaves the storage security domain into scheduled compute with its own instance and task roles. Batch containers and HPC nodes hold live decrypted data.\",\n      \"enforcement\": \"Separate task/job roles per workload, VPC endpoints, no shared long-lived credentials.\"\n    },\n    {\n      \"name\": \"HPC cluster internal network\",\n      \"description\": \"Node 1-3 share a cluster with SageMaker and mount FSx. Any single compromised node is inside this boundary and can reach peer nodes and the shared filesystem.\",\n      \"enforcement\": \"Security group segmentation, per-job filesystem ACLs, IMDSv2, egress controls.\"\n    },\n    {\n      \"name\": \"Compute to results/audit (parallel_cluster/SageMaker >> S3, Analysis >> DynamoDB)\",\n      \"description\": \"Compute components write results back to primary storage and the audit/metadata store. Compute roles should not be able to modify or delete audit records.\",\n      \"enforcement\": \"Write-once or role-separated access to the DynamoDB audit table; condition keys limiting S3 writes to designated prefixes.\"\n    },\n    {\n      \"name\": \"KMS administration vs key usage\",\n      \"description\": \"Key admin rights (policy changes, grant creation) sit above the storage controls. Whoever can mint grants can decrypt anything, so key administration must be separated from data-plane roles.\",\n      \"enforcement\": \"Key policies with separate admin and user principals, grant auditing.\"\n    }\n  ],\n  \"attackers\": [\n    {\n      \"name\": \"External attacker targeting patient accounts\",\n      \"description\": \"Internet-facing adversary doing credential stuffing or phishing against Cognito to reach patient data in S3.\",\n      \"motivation\": \"PHI theft for extortion, identity fraud, or resale.\",\n      \"profile\": \"Low initial access; relies on weak MFA/token handling; anything achieved inherits the patient role's permissions.\"\n    },\n    {\n      \"name\": \"Malicious or compromised researcher (insider)\",\n      \"description\": \"A legitimate researcher, or an attacker who took over a researcher session, authenticated through Cognito into IAM-granted access to S3 and Analysis.\",\n      \"motivation\": \"Bulk exfiltration of patient data, unauthorized secondary use, or tampering with results.\",\n      \"profile\": \"Trusted identity with real permissions; the main defense is least-privilege IAM, audit logging, and re-identification risk controls on analysis outputs.\"\n    },\n    {\n      \"name\": \"Compromised compute workload\",\n      \"description\": \"An attacker who achieves code execution in a Batch container, SageMaker notebook, or on one HPC node via patient-submitted analysis payloads or container escape.\",\n      \"motivation\": \"Lateral movement across the HPC cluster, reading all staged PHI on FSx/EFS, pivoting to S3 via instance roles.\",\n      \"profile\": \"Inside the VPC with live data access; the main defenses are per-job isolation, egress restriction, and scoped instance roles.\"\n    },\n    {\n      \"name\": \"Platform insider / cloud admin\",\n      \"description\": \"An operator with IAM, KMS, or infrastructure administration rights who is inside the compliance controls by design.\",\n      \"motivation\": \"Quiet mass access to PHI or suppression of evidence.\",\n      \"profile\": \"Highest capability; addressed only by separation of duties, key-policy separation, immutable/external audit, and detective controls like the Compliance Checker.\"\n    },\n    {\n      \"name\": \"Data-poisoning adversary\",\n      \"description\": \"Someone who can influence inputs (patient uploads or training data staging) to corrupt models or analysis without reading data.\",\n      \"motivation\": \"Distort research conclusions, harm downstream clinical decisions, or degrade model integrity.\",\n      \"profile\": \"Does not need confidentiality breach; addressed by input validation, provenance metadata, and model/analysis integrity checks.\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"order\": 1,\n      \"focus\": \"Identity and authentication (Cognito)\",\n      \"rationale\": \"Every user path passes through Cognito first, so its weaknesses amplify all later findings. Establish how patient and researcher identities map to roles and where account takeover or role confusion is possible.\"\n    },\n    {\n      \"order\": 2,\n      \"focus\": \"Authorization boundaries (IAM, patient vs researcher separation, S3 access)\",\n      \"rationale\": \"The single IAM node grants access to both S3 and Analysis. Check for over-broad policies, shared roles, and missing object-level separation before analyzing anything downstream, since every other attack assumes some level of granted access.\"\n    },\n    {\n      \"order\": 3,\n      \"focus\": \"Patient data ingestion into S3\",\n      \"rationale\": \"Untrusted uploads flow directly into the primary asset. Check presigned URL scoping, object overwrite/ownership controls, and whether uploaded content can become an execution vector for the compute pipeline (step 5).\"\n    },\n    {\n      \"order\": 4,\n      \"focus\": \"Encryption and key management\",\n      \"rationale\": \"KMS governs confidentiality at rest across S3, FSx, EFS, and DynamoDB. Verify key policies separate admin from usage and that encryption contexts actually distinguish data classes; failures here bypass the storage controls validated in step 3.\"\n    },\n    {\n      \"order\": 5,\n      \"focus\": \"Compute pipeline execution integrity (Batch, Step Functions, job roles)\",\n      \"rationale\": \"Untrusted data meets privileged compute. Analyze container isolation, job/execution role scopes, and hostile-job or state-machine tampering, since a foothold here reaches every storage asset.\"\n    },\n    {\n      \"order\": 6,\n      \"focus\": \"HPC cluster and SageMaker internals\",\n      \"rationale\": \"Node 1-3 plus SageMaker form a flat internal network sharing FSx and EFS. Analyze lateral movement from one compromised node, notebook abuse on SageMaker, per-job filesystem isolation, and PHI leakage through model artifacts.\"\n    },\n    {\n      \"order\": 7,\n      \"focus\": \"Shared filesystem security (FSx Lustre, EFS)\",\n      \"rationale\": \"With compute internals understood, examine the data-staging boundary specifically: mount target exposure, cross-job data residue on scratch space, and whether HPC and Batch share writable paths that enable data poisoning.\"\n    },\n    {\n      \"order\": 8,\n      \"focus\": \"Results, analysis outputs, and re-identification risk\",\n      \"rationale\": \"Researcher-facing outputs (Analysis >> DynamoDB) are the sanctioned exfiltration path. Check whether aggregate results leak patient identities from small cohorts and whether researchers can pull raw rows rather than aggregates.\"\n    },\n    {\n      \"order\": 9,\n      \"focus\": \"Audit trail integrity and detective controls (DynamoDB audit table, Compliance Checker)\",\n      \"rationale\": \"The audit store is the backstop for every prior attack. Check that no compute or researcher role can modify/delete audit items, that Compliance Checker has independent authority, and that it actually alarms on the attack paths found in steps 1-8.\"\n    },\n    {\n      \"order\": 10,\n      \"focus\": \"Cross-cutting review and mitigation priorities\",\n      \"rationale\": \"Consolidate findings across boundaries, chain the attacks that combine (e.g., patient takeover to S3 write to compute RCE to cluster-wide PHI read), and rank mitigations by asset impact: PHI confidentiality first, audit integrity second, availability third.\"\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 1056,
+    "output_tokens": 3371,
+    "cache_read_input_tokens": 2112,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 6657,
+    "thinking_tokens": 0,
+    "ttft_ms": 1968
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Researcher account takeover via Cognito leads to bulk PHI exfiltration from S3\",\n      \"components\": [\"Cognito Authentication\", \"IAM Access Control\", \"S3 Encrypted Data\", \"KeyManagementService Encryption\"],\n      \"description\": \"An attacker credential-stuffs or phishes a researcher's Cognito sign-in (the only internet-facing entry), obtains a valid identity-pool token, and inherits the IAM role that grants read access to S3 Encrypted Data and Analysis. Because KMS decrypts transparently for authorized roles, the encryption layer offers no barrier, so the attacker can bulk-download every patient object they can list. Mitigations that matter here are MFA enforcement, short token lifetimes, per-identity session tagging, S3 access logging with anomaly alarms, and egress/quantity limits on the researcher role.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cognito identity-pool role confusion grants a patient identity researcher-level permissions\",\n      \"components\": [\"Cognito Authentication\", \"IAM Access Control\", \"S3 Encrypted Data\"],\n      \"description\": \"If the identity pool maps both user classes to the same authenticated role, or if a patient can set a custom role ARN on GetCredentialsForIdentity, a patient account is escalated to the researcher role that reads all of S3 and Analysis. The patient-vs-researcher trust boundary collapses at the single IAM node, turning a low-value patient account into full PHI access. The fix is separate authenticated and unauthenticated roles, trust policies pinned to specific role ARNs, and S3 condition keys (e.g., aws:PrincipalTag or cognito-identity.amazonaws.com:sub) that scope each identity to its own objects.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"KMS key administration or grant creation bypasses all storage-level access controls\",\n      \"components\": [\"KeyManagementService Encryption\", \"S3 Encrypted Data\", \"FSx Lustre\", \"EFS\", \"DynamoDB Audit & Metadata\", \"IAM Access Control\"],\n      \"description\": \"A principal with kms:PutKeyPolicy, kms:CreateGrant, or an over-broad kms:Decrypt on the platform key can decrypt data in S3, FSx Lustre, EFS, and the DynamoDB audit table regardless of S3 bucket policies or DynamoDB IAM conditions. Compromise of an IAM administrative path therefore equals wholesale PHI disclosure and audit-record exposure. Defense is a key policy that separates key administrators from key users, restricts grants to named job roles, requires encryption contexts distinguishing data classes, and alarms on any key-policy or grant API call.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Lateral movement from one compromised HPC node reads all staged PHI on FSx Lustre\",\n      \"components\": [\"EC2 Node 1-3 (HPC Cluster)\", \"FSx Lustre\", \"S3 Encrypted Data\", \"Sagemaker ML\"],\n      \"description\": \"All three HPC nodes and SageMaker mount the same FSx Lustre filesystem holding decrypted working copies of patient data, and Node 1 writes results back to S3. RCE on any single node, via patient-submitted analysis code or a scheduler exploit, immediately exposes every other job's staged data and the node's instance role for S3 writes, and the flat cluster network lets the attacker pivot to peer nodes. Containment requires per-job Lustre ACLs and separate scratch directories, node-level security groups, IMDSv2 with hop limits, least-privilege per-node roles, and scratch-data erasure between jobs.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"SageMaker model artifacts memorize and leak patient PHI\",\n      \"components\": [\"Sagemaker ML\", \"HPC EC2 nodes\", \"S3 Encrypted Data\", \"Analysis\"],\n      \"description\": \"The SageMaker ML instance trains directly on patient data from the HPC cluster and writes artifacts back to S3 where researchers can consume them. Models trained on small cohorts can memorize records, so model inversion or membership inference against a downloaded artifact reconstructs PHI without ever touching the raw S3 objects, silently bypassing the entire IAM and KMS access model. The same path enables poisoning: a compromised training input stage yields a model that corrupts downstream clinical and research conclusions. Mitigations are differential privacy or cohort-size floors on training, restricting artifact download, and integrity/provenance checks on training data.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Hostile AWS Batch job or tampered job definition exfiltrates S3 via the task role\",\n      \"components\": [\"AWS Batch\", \"StepFunctions Workflow Orchestration\", \"S3 Encrypted Data\", \"EFS\", \"IAM Access Control\"],\n      \"description\": \"Batch pulls data straight from S3 and mounts EFS, so whoever can submit or modify a job definition controls code that runs with the job role's storage credentials. An attacker with Batch submit permissions, or code execution inside a container, uses the task role to read S3 and EFS, exfiltrate staged PHI, or write tampered results back into the pipeline. The fix is per-job roles scoped to specific S3 prefixes, job-definition immutability (signed or write-restricted), no shared long-lived credentials, and egress-only VPC endpoints that block arbitrary outbound traffic from compute environments.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Unvalidated patient uploads poison the analysis pipeline and ML training data\",\n      \"components\": [\"S3 Encrypted Data\", \"Patients (uploads)\", \"AWS Batch\", \"Sagemaker ML\", \"Analysis\"],\n      \"description\": \"Patients write directly into the primary storage bucket that feeds Batch and the HPC/SageMaker training path, so a malicious or malformed upload is not just stored data but an execution and integrity input. A crafted file (path-traversal keys, polyglot payloads, injected records) can exploit parsers in Batch containers or corrupt the training corpus, silently skewing every downstream result without any confidentiality breach. Defense is presigned-URL-scoped prefixes, object-key validation, content-type and schema checks before data enters S3 staging, and provenance metadata recorded so poisoned inputs are traceable.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Presigned-URL abuse and object overwrite let one patient clobber another's data\",\n      \"components\": [\"S3 Encrypted Data\", \"Patients (uploads)\", \"Cognito Authentication\", \"IAM Access Control\"],\n      \"description\": \"If upload URLs are minted with wildcard prefixes or long expiry, or if the bucket lets identities overwrite objects they do not own, an attacker with a patient account can overwrite another patient's submission or push files outside their prefix. Beyond destroying data integrity for downstream analysis, overwrite access enables targeted substitution attacks (e.g., swapping a clinical dataset) that are hard to detect. Fixes are S3 Object Ownership enforced with per-patient prefixes, short-lived presigned URLs bound to exact keys and content types, S3 versioning, and conditional writes.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Compute or researcher roles can modify or delete DynamoDB audit records\",\n      \"components\": [\"DynamoDB Audit & Metadata\", \"Analysis\", \"Compliance Checker\", \"AWS Batch\", \"Sagemaker ML\"],\n      \"description\": \"Analysis, the HPC nodes, SageMaker, and Batch all write toward the same DynamoDB audit and metadata table, and any role granted both write and delete/update permissions can scrub evidence after an intrusion. This makes every preceding attack effectively unaccountable, since the backstop that would have flagged unauthorized S3 reads or job tampering is the first thing the attacker removes. The fix is write-only or append-only permissions for compute roles, deny policies on DeleteItem/UpdateItem for everyone except an independent compliance-role, DynamoDB point-in-time recovery, and CloudTrail/CloudWatch as an external immutable log.\",\n      \"stride\": [\"Repudiation\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Cross-job data residue on FSx Lustre and EFS scratch space leaks PHI between workloads\",\n      \"components\": [\"FSx Lustre\", \"EFS\", \"AWS Batch\", \"HPC EC2 nodes\"],\n      \"description\": \"EFS feeds Batch and FSx Lustre feeds the HPC cluster, but neither the diagram nor typical defaults guarantee that scratch directories are wiped or access-isolated per job. One job's leftover decrypted patient files become readable to the next job's owner, an attacker submitting their own job, or anyone with the mount path, turning legitimate compute into an unintended PHI sharing channel. Fixes are per-job isolated directories with restrictive ACLs, automated scratch cleanup on job completion, and separate filesystems for Batch and HPC workloads.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Step Functions state machine tampering alters orchestration to redirect or expose results\",\n      \"components\": [\"StepFunctions Workflow Orchestration\", \"AWS Batch\", \"HPC EC2 nodes\", \"S3 Encrypted Data\"],\n      \"description\": \"The state machine orchestrates both Batch and the HPC cluster, so anyone able to call UpdateStateMachine or StartExecution with modified definitions can alter which job runs, what data it reads, and where outputs go. A tampered definition can silently redirect patient-data reads to an attacker-controlled S3 prefix, wrap legitimate steps with a data-stealing step, or feed one patient's data into another's workflow. The fix is a dedicated development role for state-machine edits that no compute or user role can assume, plus execution logging and alerting on definition changes.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Analysis outputs re-identify patients from small cohorts and become a sanctioned exfiltration channel\",\n      \"components\": [\"Analysis\", \"DynamoDB Audit & Metadata\", \"Sagemaker ML\", \"Researchers\"],\n      \"description\": \"Researchers have IAM-granted access to Analysis outputs, and those results are written to the audit/metadata store, but the architecture shows no differential-privacy or k-anonymity layer between the raw data and researcher-facing aggregates. An attacker holding a researcher session can issue repeated small-cohort or filtered queries until aggregate outputs disclose individual patients, which is a PHI disclosure that bypasses S3 protections entirely because the exfiltration is via the sanctioned analysis path. Fixes are minimum-cohort-size thresholds enforced by the Analysis component, differential privacy, per-researcher query logging into the audit table, and rate limits on raw (non-aggregate) access.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"SSRF from a compromised HPC node or SageMaker notebook steals instance metadata credentials\",\n      \"components\": [\"EC2 Node 1-3 (HPC Cluster)\", \"Sagemaker ML\", \"IAM Access Control\", \"S3 Encrypted Data\"],\n      \"description\": \"If the HPC nodes or SageMaker instance allow IMDSv1, user-submitted analysis code with SSRF can fetch instance-profile credentials from the metadata endpoint without any hop limit. Those credentials carry the node's S3 and KMS decrypt permissions, giving the attacker programmatic PHI access that survives the original RCE being patched. IMDSv2 enforcement with token-based requests and hop limit, combined with minimal instance profiles and CloudTrail alarms on unusual GetObject volume, blocks the path.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Platform insider or cloud admin quietly reads all patient data without tripping controls\",\n      \"components\": [\"IAM Access Control\", \"KeyManagementService Encryption\", \"S3 Encrypted Data\", \"Compliance Checker\"],\n      \"description\": \"An operator with IAM or KMS administrative rights sits inside every trust boundary by design, able to grant themselves decrypt permissions or assume a broad role, then return it, in a way the Compliance Checker only catches if it is genuinely independent and checks CloudTrail in real time. Since the audit store is DynamoDB within the same account, an insider with table access can also suppress the evidence trail afterward. Mitigations are separation of duties with two-person approval on key-policy and admin-role changes, external immutable logging, and alerting on any policy-elevation event regardless of who performed it.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"EFS and FSx mount targets reachable from over-permissive security groups inside the VPC\",\n      \"components\": [\"EFS\", \"FSx Lustre\", \"AWS Batch\", \"HPC EC2 nodes\"],\n      \"description\": \"The mount targets for EFS and FSx Lustre are reachable over the cluster network, and if their security groups are open to the whole VPC rather than only Batch and the HPC nodes, any compromised resource in the VPC can attempt mounts and read staged PHI. The diagram's shared high-performance storage cluster makes this especially risky since EFS (Batch) and FSx (HPC) both hold the same sensitive content with typically weaker controls than S3. Fixes are tight security groups listing only the intended compute environments, enforcement of encrypted-in-transit mounts, and VPC segmentation between the Batch and HPC paths.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Compromised or poisoned SageMaker notebook on the HPC cluster becomes a cluster-wide pivot\",\n      \"components\": [\"Sagemaker ML\", \"HPC EC2 Node 1-3\", \"FSx Lustre\", \"S3 Encrypted Data\", \"Analysis\"],\n      \"description\": \"The SageMaker ML instance connects to all three HPC nodes and reads from FSx Lustre, so a compromised notebook or malicious training script reaches the entire cluster and its shared data in one step. From there the attacker can tamper with jobs running on any node, write altered results back to S3, and post misleading entries to Analysis and the audit metadata table, corrupting both data integrity and the compliance record. Fixes are SageMaker execution-role scoping, network isolation (no internet egress from the notebook), and restricting the SageMaker-to-node channels to required scheduler ports only.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Compute pipeline DoS floods Batch and the HPC cluster to disrupt clinical and research availability\",\n      \"components\": [\"AWS Batch\", \"StepFunctions Workflow Orchestration\", \"HPC EC2 Node 1-3\", \"S3 Encrypted Data\"],\n      \"description\": \"An attacker with job-submission rights, or a compromised patient account able to trigger S3 event-driven processing, floods the Batch queue and Step Functions executions with junk jobs, saturating the three HPC nodes and stalling all legitimate analysis. Because the cluster is only three nodes with no autoscaling shown, the platform's availability for time-sensitive clinical workflows is fragile to even a modest flood. Fixes are submission quotas and rate limits per identity, fair-share scheduling, input validation before jobs enter the queue, and capacity alarms on queue depth.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Cognito token theft and replay extends a stolen session beyond the user's awareness\",\n      \"components\": [\"Cognito Authentication\", \"IAM Access Control\", \"Researchers\"],\n      \"description\": \"Cognito tokens stored in browser sessions or intercepted via a researcher's compromised endpoint can be replayed for the token lifetime, and if refresh tokens are long-lived without revocation, the attacker holds persistent researcher access even after the user resets their password. Because the IAM layer grants S3 and Analysis read based purely on the token, the replayed session is indistinguishable from legitimate access unless the audit table records session-level anomalies. Fixes are short access-token lifetimes, device-token binding, refresh-token rotation and revocation on anomaly, and CloudTrail monitoring for impossible-travel or unusual API patterns.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Compliance Checker lacks independence or is disabled by the very roles it monitors\",\n      \"components\": [\"Compliance Checker\", \"S3 Encrypted Data\", \"DynamoDB Audit & Metadata\", \"IAM Access Control\"],\n      \"description\": \"The Compliance Checker reads from S3 and writes to the DynamoDB audit table, but the architecture gives no evidence it runs under a separate role or account that compute and researcher roles cannot touch. An attacker who compromises any shared role can disable or alter its alarm rules, so the one control meant to catch the earlier attacks (bulk S3 reads, audit deletion, job tampering) fails silently exactly when needed. Fixes are a dedicated audit account or role with a deny-all override for other principals, tamper-evident configuration, and canary alarms that fire when the Checker itself stops reporting.\",\n      \"stride\": [\"Repudiation\", \"Tampering\", \"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 3606,
+    "output_tokens": 4076,
+    "cache_read_input_tokens": 2368,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 9343,
+    "thinking_tokens": 0,
+    "ttft_ms": 2592
+   },
+   "finish": "stop"
+  }
+ ]
+}

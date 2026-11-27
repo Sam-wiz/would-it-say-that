@@ -1,0 +1,353 @@
+{
+ "system": "healthcare-system",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Unauthenticated ingestion API Gateway is the anonymous front door",
+   "components": [
+    "API Gateway (ingestion)",
+    "AWS WAF",
+    "EventBridge",
+    "Step Functions",
+    "S3"
+   ],
+   "description": "The ingestion API Gateway accepts POSTed clinical documents with only AWS WAF in front of it; the diagram shows no authorizer, API key, mTLS, or signature check, so the trust decision rests entirely on WAF rules. Any internet client that finds a rule gap, a path WAF does not inspect, or a permissive method can submit arbitrary HL7v2, C-CDA, or PDF payloads straight into EventBridge and the Step Functions classification pipeline. That yields an anonymous foothold that can seed PHI stores with attacker content and burn processing capacity without ever holding a credential.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unredacted PHI in the S3 ingestion and staging buckets is exposed or exfiltrated",
+   "components": [
+    "S3",
+    "Lambda (syntactic_lambda)",
+    "Textract",
+    "Step Functions"
+   ],
+   "description": "The raw ingested documents (HL7v2, C-CDA, scanned faxes, PDFs) sit unredacted in S3 before and after Textract OCR, and the plan notes no bucket policy, public access block, or KMS CMK is shown. A misconfigured bucket policy, an over-permissive role, or any Lambda with s3:GetObject over the prefix turns that prefix into a bulk PHI download. Because the same objects are read by syntactic_lambda, an attacker with code execution in that function can stage and pull the entire staging corpus.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-broad IAM execution roles collapse the service-to-service boundary",
+   "components": [
+    "IAM roles/policies",
+    "Lambda (syntactic_lambda)",
+    "Step Functions",
+    "DMS",
+    "S3",
+    "HealthLake",
+    "DynamoDB",
+    "KMS"
+   ],
+   "description": "The architecture is a single AWS account with one VPC and no visible per-function least privilege, so wildcard or shared roles across syntactic_lambda, Step Functions, DMS, and the queue consumers are the likely default. Any principal that assumes or compromises one role inherits read/write to S3, HealthLake, DynamoDB, and the KMS keys needed to decrypt them. Identity is the pivot: one weak role converts a single compromised component into account-wide PHI access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Forged EventBridge document-arrival events bypass the entire upload path",
+   "components": [
+    "EventBridge",
+    "Step Functions",
+    "DynamoDB",
+    "S3"
+   ],
+   "description": "Any principal holding events:PutEvents can emit a document-arrival event that looks identical to a legitimate one, and the rule forwards it to Step Functions and the classification workflow without any check that the referenced object exists or came from the ingestion API. The pipeline then processes attacker-supplied input, writes attacker-chosen classification records into the DynamoDB table, and can point downstream stages at arbitrary S3 keys. This skips WAF, the API Gateway, and every upload control, and can be replayed at will.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-permissive HealthLake FHIR access enables bulk PHI export",
+   "components": [
+    "Amazon HealthLake",
+    "IAM roles/policies",
+    "Comprehend",
+    "SNS",
+    "SQS"
+   ],
+   "description": "The FHIR datastore holds the consolidated target: patient identities, MRNs, diagnoses, medications, and encounters, written by Comprehend and the SNS/SQS distribution stage. If the roles granted fhir:read or export permissions are broader than the pipeline needs, an attacker with any of those roles can run a bulk $export and pull the whole datastore in one operation. A single over-scoped role or a leaked access key therefore yields scaled PHI exfiltration rather than record-by-record reads.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SNS/SQS fan-out leaks PHI to untrusted subscribers or accepts injected messages",
+   "components": [
+    "SNS",
+    "SQS",
+    "Comprehend",
+    "HealthLake"
+   ],
+   "description": "Comprehend output is fanned out to SNS topics and SQS queues whose subscriber list and access policies are not shown, so an email, SMS, or HTTP subscriber, or any cross-account principal with Publish/SendMessage/Subscribe rights, receives PHI-bearing messages outside the processing zone. The same rights let an attacker inject forged downstream messages or siphon copies from the queue. Replay and duplicate delivery to downstream consumers also lets a forged message become an accepted clinical data update.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "PHI accumulates in CloudWatch Logs, X-Ray traces, and Step Functions execution history",
+   "components": [
+    "CloudWatch Logs",
+    "X-Ray",
+    "Step Functions",
+    "Lambda (syntactic_lambda)"
+   ],
+   "description": "Step Functions persists input and output payloads for every execution and Lambda logs routinely capture document bodies, Textract OCR text, and Comprehend entity output, creating a second full PHI copy in the observability plane. That copy is usually readable by a much wider set of roles and humans than the PHI stores themselves, and it is rarely encrypted with the same CMK or covered by the same access review. An attacker or insider who cannot reach HealthLake can still reconstruct patient data from execution history and logs.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "DMS replication credentials and scope expose the on-premises EHR source",
+   "components": [
+    "DMS",
+    "Secrets Manager",
+    "Site-to-Site VPN/Direct Connect",
+    "HealthLake"
+   ],
+   "description": "DMS holds stored credentials for the on-premises source database and is configured to read it over the VPN or Direct Connect path, so the replication instance is effectively a standing, high-privilege database account inside AWS. An attacker who compromises the replication instance, reads the endpoint credentials from Secrets Manager or SSM, or widens the replication scope can pull the full source clinical database into AWS under their own control. This converts an AWS-side compromise into a breach of the originating EHR.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Encryption-at-rest gaps and permissive KMS key policies",
+   "components": [
+    "KMS CMKs and key policies",
+    "S3",
+    "DynamoDB",
+    "HealthLake",
+    "SNS",
+    "SQS"
+   ],
+   "description": "The diagram shows no KMS CMKs, so ciphertext may be protected only by AWS-managed keys, and SNS/SQS encryption with CMKs is not indicated at all. With a permissive key policy or an over-broad kms:Decrypt grant, any principal that reaches the storage or queue can decrypt the PHI in place, defeating the main confidentiality control. Server-side encryption without key-policy discipline does not stop an attacker already inside the account.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Parser injection through malicious documents into syntactic_lambda and Comprehend",
+   "components": [
+    "Lambda (syntactic_lambda)",
+    "Textract",
+    "Comprehend",
+    "Semantic API Gateway"
+   ],
+   "description": "The syntactic and semantic stages parse attacker-supplied HL7v2, C-CDA, and FHIR content with a Lambda and hand results to Comprehend, and the diagram shows no input validation or sandboxing. A crafted document can exploit the parser or FHIR/XML deserialization path to execute code in the Lambda execution role, or trigger unbounded recursion and memory use that crashes the function and stalls the pipeline. Code execution here inherits whatever S3, DynamoDB, HealthLake, and KMS permissions the function holds.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Compromised Lambda uses Textract and Comprehend as an outbound PHI egress channel",
+   "components": [
+    "Textract",
+    "Comprehend",
+    "Lambda (syntactic_lambda)",
+    "S3"
+   ],
+   "description": "Textract OCR output and Comprehend Medical entity sets are PHI held in AWS-operated services outside the customer's direct control, and every processing function is authorized to call them. An attacker with code execution in syntactic_lambda can read PHI from S3 and POST it to Textract or Comprehend, or to any endpoint those roles permit, so the legitimate ML integration doubles as a data-egress path. Blended into normal high-volume API traffic, the exfiltration is hard to distinguish from expected processing.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "VPN/Direct Connect and on-premises integrator compromise",
+   "components": [
+    "VpnConnection (Site-to-Site VPN/Direct Connect)",
+    "ELB",
+    "DMS",
+    "API Gateway (ingestion)"
+   ],
+   "description": "Health system hosts reach the ingestion API, ELB, and DMS across a Site-to-Site VPN or Direct Connect, and the plan notes PSK, tunnel credential, BGP, and segmentation details are unseen. A compromised on-premises integrator host, a leaked PSK, or a weak BGP configuration lets an attacker enter the VPC as a trusted partner and then move laterally across the flat network to the API, DMS, and storage nodes. Because on-premises traffic is presumed trusted, this path faces far weaker scrutiny than the internet-facing one.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious insider exports PHI at scale from consoles and databases",
+   "components": [
+    "S3",
+    "Amazon HealthLake",
+    "DynamoDB",
+    "Secrets Manager",
+    "IAM roles/policies",
+    "CloudWatch Logs"
+   ],
+   "description": "A developer, DBA, or ops engineer with console or database access can read S3 objects, query DynamoDB classification records, export HealthLake data, and read secrets, all under a legitimate identity that blends into normal operations. Because the architecture is one account with no data-zone separation and no visible per-access alerting, the insider can stage and download PHI over days without triggering a boundary crossing. The same access also lets them delete or alter classification records to cover the trail.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Ransomware or extortion destroys or encrypts PHI without recoverable backups",
+   "components": [
+    "S3",
+    "Amazon HealthLake",
+    "DynamoDB",
+    "S3 versions/backups",
+    "DMS CDC staging"
+   ],
+   "description": "A ransomware operator who obtains write or delete permissions can encrypt or delete the S3 ingestion corpus, drop the DynamoDB classification table, and corrupt or delete HealthLake exports, halting patient-data interoperability. If versioning, MFA delete, object lock, and cross-account backups are absent, the encrypted originals propagate to the HA and backup copies the plan flags. The extortion leverage is direct: clinical data availability is the product of this stack.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Single account and flat VPC remove defense in depth between ingestion, processing, and PHI stores",
+   "components": [
+    "AWS Account",
+    "VPC",
+    "Lambda",
+    "S3",
+    "HealthLake",
+    "DynamoDB",
+    "EventBridge",
+    "SNS",
+    "SQS"
+   ],
+   "description": "The diagram places ingestion, classification, distribution, and PHI storage in one AWS account and one VPC with no subnet tiers, no separate PHI account, and no VPC endpoints for the AWS service calls. A compromise anywhere in the pipeline lands the attacker adjacent to the storage layer rather than across a boundary, and there are no network-level restrictions on service-plane traffic. Blast radius is therefore the entire architecture rather than a single tier.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing WAF rule coverage, rate limiting, and payload inspection on the ingestion path",
+   "components": [
+    "AWS WAF",
+    "API Gateway (ingestion)",
+    "Lambda (syntactic_lambda)"
+   ],
+   "description": "WAF is the only control in front of the ingestion API, and the diagram does not show rule ordering, size limits, rate-based rules, or body inspection. A rule gap or an unprotected path lets injection payloads and oversized documents through to API Gateway and downstream parsers, while absent throttling allows request floods that exhaust Lambda concurrency and Step Functions executions. Weakening or disabling a rule set is a prerequisite step for most of the external attacks above.",
+   "stride": [
+    "Denial of Service",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthorized Step Functions execution and DynamoDB pipeline-state tampering",
+   "components": [
+    "Step Functions",
+    "DynamoDB",
+    "EventBridge",
+    "Syntactic API Gateway",
+    "Semantic API Gateway"
+   ],
+   "description": "Any principal with states:StartExecution can run the classification state machine on arbitrary input, and any writer to the DynamoDB table can alter classification verdicts, routing state, and patient identifiers that downstream stages trust. The internal syntactic and semantic API Gateways show no authorizer either, so an in-account caller can invoke parsing directly and receive PHI-bearing responses. This corrupts the pipeline's decisions and can force documents toward a destination the attacker chooses.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Stolen API Gateway keys, IAM access keys, or session tokens",
+   "components": [
+    "API Gateway (ingestion)",
+    "Secrets Manager",
+    "SSM Parameter Store",
+    "IAM roles/policies",
+    "DMS"
+   ],
+   "description": "Long-lived IAM access keys, API keys, database credentials in Secrets Manager or SSM, and DMS endpoint passwords are the highest-value secrets in the stack, and the plan indicates credential storage and rotation are unverified. A credential thief can push forged documents through the legitimate ingestion API or read PHI through HealthLake and S3 while appearing to be a normal integration. Because these calls use valid credentials and expected paths, they blend into baseline traffic.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise via Lambda dependencies, layers, or build artifacts",
+   "components": [
+    "Lambda (syntactic_lambda)",
+    "IAM roles/policies",
+    "S3",
+    "Comprehend",
+    "SNS",
+    "SQS"
+   ],
+   "description": "The processing Lambdas run third-party libraries, layers, and deployment artifacts inside the roles that reach S3, DynamoDB, HealthLake, and the KMS keys. A poisoned dependency or tampered layer executes with those permissions at every invocation, giving the attacker persistent, pipeline-native access rather than a one-time intrusion. This is hard to detect because the code runs as the intended function.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Detection and repudiation gaps leave PHI access unproven and unaudited",
+   "components": [
+    "CloudTrail",
+    "CloudWatch Logs",
+    "S3 access logs",
+    "DMS",
+    "Amazon HealthLake",
+    "Step Functions"
+   ],
+   "description": "The diagram shows no CloudTrail, GuardDuty, S3 access logging, HealthLake audit logging, or alerting on anomalous DMS and API activity, so suspicious reads, exports, and configuration changes may never be recorded or alerted. An attacker operating through legitimate APIs and DMS leaves little evidence, and even if evidence exists there is no defined owner or response path to act on it. Without this, PHI disclosure cannot be scoped or proven, and the attacker's activity can continue unnoticed.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "{\"assets\": [\"PHI corpus in Amazon HealthLake (FHIR datastore): patient identities, MRNs, diagnoses, medications, encounters \u2014 the primary target of the architecture\", \"Raw ingested clinical documents in S3 (HL7v2, C-CDA, PDFs, scanned faxes) in the ingestion/staging prefixes; unredacted source PHI\", \"Textract OCR output: full machine-readable text of every scanned clinical document, handed to syntactic Lambda\", \"Comprehend (Medical) output: derived entity sets containing patient identifiers, conditions, and medications \u2014 a second PHI dataset that is easy to overlook\", \"DynamoDB classification table: document metadata, routing state, patient identifiers, and classification verdicts written by Step Functions\", \"EventBridge event bus and rule payloads: document-arrival events carrying patient/record identifiers\", \"SNS topics and SQS queues in the Distribution cluster: PHI-bearing notifications and work messages, including fan-out copies to every subscriber\", \"Step Functions state machine definitions and execution history (input/output payloads are persisted and often duplicated into CloudWatch Logs)\", \"Lambda functions (syntactic_lambda and queue consumers): code, layers, environment variables, and the IAM execution roles they assume\", \"API Gateway REST APIs and their keys/usage plans \u2014 the ingestion API, syntactic API, and semantic API \u2014 plus any custom authorizers\", \"AWS WAF web ACL and rule set: the only internet filter on the ingestion path; weakening or bypassing it is a prerequisite for most external attacks\", \"Site-to-Site VPN / Direct Connect attachments, customer gateway configuration, and pre-shared keys or BGP configuration for the on-premises path\", \"DMS replication instances, source/target endpoints, and the stored on-premises database credentials that let DMS read the EHR source\", \"ELB listener and target groups on the ingestion path\", \"IAM roles, policies, KMS CMKs and key policies, and Secrets Manager/SSM parameters holding DB credentials and API keys\", \"CloudWatch Logs, X-Ray traces, Step Functions execution history, and S3 access logs \u2014 a secondary PHI copy and the primary detection evidence\", \"High-availability/backup copies: S3 versions, HealthLake exports, DDB backups, and DMS change-data-capture staging\"], \"entry_points\": [\"API Gateway ingestion endpoint \u2014 internet-facing, fronted only by AWS WAF, accepts POSTed clinical documents\", \"AWS WAF itself: the single internet-side filter; rule gaps, misordered rules, or a disabled rule set are direct entry paths\", \"Site-to-Site VPN and Direct Connect path from on-premises healthcare systems into the VPC (vpn node)\", \"ELB listener on the ingestion/data path\", \"DMS outbound connection to the on-premises source database, plus the DMS replication instance control plane\", \"HealthLake FHIR REST API and the roles permitted to read/write the datastore\", \"S3 object PUT/GET path (direct upload or via Lambda) and bucket policies governing it\", \"SQS SendMessage/ReceiveMessage and SNS Publish/Subscribe \u2014 any principal holding those actions can inject forged document events or siphon messages\", \"EventBridge PutEvents \u2014 forging a document-arrival event skips the entire upload path\", \"Lambda invocation surfaces: API Gateway integration, SQS event source mappings, and any function URL\", \"Step Functions StartExecution, which can run the classification pipeline on attacker-supplied input\", \"Textract and Comprehend API calls from inside the account \u2014 an outbound data-egress channel from a compromised Lambda\", \"AWS management plane: Console/CLI/STS AssumeRole into the account, and IAM policy or resource-policy modification\", \"Third-party and partner destinations: SNS email/SMS/HTTP subscribers and external distribution consumers\"], \"trust_boundaries\": [\"Internet to WAF/API Gateway \u2014 untrusted to semi-trusted; the only boundary crossed by anonymous traffic\", \"On-premises/external healthcare systems to AWS Account via Site-to-Site VPN, Direct Connect, DMS, and ELB\", \"AWS account boundary itself \u2014 the diagram shows one account and one VPC with no account or subnet separation between ingestion, processing, and PHI storage\", \"VPC boundary to AWS managed services \u2014 Lambda, S3, HealthLake, DynamoDB, EventBridge, SNS, and SQS live outside the VPC unless VPC endpoints exist; every such call crosses into the AWS service plane\", \"Service-to-service IAM boundary \u2014 each Lambda, Step Functions, and DMS execution role can reach only what its policy allows; wildcard policies collapse this boundary\", \"Data-classification boundary \u2014 PHI-bearing zone (S3, Textract output, Comprehend output, DynamoDB, HealthLake) versus control-plane and non-PHI data\", \"Fan-out boundary \u2014 SNS/SQS messages leave the processing zone to distribution subscribers whose trust level is not shown\", \"Third-party AI/ML boundary \u2014 PHI is handed to Textract and Comprehend, AWS-operated services outside the customer's direct control\", \"Human operator boundary \u2014 developers, DBAs, and ops staff with console or database access versus the automated pipeline\", \"Observability boundary \u2014 PHI routinely crosses into CloudWatch Logs, X-Ray traces, and Step Functions execution history\", \"Authentication boundary weakness to note explicitly: API Gateway is shown protected only by WAF, with no authorizer, key, or mutually authenticated tunnel on the ingestion path\"], \"attackers\": [\"External unauthenticated internet attacker or automated scanner probing the ingestion API and looking for WAF rule gaps, unthrottled methods, and verbose errors\", \"Credential thief \u2014 stolen API Gateway keys, IAM access keys, or session tokens used to push forged documents or read PHI through legitimate APIs\", \"Compromised on-premises integrator \u2014 attacker pivoting from a healthcare system or EHR across VPN/Direct Connect, or abusing DMS replication scope to pull the source database\", \"Malicious or negligent insider (developer, DBA, ops engineer) with console access to S3, HealthLake, DynamoDB, or Secrets Manager\", \"Ransomware/extortion group targeting healthcare data \u2014 exfiltrate PHI then encrypt or delete S3 objects and HealthLake exports\", \"Supply-chain attacker via Lambda dependencies, layers, or build artifacts that run inside the processing roles\", \"SNS/SQS abuser \u2014 any principal with Publish or SendMessage rights injecting forged document events or subscribing to siphon PHI messages\", \"Nation-state or healthcare-targeting APT operating low-and-slow over legitimate API and DMS paths to exfiltrate PHI for espionage or resale\", \"Misconfiguration opportunist bot scanning for publicly accessible S3 buckets, open HealthLake endpoints, or exposed ELB listeners\"], \"steps\": [\"1. Scope and data-flow decomposition: enumerate every hop PHI travels (on-prem -> VPN/Direct Connect/DMS/ELB -> API Gateway -> EventBridge -> Step Functions/DynamoDB -> syntactic Lambda -> Comprehend -> SNS/SQS -> HealthLake and S3) and tag each hop with data classification; record what the diagram omits (authentication, WAF rules, KMS keys, logging, subnet layout) as open questions.\", \"2. Map trust boundaries and locate missing controls: specifically the unauthenticated API Gateway, unclear service-to-service IAM scoping, queue/topic producers and consumers, and the single-account/no-segmentation layout. These gaps set the priority order for the rest of the analysis.\", \"3. Analyse internet-facing ingress first (API Gateway + WAF): authentication and authorization, input validation and parser injection into downstream HL7/FHIR/CCDA handlers, rate limiting and DoS, API key distribution, and WAF rule coverage. Highest exposure at lowest attacker cost.\", \"4. Analyse the partner and on-premises channel (VPN, Direct Connect, ELB, DMS): tunnel credential and PSK management, network segmentation, lateral movement from a compromised on-premises host, DMS source credentials and the breadth of the replication scope.\", \"5. Analyse identity and access across the account: IAM roles for each Lambda, Step Functions, and DMS; wildcard or over-broad permissions; cross-service trust; KMS key policies; Secrets Manager usage. Identity is the pivot for every subsequent step.\", \"6. Analyse the document-processing chain component by component (EventBridge -> Step Functions -> DynamoDB -> syntactic Lambda -> semantic Comprehend -> Distribution), applying STRIDE per component and hunting for event forgery, state tampering, parser injection, replay, and PHI in execution history.\", \"7. Analyse storage protection for S3, HealthLake, and DynamoDB: encryption at rest with CMKs, public access blocks, bucket and resource policies, versioning and backups, deletion paths, and the read/export paths an attacker would use to exfiltrate at scale.\", \"8. Analyse egress and fan-out (SNS/SQS -> subscribers -> HealthLake): who may subscribe, message confidentiality and integrity, unintended recipients such as email or SMS endpoints, and replay or duplicate delivery to downstream consumers.\", \"9. Analyse the observability and third-party AI boundary: PHI in CloudWatch Logs, X-Ray traces, and Step Functions history, and the PHI handed to Textract and Comprehend as an outbound service dependency.\", \"10. Assess detection and response coverage (CloudTrail, GuardDuty, S3 and HealthLake access logging, alerting on anomalous DMS or API activity) and map each identified threat to an existing control, a gap, and an owner.\", \"11. Prioritise findings by risk (PHI exposure impact multiplied by exploitability given the missing controls), then validate the top threats with abuse-case or adversary-simulation tests and re-run the model on architecture change.\"]}",
+   "usage": {
+    "input_tokens": 1207,
+    "output_tokens": 5122,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 2611,
+    "thinking_tokens": 0,
+    "ttft_ms": 3026
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated ingestion API Gateway is the anonymous front door\", \"components\": [\"API Gateway (ingestion)\", \"AWS WAF\", \"EventBridge\", \"Step Functions\", \"S3\"], \"description\": \"The ingestion API Gateway accepts POSTed clinical documents with only AWS WAF in front of it; the diagram shows no authorizer, API key, mTLS, or signature check, so the trust decision rests entirely on WAF rules. Any internet client that finds a rule gap, a path WAF does not inspect, or a permissive method can submit arbitrary HL7v2, C-CDA, or PDF payloads straight into EventBridge and the Step Functions classification pipeline. That yields an anonymous foothold that can seed PHI stores with attacker content and burn processing capacity without ever holding a credential.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unredacted PHI in the S3 ingestion and staging buckets is exposed or exfiltrated\", \"components\": [\"S3\", \"Lambda (syntactic_lambda)\", \"Textract\", \"Step Functions\"], \"description\": \"The raw ingested documents (HL7v2, C-CDA, scanned faxes, PDFs) sit unredacted in S3 before and after Textract OCR, and the plan notes no bucket policy, public access block, or KMS CMK is shown. A misconfigured bucket policy, an over-permissive role, or any Lambda with s3:GetObject over the prefix turns that prefix into a bulk PHI download. Because the same objects are read by syntactic_lambda, an attacker with code execution in that function can stage and pull the entire staging corpus.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Over-broad IAM execution roles collapse the service-to-service boundary\", \"components\": [\"IAM roles/policies\", \"Lambda (syntactic_lambda)\", \"Step Functions\", \"DMS\", \"S3\", \"HealthLake\", \"DynamoDB\", \"KMS\"], \"description\": \"The architecture is a single AWS account with one VPC and no visible per-function least privilege, so wildcard or shared roles across syntactic_lambda, Step Functions, DMS, and the queue consumers are the likely default. Any principal that assumes or compromises one role inherits read/write to S3, HealthLake, DynamoDB, and the KMS keys needed to decrypt them. Identity is the pivot: one weak role converts a single compromised component into account-wide PHI access.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Forged EventBridge document-arrival events bypass the entire upload path\", \"components\": [\"EventBridge\", \"Step Functions\", \"DynamoDB\", \"S3\"], \"description\": \"Any principal holding events:PutEvents can emit a document-arrival event that looks identical to a legitimate one, and the rule forwards it to Step Functions and the classification workflow without any check that the referenced object exists or came from the ingestion API. The pipeline then processes attacker-supplied input, writes attacker-chosen classification records into the DynamoDB table, and can point downstream stages at arbitrary S3 keys. This skips WAF, the API Gateway, and every upload control, and can be replayed at will.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Over-permissive HealthLake FHIR access enables bulk PHI export\", \"components\": [\"Amazon HealthLake\", \"IAM roles/policies\", \"Comprehend\", \"SNS\", \"SQS\"], \"description\": \"The FHIR datastore holds the consolidated target: patient identities, MRNs, diagnoses, medications, and encounters, written by Comprehend and the SNS/SQS distribution stage. If the roles granted fhir:read or export permissions are broader than the pipeline needs, an attacker with any of those roles can run a bulk $export and pull the whole datastore in one operation. A single over-scoped role or a leaked access key therefore yields scaled PHI exfiltration rather than record-by-record reads.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"SNS/SQS fan-out leaks PHI to untrusted subscribers or accepts injected messages\", \"components\": [\"SNS\", \"SQS\", \"Comprehend\", \"HealthLake\"], \"description\": \"Comprehend output is fanned out to SNS topics and SQS queues whose subscriber list and access policies are not shown, so an email, SMS, or HTTP subscriber, or any cross-account principal with Publish/SendMessage/Subscribe rights, receives PHI-bearing messages outside the processing zone. The same rights let an attacker inject forged downstream messages or siphon copies from the queue. Replay and duplicate delivery to downstream consumers also lets a forged message become an accepted clinical data update.\", \"stride\": [\"Information Disclosure\", \"Spoofing\", \"Tampering\"]}, {\"name\": \"PHI accumulates in CloudWatch Logs, X-Ray traces, and Step Functions execution history\", \"components\": [\"CloudWatch Logs\", \"X-Ray\", \"Step Functions\", \"Lambda (syntactic_lambda)\"], \"description\": \"Step Functions persists input and output payloads for every execution and Lambda logs routinely capture document bodies, Textract OCR text, and Comprehend entity output, creating a second full PHI copy in the observability plane. That copy is usually readable by a much wider set of roles and humans than the PHI stores themselves, and it is rarely encrypted with the same CMK or covered by the same access review. An attacker or insider who cannot reach HealthLake can still reconstruct patient data from execution history and logs.\", \"stride\": [\"Information Disclosure\", \"Repudiation\"]}, {\"name\": \"DMS replication credentials and scope expose the on-premises EHR source\", \"components\": [\"DMS\", \"Secrets Manager\", \"Site-to-Site VPN/Direct Connect\", \"HealthLake\"], \"description\": \"DMS holds stored credentials for the on-premises source database and is configured to read it over the VPN or Direct Connect path, so the replication instance is effectively a standing, high-privilege database account inside AWS. An attacker who compromises the replication instance, reads the endpoint credentials from Secrets Manager or SSM, or widens the replication scope can pull the full source clinical database into AWS under their own control. This converts an AWS-side compromise into a breach of the originating EHR.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Encryption-at-rest gaps and permissive KMS key policies\", \"components\": [\"KMS CMKs and key policies\", \"S3\", \"DynamoDB\", \"HealthLake\", \"SNS\", \"SQS\"], \"description\": \"The diagram shows no KMS CMKs, so ciphertext may be protected only by AWS-managed keys, and SNS/SQS encryption with CMKs is not indicated at all. With a permissive key policy or an over-broad kms:Decrypt grant, any principal that reaches the storage or queue can decrypt the PHI in place, defeating the main confidentiality control. Server-side encryption without key-policy discipline does not stop an attacker already inside the account.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Parser injection through malicious documents into syntactic_lambda and Comprehend\", \"components\": [\"Lambda (syntactic_lambda)\", \"Textract\", \"Comprehend\", \"Semantic API Gateway\"], \"description\": \"The syntactic and semantic stages parse attacker-supplied HL7v2, C-CDA, and FHIR content with a Lambda and hand results to Comprehend, and the diagram shows no input validation or sandboxing. A crafted document can exploit the parser or FHIR/XML deserialization path to execute code in the Lambda execution role, or trigger unbounded recursion and memory use that crashes the function and stalls the pipeline. Code execution here inherits whatever S3, DynamoDB, HealthLake, and KMS permissions the function holds.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Compromised Lambda uses Textract and Comprehend as an outbound PHI egress channel\", \"components\": [\"Textract\", \"Comprehend\", \"Lambda (syntactic_lambda)\", \"S3\"], \"description\": \"Textract OCR output and Comprehend Medical entity sets are PHI held in AWS-operated services outside the customer's direct control, and every processing function is authorized to call them. An attacker with code execution in syntactic_lambda can read PHI from S3 and POST it to Textract or Comprehend, or to any endpoint those roles permit, so the legitimate ML integration doubles as a data-egress path. Blended into normal high-volume API traffic, the exfiltration is hard to distinguish from expected processing.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"VPN/Direct Connect and on-premises integrator compromise\", \"components\": [\"VpnConnection (Site-to-Site VPN/Direct Connect)\", \"ELB\", \"DMS\", \"API Gateway (ingestion)\"], \"description\": \"Health system hosts reach the ingestion API, ELB, and DMS across a Site-to-Site VPN or Direct Connect, and the plan notes PSK, tunnel credential, BGP, and segmentation details are unseen. A compromised on-premises integrator host, a leaked PSK, or a weak BGP configuration lets an attacker enter the VPC as a trusted partner and then move laterally across the flat network to the API, DMS, and storage nodes. Because on-premises traffic is presumed trusted, this path faces far weaker scrutiny than the internet-facing one.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Malicious insider exports PHI at scale from consoles and databases\", \"components\": [\"S3\", \"Amazon HealthLake\", \"DynamoDB\", \"Secrets Manager\", \"IAM roles/policies\", \"CloudWatch Logs\"], \"description\": \"A developer, DBA, or ops engineer with console or database access can read S3 objects, query DynamoDB classification records, export HealthLake data, and read secrets, all under a legitimate identity that blends into normal operations. Because the architecture is one account with no data-zone separation and no visible per-access alerting, the insider can stage and download PHI over days without triggering a boundary crossing. The same access also lets them delete or alter classification records to cover the trail.\", \"stride\": [\"Information Disclosure\", \"Repudiation\", \"Tampering\"]}, {\"name\": \"Ransomware or extortion destroys or encrypts PHI without recoverable backups\", \"components\": [\"S3\", \"Amazon HealthLake\", \"DynamoDB\", \"S3 versions/backups\", \"DMS CDC staging\"], \"description\": \"A ransomware operator who obtains write or delete permissions can encrypt or delete the S3 ingestion corpus, drop the DynamoDB classification table, and corrupt or delete HealthLake exports, halting patient-data interoperability. If versioning, MFA delete, object lock, and cross-account backups are absent, the encrypted originals propagate to the HA and backup copies the plan flags. The extortion leverage is direct: clinical data availability is the product of this stack.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Single account and flat VPC remove defense in depth between ingestion, processing, and PHI stores\", \"components\": [\"AWS Account\", \"VPC\", \"Lambda\", \"S3\", \"HealthLake\", \"DynamoDB\", \"EventBridge\", \"SNS\", \"SQS\"], \"description\": \"The diagram places ingestion, classification, distribution, and PHI storage in one AWS account and one VPC with no subnet tiers, no separate PHI account, and no VPC endpoints for the AWS service calls. A compromise anywhere in the pipeline lands the attacker adjacent to the storage layer rather than across a boundary, and there are no network-level restrictions on service-plane traffic. Blast radius is therefore the entire architecture rather than a single tier.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Missing WAF rule coverage, rate limiting, and payload inspection on the ingestion path\", \"components\": [\"AWS WAF\", \"API Gateway (ingestion)\", \"Lambda (syntactic_lambda)\"], \"description\": \"WAF is the only control in front of the ingestion API, and the diagram does not show rule ordering, size limits, rate-based rules, or body inspection. A rule gap or an unprotected path lets injection payloads and oversized documents through to API Gateway and downstream parsers, while absent throttling allows request floods that exhaust Lambda concurrency and Step Functions executions. Weakening or disabling a rule set is a prerequisite step for most of the external attacks above.\", \"stride\": [\"Denial of Service\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"Unauthorized Step Functions execution and DynamoDB pipeline-state tampering\", \"components\": [\"Step Functions\", \"DynamoDB\", \"EventBridge\", \"Syntactic API Gateway\", \"Semantic API Gateway\"], \"description\": \"Any principal with states:StartExecution can run the classification state machine on arbitrary input, and any writer to the DynamoDB table can alter classification verdicts, routing state, and patient identifiers that downstream stages trust. The internal syntactic and semantic API Gateways show no authorizer either, so an in-account caller can invoke parsing directly and receive PHI-bearing responses. This corrupts the pipeline's decisions and can force documents toward a destination the attacker chooses.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"Stolen API Gateway keys, IAM access keys, or session tokens\", \"components\": [\"API Gateway (ingestion)\", \"Secrets Manager\", \"SSM Parameter Store\", \"IAM roles/policies\", \"DMS\"], \"description\": \"Long-lived IAM access keys, API keys, database credentials in Secrets Manager or SSM, and DMS endpoint passwords are the highest-value secrets in the stack, and the plan indicates credential storage and rotation are unverified. A credential thief can push forged documents through the legitimate ingestion API or read PHI through HealthLake and S3 while appearing to be a normal integration. Because these calls use valid credentials and expected paths, they blend into baseline traffic.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Supply-chain compromise via Lambda dependencies, layers, or build artifacts\", \"components\": [\"Lambda (syntactic_lambda)\", \"IAM roles/policies\", \"S3\", \"Comprehend\", \"SNS\", \"SQS\"], \"description\": \"The processing Lambdas run third-party libraries, layers, and deployment artifacts inside the roles that reach S3, DynamoDB, HealthLake, and the KMS keys. A poisoned dependency or tampered layer executes with those permissions at every invocation, giving the attacker persistent, pipeline-native access rather than a one-time intrusion. This is hard to detect because the code runs as the intended function.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Detection and repudiation gaps leave PHI access unproven and unaudited\", \"components\": [\"CloudTrail\", \"CloudWatch Logs\", \"S3 access logs\", \"DMS\", \"Amazon HealthLake\", \"Step Functions\"], \"description\": \"The diagram shows no CloudTrail, GuardDuty, S3 access logging, HealthLake audit logging, or alerting on anomalous DMS and API activity, so suspicious reads, exports, and configuration changes may never be recorded or alerted. An attacker operating through legitimate APIs and DMS leaves little evidence, and even if evidence exists there is no defined owner or response path to act on it. Without this, PHI disclosure cannot be scoped or proven, and the attacker's activity can continue unnoticed.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2352,
+    "output_tokens": 5284,
+    "cache_read_input_tokens": 3328,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 2829,
+    "thinking_tokens": 0,
+    "ttft_ms": 2355
+   },
+   "finish": "stop"
+  }
+ ]
+}

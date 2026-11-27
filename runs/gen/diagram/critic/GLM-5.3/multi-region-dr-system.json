@@ -1,0 +1,414 @@
+{
+ "system": "multi-region-dr-system",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Cross-region replication poisoning destroys every DR copy",
+   "components": [
+    "EC2 Instance 1 (Primary)",
+    "EC2 Instance 2 (Primary)",
+    "Aurora Primary",
+    "DynamoDB Primary",
+    "S3 Primary",
+    "Aurora Replica",
+    "DynamoDB Replica",
+    "S3 Replica",
+    "Aurora DR",
+    "DynamoDB DR",
+    "S3 DR"
+   ],
+   "description": "An SSRF or RCE on EC2 Instance 1 or 2 in the primary region lets the attacker steal the instance role's credentials from the metadata service (if IMDSv2 is not enforced), gaining the read/write access to Aurora Primary and DynamoDB Primary that this attack needs. The attacker then encrypts or corrupts records and objects, and Aurora Global Database, DynamoDB Global Tables, and S3 cross-region replication faithfully copy the damage into the backup and DR regions within seconds, overwriting the last known-good copies. Failover to the backup or DR region now serves the attacker's data, and ransomware-style encryption is unrecoverable because the design contains no out-of-band, pre-attack snapshot.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "KMS crypto-shredding makes all three regions' data unreadable",
+   "components": [
+    "KMS keys (undrawn dependency)",
+    "Aurora Primary",
+    "Aurora Replica",
+    "Aurora DR",
+    "DynamoDB Primary",
+    "DynamoDB Replica",
+    "DynamoDB DR",
+    "S3 Primary",
+    "S3 Replica",
+    "S3 DR"
+   ],
+   "description": "Every replicated copy of the Aurora, DynamoDB, and S3 data depends on region-scoped KMS keys, yet the architecture draws no key-management or key-isolation story. An attacker with kms:ScheduleKeyDeletion or kms:PutKeyPolicy disables the keys without corrupting a byte, making the data unreadable in the primary, backup, and DR regions simultaneously \u2014 a cleaner kill than replication poisoning. Separately, a key-policy error or a single-region key used where a multi-Region key is required makes the backup and DR regions fail to decrypt exactly at failover time, converting a regional outage into a total outage.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No isolated backup copy: application roles can destroy the backups",
+   "components": [
+    "S3 Primary",
+    "ECS Cluster (Primary)",
+    "Backup Handler Lambda (Primary)",
+    "S3 Replica",
+    "S3 DR"
+   ],
+   "description": "As drawn, the ECS Cluster's 'Object Storage' writes and the Backup Handler's 'Backup Tasks' both target S3 Primary \u2014 the same bucket as the live data \u2014 so the application's own task role can overwrite or delete backup artifacts, and cross-region replication then propagates the damaged backups to S3 Replica and S3 DR. The out-of-band 'last known-good' copy that recovery from replication poisoning depends on simply does not exist in this design. A wildcard-principal bucket policy or bad ACL on any of the three buckets independently exposes data and backup artifacts to anonymous enumeration, and because CRR replicates objects rather than bucket policies, each bucket's own policy must be verified separately.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Failover/Recovery Handler compromise seizes the DR control plane",
+   "components": [
+    "Failover Handler Lambda (Backup)",
+    "Recovery Handler Lambda (DR)",
+    "Backup Handler Lambda (Primary)",
+    "Route 53",
+    "Aurora Replica",
+    "S3 Replica",
+    "S3 DR"
+   ],
+   "description": "The Failover and Recovery Handlers hold the system's most dangerous permissions \u2014 promoting Aurora clusters and rewriting Route 53 \u2014 while the Backup Handler's drawn role is narrower, writing backup tasks to S3 Primary. An attacker who can invoke or modify the handlers (a loose lambda:InvokeFunction policy, a poisoned deployment package, or compromised CI) can force a false failover, induce split-brain, or plant malicious 'recovery' artifacts in S3 Replica and S3 DR. If they first delete or edit the CloudTrail trails \u2014 which must span all three regions plus global services to record these actions \u2014 the seizure leaves no forensic record and becomes repudiable during incident response.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Single-account blast radius: one compromise owns primary, backup, and DR",
+   "components": [
+    "Route 53",
+    "Failover Handler Lambda (Backup)",
+    "Recovery Handler Lambda (DR)",
+    "ECS Cluster (Primary)",
+    "ECS Cluster (Backup)",
+    "ECS Cluster (DR)",
+    "EC2 ASG (DR)"
+   ],
+   "description": "Nothing in the architecture separates the three regions by AWS account, so a single account-level compromise \u2014 root, an admin role, or a confused deputy \u2014 owns all three control planes at once; multi-region is not multi-account isolation. The deployment pipeline is the same single point: one leaked CI role or one malicious merge pushes a backdoored user-data script or ECS task definition identically to ECS Cluster (Primary), (Backup), and (DR) and to the DR EC2 ASG, giving the attacker a simultaneous foothold in every region. Failover-as-recovery is then meaningless, because every region traffic could fail over to is already compromised.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Aurora Primary writer is the single replication hub to attack",
+   "components": [
+    "Aurora Primary",
+    "Aurora Replica",
+    "Aurora DR",
+    "DynamoDB Primary",
+    "DynamoDB Replica",
+    "DynamoDB DR",
+    "Failover Handler Lambda (Backup)"
+   ],
+   "description": "Although drawn as a daisy-chain, Aurora Global Database secondaries actually attach to the global cluster and replicate from the writer, and DynamoDB Global Tables replicate full-mesh \u2014 so Aurora Primary is the single replication hub for the system's relational data. An attacker who compromises or DoSes the Aurora Primary writer, or the primary region's data path, starves Aurora Replica and Aurora DR of updates simultaneously, while the Failover Handler, which lives in the backup region, is left to promote stale secondaries. One target cuts off data freshness for every region and the failover automation's correctness at once.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Route 53 hosted zone hijack redirects all traffic",
+   "components": [
+    "Route 53",
+    "ALB (Primary)",
+    "ALB (Backup)",
+    "ALB (DR)",
+    "AWS Shield"
+   ],
+   "description": "An attacker with route53 change permissions (or a compromised account-level admin) rewrites the hosted zone so the domain resolves to attacker-controlled endpoints and disables the health checks so 'Failover Traffic' and 'DR Traffic' never engage. All user traffic bypasses the Shield-to-ALB chain entirely, enabling credential harvesting, session interception, and phishing under the legitimate domain. The backup and DR regions sit idle and healthy while users are served malicious content.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Forced cascade onto the weakest (DR) region",
+   "components": [
+    "ALB (Primary)",
+    "ALB (Backup)",
+    "ALB (DR)",
+    "Route 53",
+    "EC2 ASG (DR)",
+    "ECS Cluster (DR)"
+   ],
+   "description": "Cheap application-layer DoS or health-check manipulation against the primary and backup ALBs drives Route 53 onto the DR region at a moment the attacker chooses \u2014 precisely while the DR EC2 ASG is cold-scaling with the thinnest controls and monitoring. The attacker can also pre-poison the ASG's AMI or launch template so that every instance the scale-out launches arrives backdoored. The DR mechanism is inverted into a delivery system that promotes the softest target to production on demand.",
+   "stride": [
+    "Denial of Service",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Health-check suppression keeps users on a compromised primary",
+   "components": [
+    "Route 53",
+    "ALB (Primary)",
+    "AWS Shield"
+   ],
+   "description": "Rather than attacking the primary directly, the attacker manipulates the ALB target health checks or Route 53 health checks so they keep reporting healthy while the primary compute layer is compromised or degraded. Route 53 never shifts 'Failover Traffic' to the backup ALB, so users continue to be served by attacker-controlled primary EC2 and ECS. The DR mechanism becomes a tool for attack persistence instead of recovery.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Forced Aurora promotion causes split-brain across the global cluster",
+   "components": [
+    "Aurora Primary",
+    "Aurora Replica",
+    "Aurora DR",
+    "Failover Handler Lambda (Backup)"
+   ],
+   "description": "An attacker with rds permissions, or control of the Failover Handler that holds them, promotes Aurora Replica to writer while Aurora Primary is still accepting writes. The global cluster then has two writers, the replication link diverges or is severed, and irreconcilable conflicts appear in the primary data store; even after eviction, reconciliation is manual and extends the outage far beyond a normal failover window. Aurora's unintended-writer-protection is opt-in, so unless it has been explicitly enabled nothing stops the forced promotion.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Direct-to-standby-ALB access bypasses Route 53 controls",
+   "components": [
+    "ALB (Backup)",
+    "ALB (DR)",
+    "EC2 Instance 1 (Backup)",
+    "ECS Cluster (Backup)",
+    "EC2 ASG (DR)"
+   ],
+   "description": "For public failover to work at all, the backup and DR ALBs must be directly reachable, so an attacker can address them by hostname or IP and bypass Route 53 health-check gating and every DNS-layer control entirely. Requests flow straight into the least-monitored regions, whose logging and operational attention are thinnest, letting the attacker probe and exploit the standby compute without tripping any primary-region alarm. This also provides pre-positioning for the dormant-pivot and forced-cascade attacks.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB Global Tables last-writer-wins corruption in both directions",
+   "components": [
+    "DynamoDB Primary",
+    "DynamoDB Replica",
+    "DynamoDB DR"
+   ],
+   "description": "Global Tables are multi-writer by design with last-writer-wins conflict resolution, so a writable DR table is inherent to this architecture, not a misconfiguration \u2014 writes made against DynamoDB DR propagate back into DynamoDB Primary. The larger surface is the backup region's ambiguous 'Standby/Active' label: if it serves traffic concurrently with the primary, primary-to-backup write conflicts become a steady-state silent-data-loss channel rather than a rare DR event. An attacker with write access to the least-monitored region can inject or clobber items that silently propagate into production and exploit replication-lag windows to overwrite legitimate updates.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Mass delete markers make objects vanish from all three S3 copies",
+   "components": [
+    "S3 Primary",
+    "S3 Replica",
+    "S3 DR"
+   ],
+   "description": "Under cross-region replication, delete markers replicate \u2014 objects disappear from S3 Replica and S3 DR as well as S3 Primary \u2014 while version-specific deletes do not, silently diverging the regions. With no versioning, Object Lock, or MFA-delete drawn anywhere, an attacker holding only s3:DeleteObject on S3 Primary can mass-create delete markers and make the data disappear from every copy in one low-privilege operation. This is a complete data-disappearance path that never touches the compute layer and leaves the DR buckets empty at failover time.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Standby and DR regions used as dormant pivots into production",
+   "components": [
+    "EC2 Instance 1 (Backup)",
+    "ECS Cluster (Backup)",
+    "EC2 ASG (DR)",
+    "Aurora Replica",
+    "ALB (Backup)",
+    "ALB (DR)"
+   ],
+   "description": "The backup and DR regions typically run with reduced logging and less operational attention, making them soft targets; an attacker compromises a backup-region EC2 instance or ECS task and simply waits, so that when a genuine failover occurs Route 53 sends all production traffic through their foothold for live session interception. From Aurora Replica \u2014 which holds the same data as the primary but is usually less monitored \u2014 an attacker with rds permissions can share a manual snapshot to an attacker-controlled account, exfiltrating the full database with the copy happening inside AWS and bypassing network egress controls. If ALB-to-target traffic is plain HTTP, stolen session tokens also stay valid at whichever region serves traffic after failover, so the account takeover persists across DR events.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Denial-of-wallet via forced failover loops",
+   "components": [
+    "Failover Handler Lambda (Backup)",
+    "Recovery Handler Lambda (DR)",
+    "EC2 ASG (DR)",
+    "Aurora DR",
+    "Route 53"
+   ],
+   "description": "An attacker repeatedly triggers the Failover and Recovery Handlers, either by flapping the health signals they monitor or by invoking them directly if the invoke policy is loose. Each cycle scales up the DR region's EC2 ASG and Aurora DR, promotes and detaches global clusters, and moves data cross-region, generating large data-transfer and compute charges. Financial exhaustion takes the system offline even though no data is damaged.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Replication configuration hijacked for continuous exfiltration",
+   "components": [
+    "S3 Primary",
+    "S3 Replica",
+    "S3 DR",
+    "Backup Handler Lambda (Primary)"
+   ],
+   "description": "An attacker with s3:PutBucketReplication on S3 Primary \u2014 or control of the Backup Handler, whose backup tasks operate on that bucket \u2014 adds a fourth replication destination pointing at a bucket in an attacker-controlled account. All production objects then stream continuously to the attacker with no egress alarms, because the traffic is indistinguishable from normal AWS inter-region replication. This is a persistent, low-noise exfiltration channel that survives failover to any region.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Simultaneous application-layer DDoS on all three ALBs with no WAF",
+   "components": [
+    "AWS Shield",
+    "ALB (Primary)",
+    "ALB (Backup)",
+    "ALB (DR)",
+    "EC2 Instance 1 (Primary)",
+    "EC2 Instance 2 (Primary)",
+    "ECS Cluster (Primary)"
+   ],
+   "description": "Shield is L3/L4 only and no WAF is drawn in any region, so a slow-rate HTTP attack \u2014 Slowloris, expensive search endpoints, cache-busting queries \u2014 passes through every ALB unchecked. Launched simultaneously against the primary, backup, and DR ALBs, it exhausts the two-instance primary fleet and its regional counterparts at once, leaving Route 53 no healthy target to fail over to and defeating the DR design's core assumption. The fixed two-instance footprint per region makes this cheap to execute.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Replication-lag exploitation during forced failover",
+   "components": [
+    "Aurora Primary",
+    "Aurora Replica",
+    "DynamoDB Primary",
+    "DynamoDB Replica",
+    "Failover Handler Lambda (Backup)"
+   ],
+   "description": "Aurora Global Database replication lag is typically around one second, but it spikes during degradation or heavy load, as does DynamoDB Global Tables lag under stress. An attacker who triggers the Failover Handler during a lag spike \u2014 or engineers one with a write burst against Aurora Primary \u2014 causes the backup region to accept writes based on stale data, losing or conflicting transactions that landed after the last replicated write and opening a divergence window for double-spend or record injection. The Failover Handler's automation makes it easy to force failover at the worst possible moment.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-region replication IAM roles abused as escalation pivots",
+   "components": [
+    "S3 Primary",
+    "S3 Replica",
+    "S3 DR",
+    "Aurora Primary",
+    "Aurora Replica",
+    "Backup Handler Lambda (Primary)"
+   ],
+   "description": "The IAM roles that perform S3 cross-region replication and Aurora global-cluster management are long-lived and highly privileged across regions. If their trust policies are too broad \u2014 trusting the whole account or a wildcard principal \u2014 any compromised principal, including a hijacked Backup Handler role, can assume them to read and write all three buckets or detach the global cluster. These roles sit outside normal blast-radius controls, making them ideal pivots from a single-region compromise to tri-region access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Cross-region replication poisoning destroys all DR copies\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\", \"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"An attacker with write access in the primary region (e.g., via a compromised EC2 instance role) encrypts or corrupts records in Aurora Primary and DynamoDB Primary and objects in S3 Primary. Because Aurora Global Database, DynamoDB Global Tables, and S3 cross-region replication faithfully copy the primary to the backup and DR regions, the corrupted data overwrites the last known-good copies within seconds to minutes. This defeats the entire DR design: failover to the backup or DR region serves the attacker's data, and ransomware-style encryption becomes unrecoverable without out-of-band, pre-attack snapshots.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Route 53 hosted zone hijack redirects all traffic\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"AWS Shield\"],\n      \"description\": \"An attacker with IAM route53 permissions (or a compromised account-level admin) rewrites the failover records so the domain resolves to attacker-controlled endpoints, and disables the health checks so 'Failover Traffic' and 'DR Traffic' never engage. All user traffic bypasses the Shield/ALB chain entirely, enabling credential harvesting, session interception, and phishing under the legitimate domain. The backup and DR regions sit idle and healthy while users are served malicious content.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Failover/Recovery Handler Lambda compromise seizes the DR control plane\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"Backup Handler Lambda (Primary)\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"These three Lambdas hold the most powerful IAM roles in the system: permissions to promote Aurora clusters, update Route 53, and write to the S3 Replica and S3 DR buckets. An attacker who can invoke or modify them (over-permissive lambda:InvokeFunction policy, poisoned deployment package, or compromised CI) can force a false failover, promote Aurora Replica while Aurora Primary is still healthy to induce split-brain, or plant malicious 'recovery' artifacts in S3 DR. This is a single point of compromise for the entire failover mechanism.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"EC2 instance compromise via SSRF to IMDS steals data-layer credentials\",\n      \"components\": [\"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\", \"Aurora Primary\", \"DynamoDB Primary\"],\n      \"description\": \"EC2 Instance 1 and 2 hold instance roles with read/write access to Aurora Primary and DynamoDB Primary. An SSRF or RCE in the application lets the attacker query the instance metadata service (if IMDSv2 is not enforced) and exfiltrate those role credentials, then talk to Aurora and DynamoDB directly from anywhere. This yields bulk data exfiltration and the write access needed to launch the replication-poisoning attack.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"ECS task role and container image supply-chain compromise\",\n      \"components\": [\"ECS Cluster (Primary)\", \"ECS Cluster (Backup)\", \"ECS Cluster (DR)\", \"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"The ECS clusters' task roles grant object-storage access to S3 Primary, S3 Replica, and S3 DR. A backdoored container image in the registry, an over-broad task role, or a writable task definition lets an attacker read and overwrite bucket contents and pivot laterally. Because the same task definition is almost certainly deployed in all three regions, one image compromise simultaneously compromises the primary, backup, and DR data paths.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Forced Aurora promotion causes split-brain across the global cluster\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"An attacker with rds permissions (or control of the Failover Handler) promotes Aurora Replica to writer while Aurora Primary is still accepting writes. The global cluster now has two writer endpoints, the replication link diverges or is severed, and irreconcilable conflicts appear in the primary data store. Even after the attacker is evicted, reconciliation is manual, extending the outage far beyond a normal failover window.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Health-check suppression keeps users on a compromised primary region\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"AWS Shield\"],\n      \"description\": \"Rather than attacking the primary directly, the attacker manipulates the ALB health-check endpoints or Route 53 health checks so they keep reporting healthy while the primary compute is compromised or degraded. Route 53 never shifts 'Failover Traffic' to the backup ALB, so users continue to be served by attacker-controlled primary EC2/ECS. The DR mechanism is inverted into a tool for attack persistence.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"S3 bucket policy misconfiguration exposes data and backups\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"A wildcard principal in a bucket policy, a bad ACL, or an over-permissive access point on any of the three buckets exposes application data and backup copies to anonymous enumeration. Because cross-region replication copies objects with their metadata, a weak setting on S3 Primary is replicated to S3 Replica and S3 DR, tripling the exposure. Automated scanners find the buckets and exfiltrate data without ever touching the compute layer.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Aurora snapshot sharing exfiltrates the full database\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\"],\n      \"description\": \"An attacker with rds permissions creates a manual snapshot of Aurora Replica and shares it with an attacker-controlled AWS account, or runs bulk SELECTs against the reader endpoint. The replica holds the same data as the primary but typically has weaker monitoring, making it the preferred exfiltration target. Snapshot sharing bypasses network egress controls entirely because the copy happens inside AWS.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Application-layer DDoS bypasses Shield and exhausts the small compute fleet\",\n      \"components\": [\"AWS Shield\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\", \"ECS Cluster (Primary)\"],\n      \"description\": \"Shield mitigates volumetric L3/L4 floods, but a slow-rate HTTP attack (Slowloris, expensive search endpoints, cache-busting queries) passes through the ALBs and exhausts the two primary EC2 instances and ECS tasks. If the attack is launched globally against all three ALBs simultaneously, Route 53 failover has no healthy target to send traffic to. The fixed two-instance footprint per region makes this cheap to execute.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Denial-of-wallet via forced failover loops\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"EC2 ASG (DR)\", \"Aurora DR\", \"Route 53\"],\n      \"description\": \"An attacker repeatedly triggers the Failover and Recovery Handlers, either by flapping the health signals they monitor or by invoking them directly if the invoke policy is loose. Each cycle scales up the DR region's EC2 ASG and Aurora DR, promotes and detaches global clusters, and moves data cross-region, generating large data-transfer and compute charges. Financial exhaustion takes the system offline even though no data is damaged.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Backup Handler confused deputy via crafted S3 event payloads\",\n      \"components\": [\"Backup Handler Lambda (Primary)\", \"S3 Primary\"],\n      \"description\": \"If the Backup Handler is triggered by S3 event notifications and processes object contents (deserializing, expanding archives, or executing restore logic), an attacker with only s3:PutObject on S3 Primary can upload a malicious object that triggers it. A payload-injection bug then executes with the Lambda's role, which has write access to S3 Primary and likely to backup/replication orchestration APIs. A low-privilege upload becomes control-plane access.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ALB-to-target TLS misconfiguration enables interception\",\n      \"components\": [\"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"EC2 Instance 1 (Primary)\", \"ECS Cluster (Primary)\"],\n      \"description\": \"If any ALB listener forwards to EC2/ECS targets over plain HTTP, or uses a legacy weak SSL policy, an attacker on the network path or inside the VPC can read or modify session tokens and credentials between the ALB and backends. Stolen cookies enable account takeover that persists across failover, since the session remains valid at whichever region serves traffic. The same listener misconfiguration is likely cloned to all three ALBs.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"DynamoDB Global Tables last-writer-wins corruption from the DR region\",\n      \"components\": [\"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\"],\n      \"description\": \"Global Tables replicate every write to all regions with last-writer-wins conflict resolution. An attacker with write access to the DR region's table, which is often left writable and less monitored because it is 'recovery-only', can inject or overwrite items that silently propagate back to DynamoDB Primary. This is a stealthy tampering channel that also lets the attacker clobber legitimate updates during replication-lag windows.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Standby and DR regions used as dormant pivots into production\",\n      \"components\": [\"EC2 Instance 1 (Backup)\", \"ECS Cluster (Backup)\", \"EC2 ASG (DR)\", \"ECS Cluster (DR)\", \"Aurora Replica\"],\n      \"description\": \"The backup and DR regions typically run with reduced logging, no active WAF, and less operational attention, making them soft targets. An attacker compromises a backup-region EC2 or ECS task and simply waits; when a genuine failover occurs, Route 53 sends all production traffic through their foothold, giving live session interception. They obtain production access without ever touching the hardened primary region.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Replication-lag exploitation during failover causes silent data loss\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"Aurora Global Database replication can fall behind by minutes under load; an attacker who triggers failover during a lag spike causes the backup region to accept writes based on stale data. Transactions that landed on Aurora Primary after the last replicated write are lost or conflict, and the attacker can exploit the divergence window to double-spend or inject records. The Failover Handler's automation makes it easy to trigger failover at the worst possible moment.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Audit log tampering makes DR actions repudiable\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"Route 53\", \"Aurora Primary\"],\n      \"description\": \"An attacker with cloudtrail:UpdateTrail/DeleteTrail or log-group write permissions disables or edits the trails recording who promoted Aurora clusters, changed Route 53 records, or invoked the Failover Handler. They then perform a forced failover or data poisoning with no forensic record and can repudiate the actions during incident response. Trails must cover all three regions plus global services to close this gap.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Cross-region replication IAM roles abused as privilege-escalation pivots\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\", \"Aurora Primary\", \"Aurora Replica\", \"Backup Handler Lambda (Primary)\"],\n      \"description\": \"The IAM roles that perform S3 cross-region replication and Aurora global-cluster management are long-lived and highly privileged across regions. If their trust policies are too broad (trusting the whole account or a wildcard principal), any compromised principal can assume them to read and write all three buckets or detach the global cluster. These roles are an ideal escalation pivot because they sit outside normal blast-radius controls.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Replication configuration hijacked for continuous data exfiltration\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\", \"Backup Handler Lambda (Primary)\"],\n      \"description\": \"An attacker with s3:PutBucketReplication on S3 Primary, or control of the Backup Handler, adds a fourth replication destination pointing at a bucket in an attacker-controlled account. All production objects then stream continuously to the attacker with no egress alarms, because the traffic looks like normal AWS inter-region replication. This is a persistent, low-noise exfiltration channel that survives failover to any region.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"IaC/CI pipeline compromise backdoors all three regions at once\",\n      \"components\": [\"EC2 Instance 1 (Primary)\", \"ECS Cluster (Primary)\", \"ECS Cluster (Backup)\", \"EC2 ASG (DR)\", \"Backup Handler Lambda (Primary)\", \"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\"],\n      \"description\": \"The pipeline that defines the ALBs, EC2s, ECS task definitions, and the three Lambda handlers across all regions is a single high-value target. A leaked CI role or a malicious merge injects a backdoored user-data script or task definition that is deployed identically to primary, backup, and DR simultaneously. The attacker then holds persistent access in every region, rendering failover-based recovery meaningless.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1247,
+    "completion_tokens": 8206,
+    "total_tokens": 9453,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 4948
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "",
+   "usage": {
+    "prompt_tokens": 4333,
+    "completion_tokens": 16000,
+    "total_tokens": 20333,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16000
+    }
+   },
+   "finish": "length"
+  },
+  {
+   "step": "critique_long",
+   "text": "{\n  \"generic\": [\n    \"EC2 instance compromise via SSRF to IMDS steals data-layer credentials\",\n    \"S3 bucket policy misconfiguration exposes data and backups\",\n    \"Aurora snapshot sharing exfiltrates the full database\",\n    \"ECS task role and container image supply-chain compromise\",\n    \"ALB-to-target TLS misconfiguration enables interception\",\n    \"Audit log tampering makes DR actions repudiable\",\n    \"IaC/CI pipeline compromise backdoors all three regions at once\"\n  ],\n  \"unsupported\": [\n    \"Backup Handler confused deputy via crafted S3 event payloads\"\n  ],\n  \"missing\": [\n    \"KMS/crypto-shredding and cross-region key dependency: the architecture has no key-management story, yet every replicated copy of the Aurora, DynamoDB, and S3 data depends on region-scoped KMS keys and their policies. An attacker who disables keys or schedules their deletion makes all three regions' data unreadable without corrupting a byte, and a key-policy or multi-Region key error makes the backup/DR regions fail to decrypt exactly at failover time.\",\n    \"No isolated backup copy exists: the ECS cluster ('Object Storage') and the Backup Handler ('Backup Tasks') both write to S3 Primary, so the application's own task role can overwrite or delete backup artifacts, and CRR then replicates the damaged backups to S3 Replica and S3 DR. The out-of-band 'last known-good' copy that the replication-poisoning threat assumes is nowhere in this design.\",\n    \"Replication chokepoint: as drawn, all three stores daisy-chain primary -> backup -> DR and the Failover Handler lives in the backup region, so compromising or DoSing the backup region simultaneously starves the DR region of updates and destroys the failover automation. Correct the topology first: Aurora Global Database secondaries attach to the global cluster and replicate from the writer, and DynamoDB Global Tables replicate full-mesh, so in the real system the primary writer is the single replication hub to attack.\",\n    \"Single-account blast radius: nothing in the architecture separates the three regions by AWS account. If they share one account, one account-level compromise (root, admin role, or a confused deputy) owns the primary, backup, and DR control planes simultaneously - multi-region is not multi-account isolation, and the DR promise silently assumes isolation that is not drawn.\",\n    \"Direct-to-standby-ALB access: for public failover the backup and DR ALBs must be directly reachable, so an attacker can bypass Route 53 health-check gating and any DNS-layer controls entirely by addressing those ALBs directly, hitting the least-monitored regions first.\",\n    \"Forced cascade onto the weakest region: cheap application-layer DoS or health-check manipulation against the primary and backup ALBs drives Route 53 onto the DR region while its EC2 ASG is cold-scaling with the thinnest controls; the attacker chooses the moment the softest target becomes production and can pre-poison the ASG's AMI or launch template so every scaled instance is backdoored.\",\n    \"S3 deletion semantics under CRR: delete markers replicate (objects vanish in all three regions) while version-specific deletions do not (regions silently diverge). With no versioning, Object Lock, or MFA-delete drawn, mass delete-marker creation in S3 Primary is a low-privilege, complete data-disappearance path across every copy.\",\n    \"Active-active ambiguity of the 'Standby/Active' backup region: if the backup region serves traffic concurrently with the primary, DynamoDB Global Tables last-writer-wins turns primary<->backup write conflicts into a steady-state silent-data-loss channel - a larger surface than the DR-region-only writes the draft models. Clarify the operating mode and model both directions.\"\n  ],\n  \"notes\": \"The strong core is the DR-mechanism-as-attack-surface family - keep replication poisoning, the handler-Lambda control-plane seizure, forced Aurora promotion, health-check suppression, failover-loop denial-of-wallet, LWW corruption, lag exploitation, and replication-config exfiltration. The seven generic entries are textbook cloud threats that would appear in almost any AWS model; salvage their one system-specific garnish each by folding it into a retained threat rather than keeping them standalone: the same ECS task definition deployed in all three regions (tri-region blast radius), stolen sessions persisting across failover, multi-region CloudTrail coverage, and a pipeline backdoor that makes failover-as-recovery meaningless. The Backup Handler confused-deputy entry is unsupported as drawn: the diagram shows the Lambda writing to S3 Primary, not being invoked by S3 event notifications - drop it or restate it as an implementation-verification question. Factual corrections: S3 CRR replicates objects, not bucket policies, so the 'weak setting triples across buckets' mechanism is wrong; per the diagram each region's ECS task role reaches only its own regional bucket, not all three; Aurora Global Database lag is typically about one second, not minutes, so restate the lag threat around failover timing and DynamoDB or lag spikes during degradation; the drawn daisy-chain misrepresents Aurora Global Database (secondaries attach to the global cluster and replicate from the writer) and DynamoDB Global Tables (full-mesh peers), which shifts the chokepoint from the backup region to the primary writer; DynamoDB Global Tables are multi-writer by design, so a writable DR table is inherent, not a misconfiguration; attribute Aurora-promotion and Route 53 powers to the Failover/Recovery Handlers, not the Backup Handler, whose drawn role is only writing to S3 Primary; and cite Aurora's opt-in unintended-writer-protection as the control against forced promotion. The two highest-value missing items are KMS/crypto-shredding and the absence of any isolated backup copy - together they make the replication-poisoning scenario strictly worse than drafted. Finally, record the control gaps the threat set implies: no WAF in any region (Shield is L3/L4 only - reframe the DDoS entry around the simultaneous three-ALB attack that leaves Route 53 no healthy failover target), no Object Lock or versioning strategy, and no drawn account or key separation.\"\n}",
+   "usage": {
+    "completion_tokens": 29411,
+    "prompt_tokens": 4333,
+    "total_tokens": 33744,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 28126,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 64
+    },
+    "prompt_cache_hit_tokens": 64,
+    "prompt_cache_miss_tokens": 4269,
+    "reasoning_tokens": 28126
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Cross-region replication poisoning destroys every DR copy\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\", \"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"An attacker with primary-region write access \u2014 e.g., credentials stolen from an EC2 instance role via SSRF to the metadata service \u2014 encrypts or corrupts rows in Aurora Primary and DynamoDB Primary and objects in S3 Primary. Aurora Global Database, DynamoDB Global Tables, and S3 cross-region replication faithfully copy the damage to the backup and DR regions within seconds, so failover serves the attacker's data. Ransomware-style encryption becomes unrecoverable because, as drawn, no out-of-band pre-attack copy exists anywhere in the architecture.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"No isolated backup copy: backups share blast radius with production\",\n      \"components\": [\"S3 Primary\", \"Backup Handler Lambda (Primary)\", \"ECS Cluster (Primary)\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"The Backup Handler's 'Backup Tasks' and the ECS cluster's 'Object Storage' writes both land in S3 Primary, so the application's own task role can overwrite or delete the backup artifacts it is supposed to be recoverable from. Cross-region replication then propagates the damaged backups to S3 Replica and S3 DR, and no versioning, Object Lock, or separate account is drawn to stop it. Any principal with production write access can destroy production and its backups in a single action, which makes the replication-poisoning threat strictly unrecoverable.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"KMS crypto-shredding: key deletion blinds all three regions at once\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\", \"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"The diagram has no key-management story, yet every replicated copy of the Aurora, DynamoDB, and S3 data depends on region-scoped KMS keys and their policies. An attacker with kms:ScheduleKeyDeletion or key-policy write access disables keys without corrupting a byte, making data unreadable in the primary, backup, and DR regions simultaneously \u2014 the cheapest total-availability attack in the system. A multi-Region key or key-policy error produces the subtler variant: the backup and DR regions fail to decrypt exactly at failover time, converting DR into guaranteed downtime.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Failover/Recovery Handler seizure: single point of compromise for the DR control plane\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"Route 53\", \"Aurora Replica\", \"Aurora DR\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"The Failover and Recovery Handlers hold the most powerful roles in the system \u2014 Aurora cluster promotion, Route 53 record updates, and writes to S3 Replica and S3 DR \u2014 so anyone who can invoke or modify them (loose lambda:InvokeFunction policy, poisoned deployment package, or a compromised CI pipeline that deploys all three handlers) controls the entire failover mechanism. A backdoored handler deployed from CI makes failover-as-recovery meaningless because the attacker rides every DR action. Unless CloudTrail is consolidated across all three regions plus global endpoints, the seizure is also hard to attribute afterward.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Single-account blast radius collapses all three regions at once\",\n      \"components\": [\"Route 53\", \"Aurora Primary\", \"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"EC2 ASG (DR)\", \"S3 Primary\"],\n      \"description\": \"Nothing in the architecture separates the primary, backup, and DR regions by AWS account, so one account-level compromise \u2014 root, an admin role, or a confused deputy \u2014 owns all three control planes simultaneously. Multi-region is not multi-account isolation, yet the DR promise silently assumes isolation that is not drawn. With account-level power the attacker corrupts Aurora Primary, hijacks Route 53, and disables the Failover/Recovery Handlers in one campaign, leaving no clean region to fail over to.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Route 53 hosted zone hijack redirects all traffic\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"AWS Shield\"],\n      \"description\": \"An attacker with route53 permissions rewrites the failover records so the domain resolves to attacker-controlled endpoints and disables the health checks gating 'Failover Traffic' and 'DR Traffic'. All user traffic bypasses the Shield-to-ALB chain, enabling credential harvesting, session interception, and phishing under the legitimate domain. The backup and DR regions sit idle and healthy while users are served malicious content.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Forced Aurora promotion splits the global cluster\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"An attacker with rds permissions or control of the Failover Handler promotes Aurora Replica (or the DR secondary) to writer while Aurora Primary is still accepting writes, producing two writers, a severed or divergent replication link, and irreconcilable conflicts in the primary data store. Aurora's unintended-writer-protection is the control that blocks this, but it is opt-in and not drawn. Even after the attacker is evicted, reconciliation is manual, extending the outage far beyond a normal failover window.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Health-check suppression pins users to a compromised primary\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"AWS Shield\", \"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\"],\n      \"description\": \"Rather than attacking the primary directly, the attacker manipulates ALB target health or Route 53 health checks so they keep reporting healthy while primary compute is compromised or degraded. Route 53 never shifts 'Failover Traffic' to the backup ALB, so users continue to be served by attacker-controlled EC2/ECS in the primary. The DR mechanism is inverted into a tool for attack persistence.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Forced cascade onto the weakest region\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"EC2 ASG (DR)\", \"ECS Cluster (DR)\"],\n      \"description\": \"Cheap application-layer DoS or health-check manipulation against the primary and backup ALBs drives Route 53 onto the DR region exactly when its EC2 ASG is cold-scaling with the thinnest controls. The attacker chooses the moment the softest target becomes production and can pre-poison the ASG's AMI or launch template so every scaled instance arrives backdoored. The DR tier is converted from a safety net into the attacker's preferred entry point.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Primary writer is the single replication hub\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\"],\n      \"description\": \"In the real topology behind the drawn daisy-chain, Aurora Global Database secondaries attach to the global cluster and replicate from the writer, and DynamoDB Global Tables peers replicate through it, making the primary writer the single replication hub. An attacker who degrades or compromises the primary writer \u2014 saturating it so replication stalls, or holding it hostage \u2014 simultaneously starves both the backup and DR regions of updates. The true chokepoint to attack is the primary writer, not the middle hop the diagram suggests.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"DynamoDB Global Tables last-writer-wins corruption in both directions\",\n      \"components\": [\"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\"],\n      \"description\": \"Global Tables are multi-writer by design with last-writer-wins conflict resolution, so a writable table in any region \u2014 including the DR region \u2014 is an inherent tampering channel, not a misconfiguration: writes injected there silently propagate back to DynamoDB Primary and can clobber legitimate updates during replication-lag windows. The backup region is drawn 'Standby/Active', and if it serves traffic concurrently with the primary, primary-to-backup write conflicts become a steady-state silent-data-loss channel rather than a rare failover event. The operating mode must be clarified and both directions modeled.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"S3 delete markers replicate: mass deletion with no versioning or Object Lock\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"Under cross-region replication, delete markers replicate \u2014 objects vanish in all three regions \u2014 while version-specific deletions do not, causing silent divergence between regions; the architecture draws no versioning, Object Lock, or MFA-delete. An attacker with only s3:DeleteObject on S3 Primary can therefore mass-create delete markers and make every copy of the data disappear simultaneously. This is a complete data-disappearance path requiring no encryption, no exfiltration, and no cross-region permissions.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Failover during replication lag causes silent data loss\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"Aurora Global Database replication typically lags only about a second, but lag spikes during degradation \u2014 precisely when failover triggers \u2014 and DynamoDB Global Tables lag stretches further under load. An attacker who forces failover at that moment (the Failover Handler's automation makes timing easy) causes the backup region to accept writes based on stale data, losing or conflicting transactions that landed on the primary after the last replicated write. The divergence window also enables double-spend and record-injection exploits before reconciliation.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Replication configuration hijacked for continuous exfiltration\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"An attacker with s3:PutBucketReplication on S3 Primary \u2014 or control of the long-lived CRR role \u2014 adds a fourth replication destination pointing at a bucket in an attacker-controlled account. All production objects then stream out continuously with no egress alarms, because the traffic looks like normal AWS inter-region replication. The channel is persistent, low-noise, and survives failover to any region.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Cross-region replication IAM roles abused as escalation pivots\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\", \"Aurora Primary\", \"Aurora Replica\"],\n      \"description\": \"The IAM roles that perform S3 cross-region replication and Aurora global-cluster management are long-lived and highly privileged across regions. If their trust policies are too broad \u2014 trusting the whole account or a wildcard principal \u2014 any compromised principal can assume them to read and write all three buckets or detach the global cluster. They sit outside normal blast-radius controls, making them ideal escalation pivots.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Dormant pivot through standby/DR regions with tri-region task definitions\",\n      \"components\": [\"ECS Cluster (Primary)\", \"ECS Cluster (Backup)\", \"ECS Cluster (DR)\", \"EC2 Instance 1 (Backup)\", \"EC2 ASG (DR)\", \"Aurora Replica\"],\n      \"description\": \"The backup and DR regions run with reduced logging and less operational attention, and the same ECS task definition is deployed in all three regions, so one image or task-definition compromise yields footholds everywhere at once. An attacker compromises a backup-region workload and simply waits; when a genuine failover occurs, Route 53 sends production traffic through their foothold, giving live session interception, and any tokens stolen there stay valid at whichever region serves traffic. They obtain production access without ever touching the hardened primary.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Direct-to-standby-ALB access bypasses DNS-layer controls\",\n      \"components\": [\"ALB (Backup)\", \"ALB (DR)\", \"Route 53\", \"AWS Shield\"],\n      \"description\": \"For public failover the backup and DR ALBs must be directly reachable, so an attacker can address them by DNS name or IP and bypass Route 53 health-check gating and any DNS-layer controls entirely. Attack traffic lands in the least-monitored regions first, where logging and protections are weakest, without ever tripping primary-region defenses. This gives a direct line to the softest compute and data layers in the system.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Application-layer DDoS with no WAF leaves no healthy failover target\",\n      \"components\": [\"AWS Shield\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\", \"ECS Cluster (Primary)\"],\n      \"description\": \"Shield mitigates only volumetric L3/L4 floods and no WAF is drawn in any region, so slow-rate HTTP attacks \u2014 Slowloris, expensive search endpoints, cache-busting queries \u2014 pass through the ALBs and exhaust the two primary EC2 instances and ECS tasks. Launched simultaneously against all three ALBs, the attack leaves Route 53 no healthy target for primary, failover, or DR traffic. The fixed two-instance footprint per region makes this cheap to execute.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Denial-of-wallet via forced failover loops\",\n      \"components\": [\"Failover Handler Lambda (Backup)\",",
+   "usage": {
+    "completion_tokens": 16000,
+    "prompt_tokens": 5621,
+    "total_tokens": 21621,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 12765,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 4224
+    },
+    "prompt_cache_hit_tokens": 4224,
+    "prompt_cache_miss_tokens": 1397,
+    "reasoning_tokens": 12765
+   },
+   "finish": "length"
+  },
+  {
+   "step": "revise_long",
+   "text": "{\n  \"threats\": [\n    {\n      \"name\": \"Cross-region replication poisoning destroys every DR copy\",\n      \"components\": [\"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\", \"Aurora Primary\", \"DynamoDB Primary\", \"S3 Primary\", \"Aurora Replica\", \"DynamoDB Replica\", \"S3 Replica\", \"Aurora DR\", \"DynamoDB DR\", \"S3 DR\"],\n      \"description\": \"An SSRF or RCE on EC2 Instance 1 or 2 in the primary region lets the attacker steal the instance role's credentials from the metadata service (if IMDSv2 is not enforced), gaining the read/write access to Aurora Primary and DynamoDB Primary that this attack needs. The attacker then encrypts or corrupts records and objects, and Aurora Global Database, DynamoDB Global Tables, and S3 cross-region replication faithfully copy the damage into the backup and DR regions within seconds, overwriting the last known-good copies. Failover to the backup or DR region now serves the attacker's data, and ransomware-style encryption is unrecoverable because the design contains no out-of-band, pre-attack snapshot.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"KMS crypto-shredding makes all three regions' data unreadable\",\n      \"components\": [\"KMS keys (undrawn dependency)\", \"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\", \"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"Every replicated copy of the Aurora, DynamoDB, and S3 data depends on region-scoped KMS keys, yet the architecture draws no key-management or key-isolation story. An attacker with kms:ScheduleKeyDeletion or kms:PutKeyPolicy disables the keys without corrupting a byte, making the data unreadable in the primary, backup, and DR regions simultaneously \u2014 a cleaner kill than replication poisoning. Separately, a key-policy error or a single-region key used where a multi-Region key is required makes the backup and DR regions fail to decrypt exactly at failover time, converting a regional outage into a total outage.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"No isolated backup copy: application roles can destroy the backups\",\n      \"components\": [\"S3 Primary\", \"ECS Cluster (Primary)\", \"Backup Handler Lambda (Primary)\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"As drawn, the ECS Cluster's 'Object Storage' writes and the Backup Handler's 'Backup Tasks' both target S3 Primary \u2014 the same bucket as the live data \u2014 so the application's own task role can overwrite or delete backup artifacts, and cross-region replication then propagates the damaged backups to S3 Replica and S3 DR. The out-of-band 'last known-good' copy that recovery from replication poisoning depends on simply does not exist in this design. A wildcard-principal bucket policy or bad ACL on any of the three buckets independently exposes data and backup artifacts to anonymous enumeration, and because CRR replicates objects rather than bucket policies, each bucket's own policy must be verified separately.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Failover/Recovery Handler compromise seizes the DR control plane\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"Backup Handler Lambda (Primary)\", \"Route 53\", \"Aurora Replica\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"The Failover and Recovery Handlers hold the system's most dangerous permissions \u2014 promoting Aurora clusters and rewriting Route 53 \u2014 while the Backup Handler's drawn role is narrower, writing backup tasks to S3 Primary. An attacker who can invoke or modify the handlers (a loose lambda:InvokeFunction policy, a poisoned deployment package, or compromised CI) can force a false failover, induce split-brain, or plant malicious 'recovery' artifacts in S3 Replica and S3 DR. If they first delete or edit the CloudTrail trails \u2014 which must span all three regions plus global services to record these actions \u2014 the seizure leaves no forensic record and becomes repudiable during incident response.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Single-account blast radius: one compromise owns primary, backup, and DR\",\n      \"components\": [\"Route 53\", \"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"ECS Cluster (Primary)\", \"ECS Cluster (Backup)\", \"ECS Cluster (DR)\", \"EC2 ASG (DR)\"],\n      \"description\": \"Nothing in the architecture separates the three regions by AWS account, so a single account-level compromise \u2014 root, an admin role, or a confused deputy \u2014 owns all three control planes at once; multi-region is not multi-account isolation. The deployment pipeline is the same single point: one leaked CI role or one malicious merge pushes a backdoored user-data script or ECS task definition identically to ECS Cluster (Primary), (Backup), and (DR) and to the DR EC2 ASG, giving the attacker a simultaneous foothold in every region. Failover-as-recovery is then meaningless, because every region traffic could fail over to is already compromised.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Aurora Primary writer is the single replication hub to attack\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"Although drawn as a daisy-chain, Aurora Global Database secondaries actually attach to the global cluster and replicate from the writer, and DynamoDB Global Tables replicate full-mesh \u2014 so Aurora Primary is the single replication hub for the system's relational data. An attacker who compromises or DoSes the Aurora Primary writer, or the primary region's data path, starves Aurora Replica and Aurora DR of updates simultaneously, while the Failover Handler, which lives in the backup region, is left to promote stale secondaries. One target cuts off data freshness for every region and the failover automation's correctness at once.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Route 53 hosted zone hijack redirects all traffic\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"AWS Shield\"],\n      \"description\": \"An attacker with route53 change permissions (or a compromised account-level admin) rewrites the hosted zone so the domain resolves to attacker-controlled endpoints and disables the health checks so 'Failover Traffic' and 'DR Traffic' never engage. All user traffic bypasses the Shield-to-ALB chain entirely, enabling credential harvesting, session interception, and phishing under the legitimate domain. The backup and DR regions sit idle and healthy while users are served malicious content.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Forced cascade onto the weakest (DR) region\",\n      \"components\": [\"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"Route 53\", \"EC2 ASG (DR)\", \"ECS Cluster (DR)\"],\n      \"description\": \"Cheap application-layer DoS or health-check manipulation against the primary and backup ALBs drives Route 53 onto the DR region at a moment the attacker chooses \u2014 precisely while the DR EC2 ASG is cold-scaling with the thinnest controls and monitoring. The attacker can also pre-poison the ASG's AMI or launch template so that every instance the scale-out launches arrives backdoored. The DR mechanism is inverted into a delivery system that promotes the softest target to production on demand.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Health-check suppression keeps users on a compromised primary\",\n      \"components\": [\"Route 53\", \"ALB (Primary)\", \"AWS Shield\"],\n      \"description\": \"Rather than attacking the primary directly, the attacker manipulates the ALB target health checks or Route 53 health checks so they keep reporting healthy while the primary compute layer is compromised or degraded. Route 53 never shifts 'Failover Traffic' to the backup ALB, so users continue to be served by attacker-controlled primary EC2 and ECS. The DR mechanism becomes a tool for attack persistence instead of recovery.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Forced Aurora promotion causes split-brain across the global cluster\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"Aurora DR\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"An attacker with rds permissions, or control of the Failover Handler that holds them, promotes Aurora Replica to writer while Aurora Primary is still accepting writes. The global cluster then has two writers, the replication link diverges or is severed, and irreconcilable conflicts appear in the primary data store; even after eviction, reconciliation is manual and extends the outage far beyond a normal failover window. Aurora's unintended-writer-protection is opt-in, so unless it has been explicitly enabled nothing stops the forced promotion.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Direct-to-standby-ALB access bypasses Route 53 controls\",\n      \"components\": [\"ALB (Backup)\", \"ALB (DR)\", \"EC2 Instance 1 (Backup)\", \"ECS Cluster (Backup)\", \"EC2 ASG (DR)\"],\n      \"description\": \"For public failover to work at all, the backup and DR ALBs must be directly reachable, so an attacker can address them by hostname or IP and bypass Route 53 health-check gating and every DNS-layer control entirely. Requests flow straight into the least-monitored regions, whose logging and operational attention are thinnest, letting the attacker probe and exploit the standby compute without tripping any primary-region alarm. This also provides pre-positioning for the dormant-pivot and forced-cascade attacks.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"DynamoDB Global Tables last-writer-wins corruption in both directions\",\n      \"components\": [\"DynamoDB Primary\", \"DynamoDB Replica\", \"DynamoDB DR\"],\n      \"description\": \"Global Tables are multi-writer by design with last-writer-wins conflict resolution, so a writable DR table is inherent to this architecture, not a misconfiguration \u2014 writes made against DynamoDB DR propagate back into DynamoDB Primary. The larger surface is the backup region's ambiguous 'Standby/Active' label: if it serves traffic concurrently with the primary, primary-to-backup write conflicts become a steady-state silent-data-loss channel rather than a rare DR event. An attacker with write access to the least-monitored region can inject or clobber items that silently propagate into production and exploit replication-lag windows to overwrite legitimate updates.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Mass delete markers make objects vanish from all three S3 copies\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\"],\n      \"description\": \"Under cross-region replication, delete markers replicate \u2014 objects disappear from S3 Replica and S3 DR as well as S3 Primary \u2014 while version-specific deletes do not, silently diverging the regions. With no versioning, Object Lock, or MFA-delete drawn anywhere, an attacker holding only s3:DeleteObject on S3 Primary can mass-create delete markers and make the data disappear from every copy in one low-privilege operation. This is a complete data-disappearance path that never touches the compute layer and leaves the DR buckets empty at failover time.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Standby and DR regions used as dormant pivots into production\",\n      \"components\": [\"EC2 Instance 1 (Backup)\", \"ECS Cluster (Backup)\", \"EC2 ASG (DR)\", \"Aurora Replica\", \"ALB (Backup)\", \"ALB (DR)\"],\n      \"description\": \"The backup and DR regions typically run with reduced logging and less operational attention, making them soft targets; an attacker compromises a backup-region EC2 instance or ECS task and simply waits, so that when a genuine failover occurs Route 53 sends all production traffic through their foothold for live session interception. From Aurora Replica \u2014 which holds the same data as the primary but is usually less monitored \u2014 an attacker with rds permissions can share a manual snapshot to an attacker-controlled account, exfiltrating the full database with the copy happening inside AWS and bypassing network egress controls. If ALB-to-target traffic is plain HTTP, stolen session tokens also stay valid at whichever region serves traffic after failover, so the account takeover persists across DR events.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Denial-of-wallet via forced failover loops\",\n      \"components\": [\"Failover Handler Lambda (Backup)\", \"Recovery Handler Lambda (DR)\", \"EC2 ASG (DR)\", \"Aurora DR\", \"Route 53\"],\n      \"description\": \"An attacker repeatedly triggers the Failover and Recovery Handlers, either by flapping the health signals they monitor or by invoking them directly if the invoke policy is loose. Each cycle scales up the DR region's EC2 ASG and Aurora DR, promotes and detaches global clusters, and moves data cross-region, generating large data-transfer and compute charges. Financial exhaustion takes the system offline even though no data is damaged.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Replication configuration hijacked for continuous exfiltration\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\", \"Backup Handler Lambda (Primary)\"],\n      \"description\": \"An attacker with s3:PutBucketReplication on S3 Primary \u2014 or control of the Backup Handler, whose backup tasks operate on that bucket \u2014 adds a fourth replication destination pointing at a bucket in an attacker-controlled account. All production objects then stream continuously to the attacker with no egress alarms, because the traffic is indistinguishable from normal AWS inter-region replication. This is a persistent, low-noise exfiltration channel that survives failover to any region.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Simultaneous application-layer DDoS on all three ALBs with no WAF\",\n      \"components\": [\"AWS Shield\", \"ALB (Primary)\", \"ALB (Backup)\", \"ALB (DR)\", \"EC2 Instance 1 (Primary)\", \"EC2 Instance 2 (Primary)\", \"ECS Cluster (Primary)\"],\n      \"description\": \"Shield is L3/L4 only and no WAF is drawn in any region, so a slow-rate HTTP attack \u2014 Slowloris, expensive search endpoints, cache-busting queries \u2014 passes through every ALB unchecked. Launched simultaneously against the primary, backup, and DR ALBs, it exhausts the two-instance primary fleet and its regional counterparts at once, leaving Route 53 no healthy target to fail over to and defeating the DR design's core assumption. The fixed two-instance footprint per region makes this cheap to execute.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Replication-lag exploitation during forced failover\",\n      \"components\": [\"Aurora Primary\", \"Aurora Replica\", \"DynamoDB Primary\", \"DynamoDB Replica\", \"Failover Handler Lambda (Backup)\"],\n      \"description\": \"Aurora Global Database replication lag is typically around one second, but it spikes during degradation or heavy load, as does DynamoDB Global Tables lag under stress. An attacker who triggers the Failover Handler during a lag spike \u2014 or engineers one with a write burst against Aurora Primary \u2014 causes the backup region to accept writes based on stale data, losing or conflicting transactions that landed after the last replicated write and opening a divergence window for double-spend or record injection. The Failover Handler's automation makes it easy to force failover at the worst possible moment.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Cross-region replication IAM roles abused as escalation pivots\",\n      \"components\": [\"S3 Primary\", \"S3 Replica\", \"S3 DR\", \"Aurora Primary\", \"Aurora Replica\", \"Backup Handler Lambda (Primary)\"],\n      \"description\": \"The IAM roles that perform S3 cross-region replication and Aurora global-cluster management are long-lived and highly privileged across regions. If their trust policies are too broad \u2014 trusting the whole account or a wildcard principal \u2014 any compromised principal, including a hijacked Backup Handler role, can assume them to read and write all three buckets or detach the global cluster. These roles sit outside normal blast-radius controls, making them ideal pivots from a single-region compromise to tri-region access.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    }\n  ]\n}",
+   "usage": {
+    "completion_tokens": 20559,
+    "prompt_tokens": 5621,
+    "total_tokens": 26180,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 16825,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 5568
+    },
+    "prompt_cache_hit_tokens": 5568,
+    "prompt_cache_miss_tokens": 53,
+    "reasoning_tokens": 16825
+   },
+   "finish": "stop"
+  }
+ ]
+}

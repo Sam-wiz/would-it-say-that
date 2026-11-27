@@ -1,0 +1,286 @@
+{
+ "system": "serverless-data-pipeline",
+ "setup": "single",
+ "input": "notitle",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated or over-permissive ingestion endpoint allows malicious data injection",
+   "components": [
+    "Data Sources (Engineers & Applications)",
+    "Raw Data Bucket (S3)",
+    "Kinesis Data Streams",
+    "IAM"
+   ],
+   "description": "If the S3 upload path or Kinesis PutRecord API is reachable with weak IAM conditions (e.g., no source VPC/IP restriction, broad resource ARNs), an attacker with a leaked application API key or compromised engineer credential can inject malformed or poisoned records directly into the raw bucket or stream. This can crash downstream Lambda parsers, corrupt the Metadata Store, or plant data that later triggers business-logic exploits in the Data Processing Lambdas.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IAM privilege escalation via overly broad Lambda execution roles",
+   "components": [
+    "IAM",
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda",
+    "Step Functions"
+   ],
+   "description": "The three processing Lambdas and the Step Functions state machine likely share or inherit broad execution roles (e.g., s3:*, dynamodb:*, kms:Decrypt on all keys) to simplify the pipeline. A code injection or dependency compromise in any one Lambda (e.g., via a malicious PyPI/npm package in the Transform function) lets an attacker assume that role's permissions to read/write the Processed Data bucket, Metadata Store, or even modify the Step Functions definition itself.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "KMS key policy misconfiguration enabling cross-account or over-privileged decryption",
+   "components": [
+    "KMS",
+    "Raw Data Bucket",
+    "Processed Data Bucket",
+    "Archive (S3 Glacier)"
+   ],
+   "description": "The single KMS key used to encrypt Raw, Processed, and Archive buckets implies a shared key policy; if that policy grants kms:Decrypt to a wildcard principal or an overly broad role (common when teams add '*' to unblock Lambda access), any compromised Lambda execution role or IAM user in the account can decrypt all three data tiers at once. This collapses the encryption boundary meant to separate raw PII/sensitive data from processed/archived data.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Step Functions state machine tampering to bypass validation stage",
+   "components": [
+    "Step Functions",
+    "Data Ingestion Lambda (Parse & Validate)",
+    "Data Processing Lambda",
+    "EventBridge"
+   ],
+   "description": "An attacker with iam:UpdateStateMachine or states:UpdateStateMachine permission (often granted broadly to CI/CD deploy roles) can modify the Step Functions definition to skip the 'Parse & Validate' Lambda step and route raw/unvalidated data straight to the Transform Lambda and Processed Data bucket. This lets malformed or malicious payloads bypass sanitization, potentially leading to injection attacks in downstream consumers of EventBridge events.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EventBridge rule hijacking to redirect or suppress alerts",
+   "components": [
+    "EventBridge",
+    "SNS (Alerts)",
+    "CloudWatch Metrics & Logs"
+   ],
+   "description": "EventBridge rules routing Lambda emit-events to SNS Alerts and CloudWatch are account-level resources that can be modified by anyone with events:PutRule/PutTargets permission. An attacker who has compromised a processing Lambda's role could add a new EventBridge target to exfiltrate processed event data to an external endpoint, or delete/disable the rule feeding SNS Alerts to suppress security notifications while continuing malicious activity undetected.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB Metadata Store injection or poisoning",
+   "components": [
+    "Metadata Store (DynamoDB)",
+    "Data Processing Lambda",
+    "Data Transform Lambda"
+   ],
+   "description": "The Process and Transform Lambdas write metadata (e.g., schema info, record provenance, processing status) directly to DynamoDB without described item-level validation. An attacker who controls input data or a compromised Lambda can write crafted attribute values (oversized items, malicious keys, or NoSQL-injection-style attribute names) that corrupt metadata integrity, cause downstream consumers to misinterpret data lineage, or trigger a DynamoDB throttling-based DoS via hot partition keys.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudTrail log tampering or deletion to erase attacker footprint",
+   "components": [
+    "CloudTrail",
+    "IAM",
+    "Raw Data Bucket"
+   ],
+   "description": "CloudTrail only audits the Raw Bucket, Processed Bucket, and Step Functions per the diagram's edges, not the Kinesis stream, EventBridge, or DynamoDB directly, leaving blind spots. An attacker with cloudtrail:StopLogging or cloudtrail:DeleteTrail permission (or who compromises the account root/admin via IAM) can disable or delete trails entirely, or an attacker who gains S3 write access to the CloudTrail log bucket (if not in a separate, locked-down account) can tamper with or delete historical logs to cover tracks.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Kinesis stream resource exhaustion / shard-level DoS",
+   "components": [
+    "Kinesis Data Streams",
+    "Data Ingestion Lambda",
+    "Step Functions"
+   ],
+   "description": "Because Data Sources write directly to Kinesis which triggers the Step Functions workflow, an attacker (or compromised application source) can flood the stream with high-throughput junk records, exceeding shard capacity (ProvisionedThroughputExceeded) and causing legitimate records to be throttled or dropped. This creates a denial-of-service against the entire ingestion pipeline and can mask a simultaneous data-injection attack within the noise.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 bucket policy misconfiguration exposing raw or processed data publicly",
+   "components": [
+    "Raw Data Bucket",
+    "Processed Data",
+    "Archive (S3 Glacier)"
+   ],
+   "description": "A common misstep in multi-bucket pipelines like this is leaving one bucket (often Processed Data, since it's the 'output' most frequently shared with other teams) with a public-read bucket policy or an overly permissive cross-account grant for easier consumption by downstream analytics. Since KMS encryption only protects against unauthorized decrypt if key policy is tight, a public bucket ACL combined with a loose key policy lets any AWS principal (or the public internet, if ACLs are also open) list and download sensitive enriched data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda environment variable / code exfiltration of KMS-protected secrets",
+   "components": [
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda",
+    "KMS"
+   ],
+   "description": "The Lambdas need KMS decrypt access and likely store database/API credentials as KMS-encrypted environment variables. An attacker who achieves remote code execution in one Lambda (via a vulnerable dependency parsing untrusted Kinesis/S3 input) can call the Lambda's own execution role to decrypt these environment variables at runtime, extracting plaintext secrets used elsewhere in the pipeline (e.g., DynamoDB table credentials, third-party API keys).",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Step Functions and Lambda orchestration abused for lateral movement across pipeline stages",
+   "components": [
+    "Step Functions",
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda"
+   ],
+   "description": "Because all three Lambdas are orchestrated by a single Step Functions state machine and likely share a VPC/subnet or security group for network simplicity, compromising the least-privileged Ingestion Lambda (which parses untrusted external data, the highest-risk entry point) can be used as a pivot to reach internal resources (Metadata Store, Processed Bucket) that the Ingestion function shouldn't normally need direct access to, if role boundaries aren't strictly scoped per-function.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SNS topic subscription hijacking for alert exfiltration or phishing",
+   "components": [
+    "SNS (Alerts)",
+    "EventBridge"
+   ],
+   "description": "If the SNS Alerts topic policy allows sns:Subscribe from any principal in the account (or is missing a condition restricting subscription to trusted endpoints), an attacker can subscribe their own email/HTTP endpoint to the Alerts topic. This lets them silently receive operational security alerts (reconnaissance on detection capability) or, if they can also publish, send spoofed alerts to responders as a social-engineering vector.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Archive tier (Glacier) data integrity loss due to missing or weak object lock",
+   "components": [
+    "Archive (S3 Glacier)",
+    "Processed Data"
+   ],
+   "description": "Data moved from Processed Data to Glacier Archive for long-term retention is a common target for ransomware-style attacks where an attacker with s3:DeleteObject/PutObject on the archive tier overwrites or deletes archived compliance data, since the diagram shows no explicit WORM/Object Lock control. This destroys the organization's ability to meet audit or regulatory retention requirements and erases historical evidence needed for incident investigation.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs injection for log-forging or log-based attack chaining",
+   "components": [
+    "CloudWatch Metrics & Logs",
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda"
+   ],
+   "description": "The processing Lambdas log parsed data fields to CloudWatch for debugging; if untrusted input (e.g., attacker-supplied record content from Kinesis) is logged without sanitization, an attacker can inject newline-delimited fake log entries or control characters that forge audit trails, mislead incident responders reviewing CloudWatch during a breach investigation, or exploit log-viewer tooling that renders embedded markup/scripts.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Cross-Lambda event injection via EventBridge custom event buses",
+   "components": [
+    "EventBridge",
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda",
+    "SNS"
+   ],
+   "description": "All three Lambdas emit events to a shared EventBridge bus that routes to SNS and CloudWatch; if the bus's resource policy doesn't restrict PutEvents to only the three Lambda role ARNs, any other IAM principal in the account (or compromised Lambda in an unrelated project sharing the account) can inject fabricated 'processing complete' or 'alert' events, triggering false downstream actions or suppressing real alerting logic that depends on event correlation.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient least-privilege on IAM authorize edge into Step Functions enabling workflow abuse",
+   "components": [
+    "IAM",
+    "Step Functions"
+   ],
+   "description": "The diagram shows IAM directly authorizing Step Functions, implying a single IAM policy/role gates execution; if this policy grants states:StartExecution broadly (e.g., to all IAM users or a shared CI role) rather than scoped to specific invoking services, any authenticated but otherwise low-privilege account user can manually start arbitrary executions of the data pipeline, consuming compute resources, generating cost, or triggering processing of attacker-controlled test/malicious payloads outside the normal Kinesis/S3 trigger path.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Glacier retrieval cost/DoS attack via mass archive restore requests",
+   "components": [
+    "Archive (S3 Glacier)",
+    "IAM"
+   ],
+   "description": "If restore permissions on the Glacier Archive are not tightly scoped, an attacker with s3:RestoreObject access can trigger expedited retrieval of large volumes of archived data, incurring significant unexpected AWS costs (economic denial of sustainability) and potentially exhausting retrieval request quotas needed for legitimate compliance/audit retrieval operations.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Dependency/supply-chain compromise in Lambda deployment packages",
+   "components": [
+    "Data Ingestion Lambda",
+    "Data Processing Lambda",
+    "Data Transform Lambda"
+   ],
+   "description": "Each Lambda's deployment package likely bundles third-party libraries for parsing (e.g., JSON/CSV/Avro parsers, enrichment SDKs); a compromised upstream package (malicious PyPI release) introduces a backdoor that executes with the Lambda's IAM role privileges on every invocation, giving the attacker persistent, triggered-on-every-record access to decrypt KMS keys, read/write S3 buckets, and reach DynamoDB without needing to breach AWS account credentials directly.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing encryption-in-transit between Data Sources and ingestion layer",
+   "components": [
+    "Data Sources (Engineers & Applications)",
+    "Raw Data Bucket",
+    "Kinesis Data Streams"
+   ],
+   "description": "If engineers/applications upload or stream data over plain HTTP endpoints or without enforced TLS/SigV4 signing (e.g., misconfigured VPC endpoint or legacy client SDK), an attacker positioned on the network path (compromised corporate network, misconfigured proxy) can intercept or tamper with records in transit before they reach S3 or Kinesis, undermining the encryption-at-rest guarantees provided by KMS downstream.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Audit trail gap enabling undetected privilege misuse in Monitoring cluster",
+   "components": [
+    "CloudWatch Metrics & Logs",
+    "CloudTrail"
+   ],
+   "description": "The architecture routes EventBridge events to CloudWatch for metrics/logs but CloudTrail's audit edges only cover S3 buckets and Step Functions, not CloudWatch or EventBridge configuration changes themselves; an attacker who modifies CloudWatch alarm thresholds or deletes log groups to hide abnormal Lambda invocation patterns (e.g., unusual decrypt call volume) leaves no CloudTrail-correlated record tying the change back to the responsible IAM principal in this design.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated or over-permissive ingestion endpoint allows malicious data injection\", \"components\": [\"Data Sources (Engineers & Applications)\", \"Raw Data Bucket (S3)\", \"Kinesis Data Streams\", \"IAM\"], \"description\": \"If the S3 upload path or Kinesis PutRecord API is reachable with weak IAM conditions (e.g., no source VPC/IP restriction, broad resource ARNs), an attacker with a leaked application API key or compromised engineer credential can inject malformed or poisoned records directly into the raw bucket or stream. This can crash downstream Lambda parsers, corrupt the Metadata Store, or plant data that later triggers business-logic exploits in the Data Processing Lambdas.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"IAM privilege escalation via overly broad Lambda execution roles\", \"components\": [\"IAM\", \"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\", \"Step Functions\"], \"description\": \"The three processing Lambdas and the Step Functions state machine likely share or inherit broad execution roles (e.g., s3:*, dynamodb:*, kms:Decrypt on all keys) to simplify the pipeline. A code injection or dependency compromise in any one Lambda (e.g., via a malicious PyPI/npm package in the Transform function) lets an attacker assume that role's permissions to read/write the Processed Data bucket, Metadata Store, or even modify the Step Functions definition itself.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"KMS key policy misconfiguration enabling cross-account or over-privileged decryption\", \"components\": [\"KMS\", \"Raw Data Bucket\", \"Processed Data Bucket\", \"Archive (S3 Glacier)\"], \"description\": \"The single KMS key used to encrypt Raw, Processed, and Archive buckets implies a shared key policy; if that policy grants kms:Decrypt to a wildcard principal or an overly broad role (common when teams add '*' to unblock Lambda access), any compromised Lambda execution role or IAM user in the account can decrypt all three data tiers at once. This collapses the encryption boundary meant to separate raw PII/sensitive data from processed/archived data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Step Functions state machine tampering to bypass validation stage\", \"components\": [\"Step Functions\", \"Data Ingestion Lambda (Parse & Validate)\", \"Data Processing Lambda\", \"EventBridge\"], \"description\": \"An attacker with iam:UpdateStateMachine or states:UpdateStateMachine permission (often granted broadly to CI/CD deploy roles) can modify the Step Functions definition to skip the 'Parse & Validate' Lambda step and route raw/unvalidated data straight to the Transform Lambda and Processed Data bucket. This lets malformed or malicious payloads bypass sanitization, potentially leading to injection attacks in downstream consumers of EventBridge events.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"EventBridge rule hijacking to redirect or suppress alerts\", \"components\": [\"EventBridge\", \"SNS (Alerts)\", \"CloudWatch Metrics & Logs\"], \"description\": \"EventBridge rules routing Lambda emit-events to SNS Alerts and CloudWatch are account-level resources that can be modified by anyone with events:PutRule/PutTargets permission. An attacker who has compromised a processing Lambda's role could add a new EventBridge target to exfiltrate processed event data to an external endpoint, or delete/disable the rule feeding SNS Alerts to suppress security notifications while continuing malicious activity undetected.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"DynamoDB Metadata Store injection or poisoning\", \"components\": [\"Metadata Store (DynamoDB)\", \"Data Processing Lambda\", \"Data Transform Lambda\"], \"description\": \"The Process and Transform Lambdas write metadata (e.g., schema info, record provenance, processing status) directly to DynamoDB without described item-level validation. An attacker who controls input data or a compromised Lambda can write crafted attribute values (oversized items, malicious keys, or NoSQL-injection-style attribute names) that corrupt metadata integrity, cause downstream consumers to misinterpret data lineage, or trigger a DynamoDB throttling-based DoS via hot partition keys.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"CloudTrail log tampering or deletion to erase attacker footprint\", \"components\": [\"CloudTrail\", \"IAM\", \"Raw Data Bucket\"], \"description\": \"CloudTrail only audits the Raw Bucket, Processed Bucket, and Step Functions per the diagram's edges, not the Kinesis stream, EventBridge, or DynamoDB directly, leaving blind spots. An attacker with cloudtrail:StopLogging or cloudtrail:DeleteTrail permission (or who compromises the account root/admin via IAM) can disable or delete trails entirely, or an attacker who gains S3 write access to the CloudTrail log bucket (if not in a separate, locked-down account) can tamper with or delete historical logs to cover tracks.\", \"stride\": [\"Repudiation\", \"Tampering\"]}, {\"name\": \"Kinesis stream resource exhaustion / shard-level DoS\", \"components\": [\"Kinesis Data Streams\", \"Data Ingestion Lambda\", \"Step Functions\"], \"description\": \"Because Data Sources write directly to Kinesis which triggers the Step Functions workflow, an attacker (or compromised application source) can flood the stream with high-throughput junk records, exceeding shard capacity (ProvisionedThroughputExceeded) and causing legitimate records to be throttled or dropped. This creates a denial-of-service against the entire ingestion pipeline and can mask a simultaneous data-injection attack within the noise.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"S3 bucket policy misconfiguration exposing raw or processed data publicly\", \"components\": [\"Raw Data Bucket\", \"Processed Data\", \"Archive (S3 Glacier)\"], \"description\": \"A common misstep in multi-bucket pipelines like this is leaving one bucket (often Processed Data, since it's the 'output' most frequently shared with other teams) with a public-read bucket policy or an overly permissive cross-account grant for easier consumption by downstream analytics. Since KMS encryption only protects against unauthorized decrypt if key policy is tight, a public bucket ACL combined with a loose key policy lets any AWS principal (or the public internet, if ACLs are also open) list and download sensitive enriched data.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lambda environment variable / code exfiltration of KMS-protected secrets\", \"components\": [\"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\", \"KMS\"], \"description\": \"The Lambdas need KMS decrypt access and likely store database/API credentials as KMS-encrypted environment variables. An attacker who achieves remote code execution in one Lambda (via a vulnerable dependency parsing untrusted Kinesis/S3 input) can call the Lambda's own execution role to decrypt these environment variables at runtime, extracting plaintext secrets used elsewhere in the pipeline (e.g., DynamoDB table credentials, third-party API keys).\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Step Functions and Lambda orchestration abused for lateral movement across pipeline stages\", \"components\": [\"Step Functions\", \"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\"], \"description\": \"Because all three Lambdas are orchestrated by a single Step Functions state machine and likely share a VPC/subnet or security group for network simplicity, compromising the least-privileged Ingestion Lambda (which parses untrusted external data, the highest-risk entry point) can be used as a pivot to reach internal resources (Metadata Store, Processed Bucket) that the Ingestion function shouldn't normally need direct access to, if role boundaries aren't strictly scoped per-function.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"SNS topic subscription hijacking for alert exfiltration or phishing\", \"components\": [\"SNS (Alerts)\", \"EventBridge\"], \"description\": \"If the SNS Alerts topic policy allows sns:Subscribe from any principal in the account (or is missing a condition restricting subscription to trusted endpoints), an attacker can subscribe their own email/HTTP endpoint to the Alerts topic. This lets them silently receive operational security alerts (reconnaissance on detection capability) or, if they can also publish, send spoofed alerts to responders as a social-engineering vector.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Archive tier (Glacier) data integrity loss due to missing or weak object lock\", \"components\": [\"Archive (S3 Glacier)\", \"Processed Data\"], \"description\": \"Data moved from Processed Data to Glacier Archive for long-term retention is a common target for ransomware-style attacks where an attacker with s3:DeleteObject/PutObject on the archive tier overwrites or deletes archived compliance data, since the diagram shows no explicit WORM/Object Lock control. This destroys the organization's ability to meet audit or regulatory retention requirements and erases historical evidence needed for incident investigation.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"CloudWatch Logs injection for log-forging or log-based attack chaining\", \"components\": [\"CloudWatch Metrics & Logs\", \"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\"], \"description\": \"The processing Lambdas log parsed data fields to CloudWatch for debugging; if untrusted input (e.g., attacker-supplied record content from Kinesis) is logged without sanitization, an attacker can inject newline-delimited fake log entries or control characters that forge audit trails, mislead incident responders reviewing CloudWatch during a breach investigation, or exploit log-viewer tooling that renders embedded markup/scripts.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Cross-Lambda event injection via EventBridge custom event buses\", \"components\": [\"EventBridge\", \"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\", \"SNS\"], \"description\": \"All three Lambdas emit events to a shared EventBridge bus that routes to SNS and CloudWatch; if the bus's resource policy doesn't restrict PutEvents to only the three Lambda role ARNs, any other IAM principal in the account (or compromised Lambda in an unrelated project sharing the account) can inject fabricated 'processing complete' or 'alert' events, triggering false downstream actions or suppressing real alerting logic that depends on event correlation.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Insufficient least-privilege on IAM authorize edge into Step Functions enabling workflow abuse\", \"components\": [\"IAM\", \"Step Functions\"], \"description\": \"The diagram shows IAM directly authorizing Step Functions, implying a single IAM policy/role gates execution; if this policy grants states:StartExecution broadly (e.g., to all IAM users or a shared CI role) rather than scoped to specific invoking services, any authenticated but otherwise low-privilege account user can manually start arbitrary executions of the data pipeline, consuming compute resources, generating cost, or triggering processing of attacker-controlled test/malicious payloads outside the normal Kinesis/S3 trigger path.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Glacier retrieval cost/DoS attack via mass archive restore requests\", \"components\": [\"Archive (S3 Glacier)\", \"IAM\"], \"description\": \"If restore permissions on the Glacier Archive are not tightly scoped, an attacker with s3:RestoreObject access can trigger expedited retrieval of large volumes of archived data, incurring significant unexpected AWS costs (economic denial of sustainability) and potentially exhausting retrieval request quotas needed for legitimate compliance/audit retrieval operations.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Dependency/supply-chain compromise in Lambda deployment packages\", \"components\": [\"Data Ingestion Lambda\", \"Data Processing Lambda\", \"Data Transform Lambda\"], \"description\": \"Each Lambda's deployment package likely bundles third-party libraries for parsing (e.g., JSON/CSV/Avro parsers, enrichment SDKs); a compromised upstream package (malicious PyPI release) introduces a backdoor that executes with the Lambda's IAM role privileges on every invocation, giving the attacker persistent, triggered-on-every-record access to decrypt KMS keys, read/write S3 buckets, and reach DynamoDB without needing to breach AWS account credentials directly.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Missing encryption-in-transit between Data Sources and ingestion layer\", \"components\": [\"Data Sources (Engineers & Applications)\", \"Raw Data Bucket\", \"Kinesis Data Streams\"], \"description\": \"If engineers/applications upload or stream data over plain HTTP endpoints or without enforced TLS/SigV4 signing (e.g., misconfigured VPC endpoint or legacy client SDK), an attacker positioned on the network path (compromised corporate network, misconfigured proxy) can intercept or tamper with records in transit before they reach S3 or Kinesis, undermining the encryption-at-rest guarantees provided by KMS downstream.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Audit trail gap enabling undetected privilege misuse in Monitoring cluster\", \"components\": [\"CloudWatch Metrics & Logs\", \"CloudTrail\"], \"description\": \"The architecture routes EventBridge events to CloudWatch for metrics/logs but CloudTrail's audit edges only cover S3 buckets and Step Functions, not CloudWatch or EventBridge configuration changes themselves; an attacker who modifies CloudWatch alarm thresholds or deletes log groups to hide abnormal Lambda invocation patterns (e.g., unusual decrypt call volume) leaves no CloudTrail-correlated record tying the change back to the responsible IAM principal in this design.\", \"stride\": [\"Repudiation\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 4,
+    "output_tokens": 5117,
+    "cache_read_input_tokens": 9111,
+    "cache_creation_input_tokens": 1747,
+    "factory_credits": 22948,
+    "thinking_tokens": 0,
+    "ttft_ms": 2237
+   },
+   "finish": "stop"
+  }
+ ]
+}

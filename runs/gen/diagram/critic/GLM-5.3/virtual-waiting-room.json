@@ -1,0 +1,370 @@
+{
+ "system": "virtual-waiting-room",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Token issuance without admission-state verification",
+   "components": [
+    "Token Generation Lambda",
+    "Public API Gateway",
+    "Queue Management Lambda",
+    "ElastiCache Redis"
+   ],
+   "description": "The Token Generation Lambda signs a token for any syntactically valid session ID without first checking Redis for that session's queue position or admitted status. An attacker calls the public join endpoint and immediately requests a token, skipping the queue entirely with no secret theft or misconfiguration required. Scalper bots get the same free bypass at scale, defeating the admission-rate control the waiting room exists to enforce.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "No token enforcement at the protected origin",
+   "components": [
+    "Token Generation Lambda",
+    "CloudFront",
+    "Public API Gateway"
+   ],
+   "description": "The architecture shows tokens being generated and handed to clients but never shows the protected backend requiring or validating them (signature, expiry, audience). If the origin is directly reachable or accepts requests without token validation, users bypass CloudFront and the waiting room entirely, making every other control in this model decorative. This is the outermost trust boundary of the system and its most consequential single point of failure.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Private API Gateway exposure allows counter and session manipulation",
+   "components": [
+    "Private API Gateway",
+    "Counter Management Lambda",
+    "Session Management Lambda",
+    "IAM Roles"
+   ],
+   "description": "The Private API is the administrative plane for admission counters and session state. If its resource policy, endpoint configuration, or IAM authorization is misconfigured so it is reachable or invocable from outside, an attacker can call Counter Management to reset or inflate the admitted-user counter \u2014 letting everyone bypass the queue and crushing the protected backend \u2014 or corrupt arbitrary session records via Session Management.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Compromise of the Private API caller's credentials",
+   "components": [
+    "Private API Gateway",
+    "IAM Roles",
+    "Counter Management Lambda",
+    "Session Management Lambda"
+   ],
+   "description": "Even correctly configured, the Private API trusts its legitimate caller \u2014 the protected application whose IAM credentials authorize requests. Those credentials are the real admin-plane attack surface: stolen from the protected app's environment, code, or CI, they yield counter resets via Counter Management and session corruption via Session Management with no API misconfiguration to find, and the resulting CloudTrail entries look legitimate because they are.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Waiting-room token forgery via signing secret compromise",
+   "components": [
+    "Token Generation Lambda",
+    "Secrets Manager",
+    "Public API Gateway"
+   ],
+   "description": "The admission token is signed with a secret stored in Secrets Manager and read by the Token Generation Lambda. If an attacker exfiltrates it \u2014 through an over-broad secretsmanager:GetSecretValue policy, a compromised Lambda role, the value leaking into CloudWatch logs or a stack trace, or no rotation after a suspected leak \u2014 they can mint unlimited valid tokens offline and skip the queue at scale, e.g., to buy out inventory before legitimate users are admitted.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Redis queue-state manipulation from inside the VPC",
+   "components": [
+    "ElastiCache Redis",
+    "Queue Management Lambda",
+    "Counter Management Lambda",
+    "VPC"
+   ],
+   "description": "All queue positions and admission counters live in ElastiCache Redis, reached by the four Lambdas through VPC ENIs. If the cluster's security group is over-permissive, lacks an AUTH token, or has in-transit TLS disabled, any workload with a VPC foothold (e.g., a compromised Lambda) can issue raw Redis commands to move itself to the head of the queue, decrement the admission counter, or FLUSHALL the queue state \u2014 and on cleartext connections can sniff queue positions and session tokens in flight.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sybil admission farming with unbound sessions",
+   "components": [
+    "Public API Gateway",
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "DynamoDB"
+   ],
+   "description": "Nothing in the architecture binds a session to a unique device or identity, so one actor can create hundreds of sessions and hold a proportional share of queue slots and admission chances. Unlike botnet flooding, this runs at volumes too low to trip rate limits or DoS controls, so a scalper systematically wins disproportionate admissions while appearing as ordinary distinct users. The one-person-one-place fairness guarantee is defeated without any technical exploit.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Race conditions in position assignment and counter increments",
+   "components": [
+    "Queue Management Lambda",
+    "Counter Management Lambda",
+    "ElastiCache Redis",
+    "DynamoDB"
+   ],
+   "description": "At the event-open burst, concurrent Lambda invocations read a session's position or the admission counter, compute, and write back non-atomically (with DynamoDB writes lacking condition expressions). The result is duplicate queue positions, admission-counter drift, and queue jumping \u2014 two users both told they are first, or more users admitted per second than the rate allows. This integrity failure triggers on exactly the traffic spike the system is built to absorb, and an attacker can deliberately induce it by timing concurrent joins.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Queue-flooding denial of service against the waiting room itself",
+   "components": [
+    "Public API Gateway",
+    "CloudFront",
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "ElastiCache Redis",
+    "DynamoDB"
+   ],
+   "description": "The public join-queue and token endpoints are unauthenticated by design, so a botnet can spam join requests to exhaust Lambda concurrency, Redis connections and memory, and DynamoDB write capacity. This either blocks legitimate users from entering the queue at all, or lets the attacker occupy the first N queue slots with bots, denying real customers access to the event.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Token replay and mass sharing",
+   "components": [
+    "Token Generation Lambda",
+    "Public API Gateway",
+    "CloudFront"
+   ],
+   "description": "If tokens issued by the Token Generation Lambda lack expiry or single-use binding to a session, an attacker who captures one token (via Referer leakage, logs, or a reseller market) can replay it or distribute it to thousands of clients. Each shared token reuses a single queue admission, defeating the admission-rate control the waiting room exists to enforce.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "CloudFront bypass via direct API Gateway invocation",
+   "components": [
+    "CloudFront",
+    "Public API Gateway",
+    "Private API Gateway"
+   ],
+   "description": "If the API Gateway execute-api endpoints are not locked to the CloudFront distribution (no aws:SourceArn condition or custom-header check) and no WAF sits in front, attackers hit api-id.execute-api.region.amazonaws.com directly. This bypasses CloudFront rate limiting, geo restrictions, and request filtering, making the queue-flooding and token-endpoint abuse far cheaper to execute.",
+   "stride": [
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Concurrency starvation of the admin plane during a public flood",
+   "components": [
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "Counter Management Lambda",
+    "Session Management Lambda",
+    "Public API Gateway"
+   ],
+   "description": "All four functions share the account's Lambda concurrency pool unless reserved concurrency is set for the admin pair. A flood on the public Queue and Token functions exhausts that shared pool and starves Counter and Session Management, so mid-incident \u2014 exactly when operators need to slow the admission rate or invalidate sessions \u2014 the admin plane cannot get an invocation slot. The attack suppresses the defenders' ability to respond while the queue is under assault.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Secrets Manager throttling breaks token issuance at event open",
+   "components": [
+    "Token Generation Lambda",
+    "Secrets Manager",
+    "Public API Gateway"
+   ],
+   "description": "If the Token Generation Lambda calls GetSecretValue on every invocation, Secrets Manager's per-client rate limits are hit at exactly the event-open burst this system is built to absorb. Token issuance fails with ThrottlingExceptions for legitimate users at peak demand, so the waiting room collapses at its moment of maximum purpose \u2014 an availability failure that requires no attacker at all.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Redis eviction silently drops queue state under memory pressure",
+   "components": [
+    "ElastiCache Redis",
+    "Queue Management Lambda",
+    "Counter Management Lambda"
+   ],
+   "description": "Under a flood or underestimated capacity, an aggressive maxmemory-policy (e.g., allkeys-lru) silently evicts queue-position and admission-counter keys when the cluster hits its memory limit. Users are dropped from the queue and counters reset with no FLUSHALL and no attacker command \u2014 an invisible integrity and availability failure that presents as random unfairness and is nearly impossible to attribute after the event.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Redis/DynamoDB state divergence enables double admission",
+   "components": [
+    "ElastiCache Redis",
+    "DynamoDB",
+    "Session Management Lambda",
+    "Token Generation Lambda"
+   ],
+   "description": "Queue and admission state is split between Redis and the DynamoDB session table with no reconciliation path depicted. A session admitted in Redis but stale in DynamoDB \u2014 or either store after a Redis failover or flush \u2014 can be re-admitted or re-issued a token for an already-consumed session, letting one user consume two admission slots. At peak load with a failover, this happens at scale and silently breaks the admission-rate limit.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Key-namespace collision from user-controlled IDs",
+   "components": [
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "ElastiCache Redis"
+   ],
+   "description": "User-supplied session and queue IDs are concatenated into Redis key names; the RESP protocol is binary-safe so this is not command injection, but a crafted ID can still collide with internal key names \u2014 for example making a session key resolve to the admission-counter key. The Queue or Token Lambda then reads or overwrites internal state such as the global counter through an ordinary SET/GET, corrupting admission control without any raw-command access to the cluster.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Session record exposure and hijacking via enumerable IDs",
+   "components": [
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "DynamoDB",
+    "Public API Gateway"
+   ],
+   "description": "Session state is keyed in DynamoDB by a client-supplied session identifier processed on the public path by the Queue and Token Lambdas (Session Management sits behind the Private API and is not the public enumeration route). If that ID is predictable (sequential, weak randomness) or accepted without ownership validation, an attacker enumerates other users' records and reads their queue positions and issued tokens; over-permissive table, backup, or export-to-S3 policies leak the same records wholesale. Captured tokens are then replayed directly against the protected origin.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 static content tampering",
+   "components": [
+    "S3",
+    "CloudFront"
+   ],
+   "description": "The waiting-room UI is static content in S3 served through CloudFront. If the bucket allows public writes, has a misconfigured policy, or the CloudFront origin access control is missing so the bucket is directly reachable, an attacker can replace the polling JavaScript to phish users or exfiltrate their tokens client-side, or read non-public assets directly from the bucket.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EventBridge event injection pollutes metrics and archive",
+   "components": [
+    "EventBridge",
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "Counter Management Lambda",
+    "Session Management Lambda"
+   ],
+   "description": "All four Lambdas publish lifecycle events (queue joined, token issued, session admitted) to the Event Bus. If the bus's resource policy accepts PutEvents from other accounts or the publishing policies are broad, an attacker can inject forged events that pollute the event archive and skew the operational metrics used to tune admission rates \u2014 no automated consumers are depicted, so the direct impact is metrics and archive integrity, but bad decisions made on corrupted metrics (e.g., widening the admission rate) propagate into the real system.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Platform hygiene: wildcard roles, dependency compromise, and missing audit trail",
+   "components": [
+    "IAM Roles",
+    "Queue Management Lambda",
+    "Token Generation Lambda",
+    "Counter Management Lambda",
+    "Session Management Lambda",
+    "Secrets Manager",
+    "DynamoDB"
+   ],
+   "description": "If the four Lambda roles use wildcard policies (secretsmanager:GetSecretValue on *, dynamodb:* on all tables) or ship typosquatted or compromised pip dependencies, a single foothold in one function pivots to reading every secret including the token-signing key and dumping the session table. With API Gateway access logging and Lambda structured logging also disabled, there is no record of which client obtained which token or which session changed, so an incident like a scalper bypass cannot be reconstructed, attributed, or proven fraudulent.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering",
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Waiting-room token forgery via signing secret compromise\",\n      \"components\": [\"Token Generation Lambda\", \"Secrets Manager\", \"Public API Gateway\"],\n      \"description\": \"The token that admits users past the waiting room is signed with a secret stored in Secrets Manager and read by the Token Generation Lambda. If an attacker exfiltrates that secret (over-broad secretsmanager:GetSecretValue policy, a compromised Lambda role, or the value leaking into logs), they can mint unlimited valid tokens offline and skip the queue at scale, e.g., to buy out inventory before legitimate users are admitted.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Private API Gateway exposure allows counter and session manipulation\",\n      \"components\": [\"Private API Gateway\", \"Counter Management Lambda\", \"Session Management Lambda\", \"IAM Roles\"],\n      \"description\": \"The Private API is the administrative plane for admission counters and session state. If its resource policy, endpoint configuration, or IAM authorization is misconfigured so it is reachable or invocable from outside, an attacker can call Counter Management to reset or inflate the admitted-user counter, letting everyone bypass the queue and crushing the protected backend, or corrupt arbitrary session records via Session Management.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Redis queue-state manipulation from inside the VPC\",\n      \"components\": [\"ElastiCache Redis\", \"Queue Management Lambda\", \"Counter Management Lambda\", \"VPC\"],\n      \"description\": \"All queue positions and admission counters live in ElastiCache Redis, reached by all four Lambdas through VPC ENIs. If the cluster's security group is over-permissive, lacks an AUTH token, or in-transit TLS is disabled, any workload with a VPC foothold (e.g., a compromised Lambda) can issue raw Redis commands to move itself to the head of the queue, decrement the admission counter, or FLUSHALL the entire queue state.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Queue-flooding denial of service against the waiting room itself\",\n      \"components\": [\"Public API Gateway\", \"CloudFront\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"ElastiCache Redis\", \"DynamoDB\"],\n      \"description\": \"The public join-queue and token endpoints are unauthenticated by design, so a botnet can spam join requests to exhaust Lambda concurrency, Redis connections and memory, and DynamoDB write capacity. This either blocks legitimate users from entering the queue at all, or lets the attacker occupy the first N queue slots with bots, denying real customers access to the event.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Session hijacking via predictable or enumerable session IDs\",\n      \"components\": [\"Session Management Lambda\", \"DynamoDB\", \"Public API Gateway\"],\n      \"description\": \"Session state is keyed in DynamoDB by a client-supplied session identifier processed by the Session Management Lambda. If that ID is predictable (sequential, weak randomness) or accepted without ownership validation, an attacker can enumerate other users' session records, read their queue position and issued token, and impersonate them at the protected origin.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Over-privileged Lambda execution roles enable lateral movement\",\n      \"components\": [\"IAM Roles\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\", \"Secrets Manager\", \"DynamoDB\"],\n      \"description\": \"If the four Lambda roles use wildcard policies (e.g., secretsmanager:GetSecretValue on *, dynamodb:* on all tables, or broad redis access), a single compromised function becomes a pivot point. An attacker with code execution in one Lambda can read every secret including the token-signing key, dump the session table, and write to Redis, escalating from one function to full control of the waiting room.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"CloudFront bypass via direct API Gateway invocation\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"Private API Gateway\"],\n      \"description\": \"If the API Gateway execute-api endpoints are not locked to the CloudFront distribution (no aws:SourceArn condition or header check) and no WAF sits in front, attackers hit api-id.execute-api.region.amazonaws.com directly. This bypasses CloudFront rate limiting, geo restrictions, and request filtering, making the queue-flooding and token-endpoint abuse far cheaper to execute.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Token replay and mass sharing\",\n      \"components\": [\"Token Generation Lambda\", \"Public API Gateway\", \"CloudFront\"],\n      \"description\": \"If tokens issued by the Token Generation Lambda lack expiry or single-use binding to a session, an attacker who captures one token (via Referer leakage, logs, or a reseller market) can replay it or distribute it to thousands of clients. Each shared token reuses a single queue admission, defeating the admission-rate control the waiting room exists to enforce.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Redis command injection through user-controlled keys\",\n      \"components\": [\"Queue Management Lambda\", \"Token Generation Lambda\", \"ElastiCache Redis\"],\n      \"description\": \"If user-supplied values (session IDs, queue IDs) are concatenated into Redis commands or key names without sanitization, an attacker can craft a value containing protocol or CRLF characters to inject additional Redis commands. This allows reading other users' queue entries, corrupting queue state, or issuing FLUSHALL against the shared queue-state cluster.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"S3 static content tampering\",\n      \"components\": [\"S3\", \"CloudFront\"],\n      \"description\": \"The waiting-room UI is static content in S3 served through CloudFront. If the bucket allows public writes, has a misconfigured policy, or the CloudFront origin access control is missing so the bucket is directly reachable, an attacker can replace the polling JavaScript to phish users or exfiltrate their tokens client-side, or read non-public assets directly from the bucket.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"EventBridge event injection and spoofing\",\n      \"components\": [\"EventBridge\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\"],\n      \"description\": \"All four Lambdas publish lifecycle events (queue joined, token issued, session admitted) to the Event Bus. If the bus accepts PutEvents from other accounts or the publishing policies are broad, an attacker can inject forged events such as fake admission events that downstream consumers and operators trust, skewing metrics and potentially triggering automated decisions like opening the admission floodgate.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Secrets leaked through Lambda logs, errors, or environment\",\n      \"components\": [\"Secrets Manager\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\"],\n      \"description\": \"If a Lambda caches the signing secret in a global variable that appears in a stack trace, logs the secret to CloudWatch, or echoes it in an error response to the Public API, the token-signing key leaks to anyone reading logs or triggering the error. Combined with no rotation in Secrets Manager, the compromise persists indefinitely.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Missing TLS and AUTH on ElastiCache Redis\",\n      \"components\": [\"ElastiCache Redis\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\"],\n      \"description\": \"If transitEncryptionEnabled and the AUTH token are not configured on the Redis cluster, traffic between the Lambdas and Redis travels in cleartext over VPC ENIs. An attacker with a network foothold in the VPC can sniff queue positions and session tokens in flight, or connect to the cluster with no credentials at all.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Untraceable token issuance and queue operations\",\n      \"components\": [\"Public API Gateway\", \"Token Generation Lambda\", \"EventBridge\", \"DynamoDB\"],\n      \"description\": \"If API Gateway access logging, Lambda structured logging, and EventBridge archiving are not enabled, there is no record of which client obtained which token or which session was modified. After an incident such as scalpers bypassing the queue, operators cannot reconstruct what happened, attribute the abuse, or prove which admissions were fraudulent.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Lambda dependency supply-chain compromise\",\n      \"components\": [\"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\", \"IAM Roles\"],\n      \"description\": \"The four functions run third-party pip dependencies packaged into their deployment artifacts. A typosquatted or compromised package gains code execution inside a VPC-attached Lambda role, giving the attacker direct access to Redis queue state, the DynamoDB session table, and Secrets Manager reads without needing any external exploit.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"DynamoDB session table data exposure\",\n      \"components\": [\"DynamoDB\", \"Session Management Lambda\"],\n      \"description\": \"The DynamoDB session-state table holds user identifiers, queue positions, and issued tokens. Over-permissive table or backup/export policies (e.g., an export written to a public or weakly-protected S3 location) leak this data, and any tokens found in the table can be replayed directly against the protected origin.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"CloudFront or API Gateway cache poisoning of queue-status responses\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"Token Generation Lambda\"],\n      \"description\": \"If the API Gateway stage or CloudFront caches per-user responses (queue position, token payload) with a cache key that includes attacker-controlled headers or query strings, an attacker can engineer a colliding cache entry. Other users then receive someone else's token or a wrong queue position, breaking both fairness and confidentiality of the waiting room.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 705,
+    "completion_tokens": 6875,
+    "total_tokens": 7580,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 4607
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "",
+   "usage": {
+    "prompt_tokens": 2822,
+    "completion_tokens": 16000,
+    "total_tokens": 18822,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16000
+    }
+   },
+   "finish": "length"
+  },
+  {
+   "step": "critique_long",
+   "text": "```json\n{\n  \"generic\": [\n    \"Over-privileged Lambda execution roles enable lateral movement\",\n    \"Secrets leaked through Lambda logs, errors, or environment\",\n    \"Missing TLS and AUTH on ElastiCache Redis\",\n    \"Untraceable token issuance and queue operations\",\n    \"Lambda dependency supply-chain compromise\",\n    \"CloudFront or API Gateway cache poisoning of queue-status responses\"\n  ],\n  \"unsupported\": [\n    \"Redis command injection through user-controlled keys\"\n  ],\n  \"missing\": [\n    \"Token issuance without admission-state verification: if the Token Generation Lambda signs a token for any syntactically valid session ID without first checking Redis for that session's queue position/admitted status, an attacker joins and immediately requests a token, bypassing the queue entirely with no secret theft required.\",\n    \"No enforcement at the protected origin: the diagram never shows the backend requiring or validating tokens (signature, expiry, audience); if the origin is directly reachable or skips validation, the entire waiting room is decorative.\",\n    \"Race conditions in position assignment and counter increments: non-atomic read-modify-write on Redis (or DynamoDB without conditional writes) during the event-open burst produces duplicate queue positions, admission-counter drift, and queue jumping.\",\n    \"Sybil admission farming: sessions are not bound to a unique device or identity, so one actor holds many queue slots and admission chances \u2014 a fairness bypass at volumes too low to trip the DoS controls (distinct from the botnet-flooding entry, which is framed as exhaustion).\",\n    \"Compromise of the protected application's credentials \u2014 the legitimate caller of the Private API: its IAM keys are the real admin-plane attack surface; stealing them yields counter resets and session corruption even with the Private API correctly configured.\",\n    \"Secrets Manager throttling at event open: per-invocation GetSecretValue from the Token Generation Lambda rate-limits exactly at the burst this system is built to absorb, breaking token issuance at peak demand.\",\n    \"Concurrency starvation of the admin plane: a flood on the public Queue/Token functions exhausts shared Lambda concurrency and starves Counter/Session Management, so operators cannot adjust admission mid-incident.\",\n    \"Redis eviction under memory pressure: an aggressive maxmemory-policy silently evicts queue-position and counter keys during a flood, dropping users from the queue without any explicit FLUSHALL.\",\n    \"Redis/DynamoDB state divergence: a session admitted in Redis but stale in DynamoDB (or after a Redis failover/flush) enables double admission or token re-issuance for already-consumed sessions.\",\n    \"Key-namespace collision from user-controlled IDs: user-supplied session/queue IDs concatenated into Redis key names can collide with internal keys such as the admission counter, overwriting internal state \u2014 the realistic replacement for the draft's Redis 'injection' threat.\"\n  ],\n  \"notes\": \"The core waiting-room threats (token forgery via signing secret, Private API exposure, Redis queue-state manipulation, queue flooding, CloudFront bypass, token replay) are well anchored to this architecture and should stay. The generic items are cloud-hardening boilerplate that would appear in any serverless threat model; worse, 'Secrets leaked through logs' and 'Missing TLS and AUTH on Redis' merely restate exfiltration vectors already listed inside the token-forgery and Redis-manipulation entries \u2014 merge them into those and compress the rest into a single platform-hygiene section. The Redis command-injection entry is technically wrong: Redis clients speak binary-safe RESP, so CRLF injection through key names does not work; the real risk is key-namespace collision (added to missing). Two path corrections: 'Session hijacking' names the Public API Gateway and Session Management Lambda, but the diagram routes Session Management only behind the Private API \u2014 the public enumeration path runs through the Queue/Token Lambdas, so re-point the components; and the EventBridge entry assumes downstream consumers and automated floodgate decisions that the diagram does not show \u2014 scope its impact to metrics/archive pollution or add the consumer. The cache-poisoning entry is conditional on per-user response caching that is not depicted (API Gateway caching is off by default) \u2014 verify the configuration exists before keeping it. The biggest gap is that the model is almost entirely misconfiguration-conditional and misses the business-logic threats where waiting rooms actually fail: admission-state checks before token signing, atomicity of counters and positions, Sybil resistance, and the origin-side trust boundary (token enforcement plus the Private API caller's credentials), along with burst-load failure modes (Secrets Manager throttling, concurrency starvation of the admin plane, Redis eviction) specific to the event-open spike this system exists to survive.\"\n}\n```",
+   "usage": {
+    "completion_tokens": 15690,
+    "prompt_tokens": 2822,
+    "total_tokens": 18512,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 14730,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 64
+    },
+    "prompt_cache_hit_tokens": 64,
+    "prompt_cache_miss_tokens": 2758,
+    "reasoning_tokens": 14730
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Token issuance without admission-state verification\",\n      \"components\": [\"Token Generation Lambda\", \"Public API Gateway\", \"Queue Management Lambda\", \"ElastiCache Redis\"],\n      \"description\": \"The Token Generation Lambda signs a token for any syntactically valid session ID without first checking Redis for that session's queue position or admitted status. An attacker calls the public join endpoint and immediately requests a token, skipping the queue entirely with no secret theft or misconfiguration required. Scalper bots get the same free bypass at scale, defeating the admission-rate control the waiting room exists to enforce.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"No token enforcement at the protected origin\",\n      \"components\": [\"Token Generation Lambda\", \"CloudFront\", \"Public API Gateway\"],\n      \"description\": \"The architecture shows tokens being generated and handed to clients but never shows the protected backend requiring or validating them (signature, expiry, audience). If the origin is directly reachable or accepts requests without token validation, users bypass CloudFront and the waiting room entirely, making every other control in this model decorative. This is the outermost trust boundary of the system and its most consequential single point of failure.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Private API Gateway exposure allows counter and session manipulation\",\n      \"components\": [\"Private API Gateway\", \"Counter Management Lambda\", \"Session Management Lambda\", \"IAM Roles\"],\n      \"description\": \"The Private API is the administrative plane for admission counters and session state. If its resource policy, endpoint configuration, or IAM authorization is misconfigured so it is reachable or invocable from outside, an attacker can call Counter Management to reset or inflate the admitted-user counter \u2014 letting everyone bypass the queue and crushing the protected backend \u2014 or corrupt arbitrary session records via Session Management.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Compromise of the Private API caller's credentials\",\n      \"components\": [\"Private API Gateway\", \"IAM Roles\", \"Counter Management Lambda\", \"Session Management Lambda\"],\n      \"description\": \"Even correctly configured, the Private API trusts its legitimate caller \u2014 the protected application whose IAM credentials authorize requests. Those credentials are the real admin-plane attack surface: stolen from the protected app's environment, code, or CI, they yield counter resets via Counter Management and session corruption via Session Management with no API misconfiguration to find, and the resulting CloudTrail entries look legitimate because they are.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Waiting-room token forgery via signing secret compromise\",\n      \"components\": [\"Token Generation Lambda\", \"Secrets Manager\", \"Public API Gateway\"],\n      \"description\": \"The admission token is signed with a secret stored in Secrets Manager and read by the Token Generation Lambda. If an attacker exfiltrates it \u2014 through an over-broad secretsmanager:GetSecretValue policy, a compromised Lambda role, the value leaking into CloudWatch logs or a stack trace, or no rotation after a suspected leak \u2014 they can mint unlimited valid tokens offline and skip the queue at scale, e.g., to buy out inventory before legitimate users are admitted.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Redis queue-state manipulation from inside the VPC\",\n      \"components\": [\"ElastiCache Redis\", \"Queue Management Lambda\", \"Counter Management Lambda\", \"VPC\"],\n      \"description\": \"All queue positions and admission counters live in ElastiCache Redis, reached by the four Lambdas through VPC ENIs. If the cluster's security group is over-permissive, lacks an AUTH token, or has in-transit TLS disabled, any workload with a VPC foothold (e.g., a compromised Lambda) can issue raw Redis commands to move itself to the head of the queue, decrement the admission counter, or FLUSHALL the queue state \u2014 and on cleartext connections can sniff queue positions and session tokens in flight.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Sybil admission farming with unbound sessions\",\n      \"components\": [\"Public API Gateway\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"DynamoDB\"],\n      \"description\": \"Nothing in the architecture binds a session to a unique device or identity, so one actor can create hundreds of sessions and hold a proportional share of queue slots and admission chances. Unlike botnet flooding, this runs at volumes too low to trip rate limits or DoS controls, so a scalper systematically wins disproportionate admissions while appearing as ordinary distinct users. The one-person-one-place fairness guarantee is defeated without any technical exploit.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Race conditions in position assignment and counter increments\",\n      \"components\": [\"Queue Management Lambda\", \"Counter Management Lambda\", \"ElastiCache Redis\", \"DynamoDB\"],\n      \"description\": \"At the event-open burst, concurrent Lambda invocations read a session's position or the admission counter, compute, and write back non-atomically (with DynamoDB writes lacking condition expressions). The result is duplicate queue positions, admission-counter drift, and queue jumping \u2014 two users both told they are first, or more users admitted per second than the rate allows. This integrity failure triggers on exactly the traffic spike the system is built to absorb, and an attacker can deliberately induce it by timing concurrent joins.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Queue-flooding denial of service against the waiting room itself\",\n      \"components\": [\"Public API Gateway\", \"CloudFront\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"ElastiCache Redis\", \"DynamoDB\"],\n      \"description\": \"The public join-queue and token endpoints are unauthenticated by design, so a botnet can spam join requests to exhaust Lambda concurrency, Redis connections and memory, and DynamoDB write capacity. This either blocks legitimate users from entering the queue at all, or lets the attacker occupy the first N queue slots with bots, denying real customers access to the event.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Token replay and mass sharing\",\n      \"components\": [\"Token Generation Lambda\", \"Public API Gateway\", \"CloudFront\"],\n      \"description\": \"If tokens issued by the Token Generation Lambda lack expiry or single-use binding to a session, an attacker who captures one token (via Referer leakage, logs, or a reseller market) can replay it or distribute it to thousands of clients. Each shared token reuses a single queue admission, defeating the admission-rate control the waiting room exists to enforce.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"CloudFront bypass via direct API Gateway invocation\",\n      \"components\": [\"CloudFront\", \"Public API Gateway\", \"Private API Gateway\"],\n      \"description\": \"If the API Gateway execute-api endpoints are not locked to the CloudFront distribution (no aws:SourceArn condition or custom-header check) and no WAF sits in front, attackers hit api-id.execute-api.region.amazonaws.com directly. This bypasses CloudFront rate limiting, geo restrictions, and request filtering, making the queue-flooding and token-endpoint abuse far cheaper to execute.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Concurrency starvation of the admin plane during a public flood\",\n      \"components\": [\"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\", \"Public API Gateway\"],\n      \"description\": \"All four functions share the account's Lambda concurrency pool unless reserved concurrency is set for the admin pair. A flood on the public Queue and Token functions exhausts that shared pool and starves Counter and Session Management, so mid-incident \u2014 exactly when operators need to slow the admission rate or invalidate sessions \u2014 the admin plane cannot get an invocation slot. The attack suppresses the defenders' ability to respond while the queue is under assault.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Secrets Manager throttling breaks token issuance at event open\",\n      \"components\": [\"Token Generation Lambda\", \"Secrets Manager\", \"Public API Gateway\"],\n      \"description\": \"If the Token Generation Lambda calls GetSecretValue on every invocation, Secrets Manager's per-client rate limits are hit at exactly the event-open burst this system is built to absorb. Token issuance fails with ThrottlingExceptions for legitimate users at peak demand, so the waiting room collapses at its moment of maximum purpose \u2014 an availability failure that requires no attacker at all.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Redis eviction silently drops queue state under memory pressure\",\n      \"components\": [\"ElastiCache Redis\", \"Queue Management Lambda\", \"Counter Management Lambda\"],\n      \"description\": \"Under a flood or underestimated capacity, an aggressive maxmemory-policy (e.g., allkeys-lru) silently evicts queue-position and admission-counter keys when the cluster hits its memory limit. Users are dropped from the queue and counters reset with no FLUSHALL and no attacker command \u2014 an invisible integrity and availability failure that presents as random unfairness and is nearly impossible to attribute after the event.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Redis/DynamoDB state divergence enables double admission\",\n      \"components\": [\"ElastiCache Redis\", \"DynamoDB\", \"Session Management Lambda\", \"Token Generation Lambda\"],\n      \"description\": \"Queue and admission state is split between Redis and the DynamoDB session table with no reconciliation path depicted. A session admitted in Redis but stale in DynamoDB \u2014 or either store after a Redis failover or flush \u2014 can be re-admitted or re-issued a token for an already-consumed session, letting one user consume two admission slots. At peak load with a failover, this happens at scale and silently breaks the admission-rate limit.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Key-namespace collision from user-controlled IDs\",\n      \"components\": [\"Queue Management Lambda\", \"Token Generation Lambda\", \"ElastiCache Redis\"],\n      \"description\": \"User-supplied session and queue IDs are concatenated into Redis key names; the RESP protocol is binary-safe so this is not command injection, but a crafted ID can still collide with internal key names \u2014 for example making a session key resolve to the admission-counter key. The Queue or Token Lambda then reads or overwrites internal state such as the global counter through an ordinary SET/GET, corrupting admission control without any raw-command access to the cluster.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Session record exposure and hijacking via enumerable IDs\",\n      \"components\": [\"Queue Management Lambda\", \"Token Generation Lambda\", \"DynamoDB\", \"Public API Gateway\"],\n      \"description\": \"Session state is keyed in DynamoDB by a client-supplied session identifier processed on the public path by the Queue and Token Lambdas (Session Management sits behind the Private API and is not the public enumeration route). If that ID is predictable (sequential, weak randomness) or accepted without ownership validation, an attacker enumerates other users' records and reads their queue positions and issued tokens; over-permissive table, backup, or export-to-S3 policies leak the same records wholesale. Captured tokens are then replayed directly against the protected origin.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"S3 static content tampering\",\n      \"components\": [\"S3\", \"CloudFront\"],\n      \"description\": \"The waiting-room UI is static content in S3 served through CloudFront. If the bucket allows public writes, has a misconfigured policy, or the CloudFront origin access control is missing so the bucket is directly reachable, an attacker can replace the polling JavaScript to phish users or exfiltrate their tokens client-side, or read non-public assets directly from the bucket.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"EventBridge event injection pollutes metrics and archive\",\n      \"components\": [\"EventBridge\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\"],\n      \"description\": \"All four Lambdas publish lifecycle events (queue joined, token issued, session admitted) to the Event Bus. If the bus's resource policy accepts PutEvents from other accounts or the publishing policies are broad, an attacker can inject forged events that pollute the event archive and skew the operational metrics used to tune admission rates \u2014 no automated consumers are depicted, so the direct impact is metrics and archive integrity, but bad decisions made on corrupted metrics (e.g., widening the admission rate) propagate into the real system.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Platform hygiene: wildcard roles, dependency compromise, and missing audit trail\",\n      \"components\": [\"IAM Roles\", \"Queue Management Lambda\", \"Token Generation Lambda\", \"Counter Management Lambda\", \"Session Management Lambda\", \"Secrets Manager\", \"DynamoDB\"],\n      \"description\": \"If the four Lambda roles use wildcard policies (secretsmanager:GetSecretValue on *, dynamodb:* on all tables) or ship typosquatted or compromised pip dependencies, a single foothold in one function pivots to reading every secret including the token-signing key and dumping the session table. With API Gateway access logging and Lambda structured logging also disabled, there is no record of which client obtained which token or which session changed, so an incident like a scalper bypass cannot be reconstructed, attributed, or proven fraudulent.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\", \"Repudiation\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "completion_tokens": 14584,
+    "prompt_tokens": 3801,
+    "total_tokens": 18385,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 11594,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 2688
+    },
+    "prompt_cache_hit_tokens": 2688,
+    "prompt_cache_miss_tokens": 1113,
+    "reasoning_tokens": 11594
+   },
+   "finish": "stop"
+  }
+ ]
+}

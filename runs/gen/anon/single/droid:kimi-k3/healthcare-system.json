@@ -1,0 +1,310 @@
+{
+ "system": "healthcare-system",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:kimi-k3",
+ "threats": [
+  {
+   "name": "Unauthenticated access to internal API Gateways",
+   "components": [
+    "API\\nGateway (syntactic_parser)",
+    "API\\nGateway (semantic_parser)",
+    "Lambda",
+    "DynamoDB",
+    "Comprehend"
+   ],
+   "description": "The two 'API\\nGateway' endpoints front internal pipeline stages (DynamoDB -> Lambda -> Comprehend) and sit outside the WAF, which only protects API Gateway. If they lack IAM authorization or resource policies, an internet attacker can invoke them directly, injecting crafted payloads into Lambda and Comprehend and bypassing the entire front-door control set. This also lets attackers read or overwrite DynamoDB classifier state out of band.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF bypass via alternate entry points",
+   "components": [
+    "AWS WAF",
+    "API Gateway",
+    "ELB",
+    "Site-to-Site VPN/\\nDirect Connect",
+    "DMS"
+   ],
+   "description": "Users reach the system through VpnConnection, DMS, and ELB in parallel with the WAF-filtered path, so any of those entry points that terminate directly on API Gateway or backend resources evades WAF inspection. An attacker can send exploit traffic (injection, path traversal, protocol abuse) over the ELB or VPN path that the WAF would have blocked. The WAF becomes a control that exists on paper but is trivially routed around.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Event injection into EventBridge",
+   "components": [
+    "EventBridge",
+    "Step\\nFunctions",
+    "S3",
+    "DynamoDB"
+   ],
+   "description": "API Gateway puts events directly onto EventBridge, which fans out to the Step Functions classifier, DynamoDB, and S3. Without strict event schema validation and a narrow EventBridge resource policy, an attacker (or a compromised internal producer) can publish forged events that trigger unintended state machine executions, write attacker-controlled objects to S3, or poison classifier records. Because downstream services trust the bus, one forged event propagates as a legitimate workflow.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure in S3 document store",
+   "components": [
+    "S3",
+    "Textract",
+    "Comprehend",
+    "semantic_parser"
+   ],
+   "description": "S3 receives raw documents from EventBridge and processed output from the semantic parser (Comprehend), so it concentrates the most sensitive data in the system, likely including PII that Comprehend extracts. A misconfigured bucket policy, overly broad IAM role, or missing block-public-access setting exposes the entire corpus to anyone with the bucket name. Encryption gaps (no SSE-KMS, permissive key policy) extend the exposure to anyone who gains read access to the storage layer.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious document processing via Textract-to-Lambda chain",
+   "components": [
+    "S3",
+    "Textract",
+    "Lambda"
+   ],
+   "description": "Attacker-controlled files land in S3, are OCR'd by Textract, and the extracted text flows straight into Lambda. Crafted documents can carry injection payloads (prompt-style instructions, SSRF-inducing URLs, or parser exploits) that execute with Lambda's IAM permissions once the text is processed or passed to downstream API calls. Extremely large or pathological documents also drive Textract and Lambda cost/timeout exhaustion.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Over-privileged Lambda execution role",
+   "components": [
+    "Lambda",
+    "DynamoDB",
+    "Comprehend",
+    "S3",
+    "Textract"
+   ],
+   "description": "Lambda sits between Textract output, two API Gateways, and Comprehend, and typically accumulates broad permissions to all of them. If Lambda is compromised through injected content or a vulnerable dependency, its role becomes a pivot to read DynamoDB classifier state, invoke Comprehend on arbitrary text, and access S3 objects. Least-privilege failure here turns a single function compromise into full pipeline control.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Data exfiltration through DMS replication",
+   "components": [
+    "DMS",
+    "Amazon\\nHealthLake",
+    "Site-to-Site VPN/\\nDirect Connect"
+   ],
+   "description": "DMS is directly reachable from the user side of the diagram and has replication-level access to the database. An attacker with stolen DMS or VPN credentials can configure or hijack a replication task to continuously stream Amazon\\nHealthLake contents to an external endpoint, an exfiltration path that looks like normal DMS traffic. DMS's broad source-endpoint permissions make detection hard because reads are expected.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Database poisoning via SNS/SQS distribution path",
+   "components": [
+    "SNS",
+    "SQS",
+    "Amazon\\nHealthLake",
+    "Comprehend"
+   ],
+   "description": "Comprehend output is published to SNS and SQS, which feed Amazon\\nHealthLake. Without message signature verification and strict consumer-side validation, an attacker who can publish to the topic or push to the queue inserts forged 'analysis results' that corrupt the database of record. Unsigned messages also let a malicious consumer repudiate processing or replay stale messages to roll data back.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Comprehend direct write to primary database",
+   "components": [
+    "Comprehend",
+    "Amazon\\nHealthLake"
+   ],
+   "description": "Comprehend writes straight to Amazon\\nHealthLake, meaning a managed ML service's trust boundary touches the system of record. If the IAM role or network path for that integration is broader than needed, compromise or abuse of the Comprehend invocation path (via API\\nGateway) becomes direct database write access. There is no validation layer between model output and persistent storage.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Step Functions state manipulation and over-broad role",
+   "components": [
+    "Step\\nFunctions",
+    "DynamoDB",
+    "EventBridge"
+   ],
+   "description": "EventBridge triggers Step\\nFunctions, which writes classifier results to DynamoDB; forged events (see event injection) let attackers start executions with attacker-chosen input. Step Functions execution roles commonly carry dynamodb:* plus pass-role permissions, so a manipulated execution can write arbitrary items or exfiltrate table contents through task outputs. Execution history also logs full input payloads, leaking event data to anyone with states:Read access.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB data exposure and item-level injection",
+   "components": [
+    "DynamoDB",
+    "Step\\nFunctions",
+    "API\\nGateway (syntactic_parser)"
+   ],
+   "description": "DynamoDB 1 holds classifier output and is reachable both from Step Functions and the syntactic parser API Gateway. A missing resource policy, overly permissive IAM, or injection through unvalidated API input lets attackers read or overwrite classifier items, skewing every downstream decision that consumes them. No fine-grained access control means any compromised identity with the table ARN has full table access.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service and cost amplification at the front door",
+   "components": [
+    "API Gateway",
+    "EventBridge",
+    "Lambda",
+    "Textract",
+    "Comprehend"
+   ],
+   "description": "If API Gateway lacks throttling, usage plans, and request-size limits, a flood of requests drives EventBridge events that each trigger Step Functions, S3 writes, Textract jobs, Lambda invocations, and Comprehend calls. The per-request fan-out multiplies attacker effort into large bills and can exhaust Lambda concurrency and Textract/Comprehend service quotas, starving legitimate traffic. A WAF without rate-based rules does not stop this.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "PII leakage through ML service logs and CloudWatch",
+   "components": [
+    "Comprehend",
+    "Textract",
+    "Lambda",
+    "Step\\nFunctions"
+   ],
+   "description": "Document text passes through Textract and Comprehend, and intermediate results flow through Lambda and Step Functions, all of which log to CloudWatch by default. Verbose logging of payloads, Step Functions execution history, and Lambda prints persist PII in log groups with typically weaker access controls and longer retention than the data stores. Anyone with logs read access, or a log subscription misconfiguration, gets the sensitive content without touching S3 or the database.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Weak or missing authentication on the user-facing path",
+   "components": [
+    "Healthcare\\nSystems",
+    "API Gateway",
+    "Site-to-Site VPN/\\nDirect Connect",
+    "ELB"
+   ],
+   "description": "The diagram shows no Cognito, IAM authorizer, or custom authorizer on API Gateway, and the VPN/ELB paths provide network reachability rather than identity. If authentication is assumed rather than enforced, any internet client can submit documents and events as a legitimate user, and stolen VPN credentials grant silent access. Without per-identity auth there is also no basis for attribution, enabling repudiation of submitted content.",
+   "stride": [
+    "Spoofing",
+    "Repudiation",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unencrypted or weakly terminated TLS on the ELB",
+   "components": [
+    "ELB",
+    "Healthcare\\nSystems",
+    "API Gateway"
+   ],
+   "description": "Users traverse the ELB before reaching API Gateway; a listener configured with outdated TLS versions, a self-signed or mismatched certificate, or HTTP-to-backend enables man-in-the-middle interception of document submissions. An on-path attacker reads uploaded content and session credentials in transit. Weak ciphers also allow passive decryption of recorded traffic.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No audit trail for repudiation-sensitive actions",
+   "components": [
+    "EventBridge",
+    "Step\\nFunctions",
+    "S3",
+    "Amazon\\nHealthLake",
+    "API Gateway"
+   ],
+   "description": "The architecture contains no visible CloudTrail, S3 access logging, or database audit configuration, even though users submit documents that trigger multi-service processing and database writes. An attacker (or malicious insider) who modifies or deletes data can erase or avoid attribution because API calls and data events are not recorded. Incident response after any of the other threats succeeds is severely hampered.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Confused deputy via cross-service event triggers",
+   "components": [
+    "EventBridge",
+    "S3",
+    "Lambda",
+    "Step\\nFunctions"
+   ],
+   "description": "EventBridge rules and S3 event notifications invoke Step Functions and Lambda using the target services' roles; if resource policies lack aws:SourceArn conditions, any principal able to create matching events in the account or a related account can drive these privileged invocations. An attacker uses the system's own event plumbing to make trusted services act on their behalf. This turns read-level footholds into write-level impact without touching the targets directly.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad VPN network access",
+   "components": [
+    "Site-to-Site VPN/\\nDirect Connect",
+    "Amazon\\nHealthLake",
+    "DMS"
+   ],
+   "description": "The VPN connection gives remote users a routed path into the VPC that contains the database and DMS endpoints. If security groups and NACLs do not restrict VPN-sourced traffic to only the required ports and targets, a single compromised user device or credential becomes lateral movement into Amazon\\nHealthLake and the replication layer. Network-level access bypasses application-layer auth on anything listening in the VPC.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unencrypted internal hops between parser stages",
+   "components": [
+    "DynamoDB",
+    "API\\nGateway (syntactic_parser)",
+    "Lambda",
+    "API\\nGateway (semantic_parser)",
+    "Comprehend"
+   ],
+   "description": "The pipeline chains DynamoDB -> API Gateway -> Lambda -> API Gateway -> Comprehend over HTTP endpoints; if the internal gateways use HTTP integrations or private endpoints without TLS enforcement, classified data and document text traverse the network in cleartext. Any attacker with VPC network position (compromised instance, misconfigured peering) can sniff or alter inter-stage traffic. Tampering mid-chain corrupts both syntactic and semantic parse results that feed the database.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SQS message replay and queue exhaustion",
+   "components": [
+    "SQS",
+    "SNS",
+    "Amazon\\nHealthLake",
+    "Comprehend"
+   ],
+   "description": "SQS buffers Comprehend results for database consumption; without a dead-letter queue, deduplication, and visibility-timeout hygiene, poisoned or malformed messages are retried indefinitely, blocking the queue and halting database updates. An attacker who can send to the queue replays valid captured messages to re-execute database writes or floods it to create backlog. Missing encryption (SSE) additionally exposes queued analysis results at rest.",
+   "stride": [
+    "Denial of Service",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated access to internal API Gateways\",\n      \"components\": [\"APIGateway 2 (syntactic_parser)\", \"APIGateway 2 (semantic_parser)\", \"Lambda 1\", \"Dynamodb 1\", \"Comprehend 1\"],\n      \"description\": \"The two 'APIGateway 2' endpoints front internal pipeline stages (DynamoDB -> Lambda -> Comprehend) and sit outside the WAF, which only protects APIGateway 1. If they lack IAM authorization or resource policies, an internet attacker can invoke them directly, injecting crafted payloads into Lambda and Comprehend and bypassing the entire front-door control set. This also lets attackers read or overwrite DynamoDB classifier state out of band.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"WAF bypass via alternate entry points\",\n      \"components\": [\"WAF 1\", \"APIGateway 1\", \"ELB 1\", \"VpnConnection 1\", \"DMS 1\"],\n      \"description\": \"Users reach the system through VpnConnection, DMS, and ELB in parallel with the WAF-filtered path, so any of those entry points that terminate directly on APIGateway 1 or backend resources evades WAF inspection. An attacker can send exploit traffic (injection, path traversal, protocol abuse) over the ELB or VPN path that the WAF would have blocked. The WAF becomes a control that exists on paper but is trivially routed around.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Event injection into EventBridge\",\n      \"components\": [\"Eventbridge 1\", \"StepFunctions 1\", \"S3 1\", \"Dynamodb 1\"],\n      \"description\": \"APIGateway 1 puts events directly onto Eventbridge 1, which fans out to the Step Functions classifier, DynamoDB, and S3. Without strict event schema validation and a narrow EventBridge resource policy, an attacker (or a compromised internal producer) can publish forged events that trigger unintended state machine executions, write attacker-controlled objects to S3, or poison classifier records. Because downstream services trust the bus, one forged event propagates as a legitimate workflow.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Sensitive data exposure in S3 document store\",\n      \"components\": [\"S3 1\", \"Textract 1\", \"Comprehend 1\", \"semantic_parser\"],\n      \"description\": \"S3 1 receives raw documents from EventBridge and processed output from the semantic parser (Comprehend), so it concentrates the most sensitive data in the system, likely including PII that Comprehend extracts. A misconfigured bucket policy, overly broad IAM role, or missing block-public-access setting exposes the entire corpus to anyone with the bucket name. Encryption gaps (no SSE-KMS, permissive key policy) extend the exposure to anyone who gains read access to the storage layer.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Malicious document processing via Textract-to-Lambda chain\",\n      \"components\": [\"S3 1\", \"Textract 1\", \"Lambda 1\"],\n      \"description\": \"Attacker-controlled files land in S3 1, are OCR'd by Textract, and the extracted text flows straight into Lambda 1. Crafted documents can carry injection payloads (prompt-style instructions, SSRF-inducing URLs, or parser exploits) that execute with Lambda's IAM permissions once the text is processed or passed to downstream API calls. Extremely large or pathological documents also drive Textract and Lambda cost/timeout exhaustion.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Over-privileged Lambda execution role\",\n      \"components\": [\"Lambda 1\", \"Dynamodb 1\", \"Comprehend 1\", \"S3 1\", \"Textract 1\"],\n      \"description\": \"Lambda 1 sits between Textract output, two API Gateways, and Comprehend, and typically accumulates broad permissions to all of them. If Lambda is compromised through injected content or a vulnerable dependency, its role becomes a pivot to read DynamoDB classifier state, invoke Comprehend on arbitrary text, and access S3 objects. Least-privilege failure here turns a single function compromise into full pipeline control.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Data exfiltration through DMS replication\",\n      \"components\": [\"DMS 1\", \"Database 1\", \"VpnConnection 1\"],\n      \"description\": \"DMS 1 is directly reachable from the user side of the diagram and has replication-level access to the database. An attacker with stolen DMS or VPN credentials can configure or hijack a replication task to continuously stream Database 1 contents to an external endpoint, an exfiltration path that looks like normal DMS traffic. DMS's broad source-endpoint permissions make detection hard because reads are expected.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Database poisoning via SNS/SQS distribution path\",\n      \"components\": [\"SNS 1\", \"SQS 1\", \"Database 1\", \"Comprehend 1\"],\n      \"description\": \"Comprehend output is published to SNS 1 and SQS 1, which feed Database 1. Without message signature verification and strict consumer-side validation, an attacker who can publish to the topic or push to the queue inserts forged 'analysis results' that corrupt the database of record. Unsigned messages also let a malicious consumer repudiate processing or replay stale messages to roll data back.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Comprehend direct write to primary database\",\n      \"components\": [\"Comprehend 1\", \"Database 1\"],\n      \"description\": \"Comprehend 1 writes straight to Database 1, meaning a managed ML service's trust boundary touches the system of record. If the IAM role or network path for that integration is broader than needed, compromise or abuse of the Comprehend invocation path (via APIGateway 2) becomes direct database write access. There is no validation layer between model output and persistent storage.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Step Functions state manipulation and over-broad role\",\n      \"components\": [\"StepFunctions 1\", \"Dynamodb 1\", \"Eventbridge 1\"],\n      \"description\": \"EventBridge triggers StepFunctions 1, which writes classifier results to DynamoDB; forged events (see event injection) let attackers start executions with attacker-chosen input. Step Functions execution roles commonly carry dynamodb:* plus pass-role permissions, so a manipulated execution can write arbitrary items or exfiltrate table contents through task outputs. Execution history also logs full input payloads, leaking event data to anyone with states:Read access.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"DynamoDB data exposure and item-level injection\",\n      \"components\": [\"Dynamodb 1\", \"StepFunctions 1\", \"APIGateway 2 (syntactic_parser)\"],\n      \"description\": \"DynamoDB 1 holds classifier output and is reachable both from Step Functions and the syntactic parser API Gateway. A missing resource policy, overly permissive IAM, or injection through unvalidated API input lets attackers read or overwrite classifier items, skewing every downstream decision that consumes them. No fine-grained access control means any compromised identity with the table ARN has full table access.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Denial of service and cost amplification at the front door\",\n      \"components\": [\"APIGateway 1\", \"Eventbridge 1\", \"Lambda 1\", \"Textract 1\", \"Comprehend 1\"],\n      \"description\": \"If APIGateway 1 lacks throttling, usage plans, and request-size limits, a flood of requests drives EventBridge events that each trigger Step Functions, S3 writes, Textract jobs, Lambda invocations, and Comprehend calls. The per-request fan-out multiplies attacker effort into large bills and can exhaust Lambda concurrency and Textract/Comprehend service quotas, starving legitimate traffic. A WAF without rate-based rules does not stop this.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"PII leakage through ML service logs and CloudWatch\",\n      \"components\": [\"Comprehend 1\", \"Textract 1\", \"Lambda 1\", \"StepFunctions 1\"],\n      \"description\": \"Document text passes through Textract and Comprehend, and intermediate results flow through Lambda and Step Functions, all of which log to CloudWatch by default. Verbose logging of payloads, Step Functions execution history, and Lambda prints persist PII in log groups with typically weaker access controls and longer retention than the data stores. Anyone with logs read access, or a log subscription misconfiguration, gets the sensitive content without touching S3 or the database.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Weak or missing authentication on the user-facing path\",\n      \"components\": [\"Users 1\", \"APIGateway 1\", \"VpnConnection 1\", \"ELB 1\"],\n      \"description\": \"The diagram shows no Cognito, IAM authorizer, or custom authorizer on APIGateway 1, and the VPN/ELB paths provide network reachability rather than identity. If authentication is assumed rather than enforced, any internet client can submit documents and events as a legitimate user, and stolen VPN credentials grant silent access. Without per-identity auth there is also no basis for attribution, enabling repudiation of submitted content.\",\n      \"stride\": [\"Spoofing\", \"Repudiation\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unencrypted or weakly terminated TLS on the ELB\",\n      \"components\": [\"ELB 1\", \"Users 1\", \"APIGateway 1\"],\n      \"description\": \"Users traverse the ELB before reaching API Gateway; a listener configured with outdated TLS versions, a self-signed or mismatched certificate, or HTTP-to-backend enables man-in-the-middle interception of document submissions. An on-path attacker reads uploaded content and session credentials in transit. Weak ciphers also allow passive decryption of recorded traffic.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"No audit trail for repudiation-sensitive actions\",\n      \"components\": [\"Eventbridge 1\", \"StepFunctions 1\", \"S3 1\", \"Database 1\", \"APIGateway 1\"],\n      \"description\": \"The architecture contains no visible CloudTrail, S3 access logging, or database audit configuration, even though users submit documents that trigger multi-service processing and database writes. An attacker (or malicious insider) who modifies or deletes data can erase or avoid attribution because API calls and data events are not recorded. Incident response after any of the other threats succeeds is severely hampered.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Confused deputy via cross-service event triggers\",\n      \"components\": [\"Eventbridge 1\", \"S3 1\", \"Lambda 1\", \"StepFunctions 1\"],\n      \"description\": \"EventBridge rules and S3 event notifications invoke Step Functions and Lambda using the target services' roles; if resource policies lack aws:SourceArn conditions, any principal able to create matching events in the account or a related account can drive these privileged invocations. An attacker uses the system's own event plumbing to make trusted services act on their behalf. This turns read-level footholds into write-level impact without touching the targets directly.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Overly broad VPN network access\",\n      \"components\": [\"VpnConnection 1\", \"Database 1\", \"DMS 1\"],\n      \"description\": \"The VPN connection gives remote users a routed path into the VPC that contains the database and DMS endpoints. If security groups and NACLs do not restrict VPN-sourced traffic to only the required ports and targets, a single compromised user device or credential becomes lateral movement into Database 1 and the replication layer. Network-level access bypasses application-layer auth on anything listening in the VPC.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Unencrypted internal hops between parser stages\",\n      \"components\": [\"Dynamodb 1\", \"APIGateway 2 (syntactic_parser)\", \"Lambda 1\", \"APIGateway 2 (semantic_parser)\", \"Comprehend 1\"],\n      \"description\": \"The pipeline chains DynamoDB -> API Gateway -> Lambda -> API Gateway -> Comprehend over HTTP endpoints; if the internal gateways use HTTP integrations or private endpoints without TLS enforcement, classified data and document text traverse the network in cleartext. Any attacker with VPC network position (compromised instance, misconfigured peering) can sniff or alter inter-stage traffic. Tampering mid-chain corrupts both syntactic and semantic parse results that feed the database.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"SQS message replay and queue exhaustion\",\n      \"components\": [\"SQS 1\", \"SNS 1\", \"Database 1\", \"Comprehend 1\"],\n      \"description\": \"SQS 1 buffers Comprehend results for database consumption; without a dead-letter queue, deduplication, and visibility-timeout hygiene, poisoned or malformed messages are retried indefinitely, blocking the queue and halting database updates. An attacker who can send to the queue replays valid captured messages to re-execute database writes or floods it to create backlog. Missing encryption (SSE) additionally exposes queued analysis results at rest.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\", \"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 846,
+    "output_tokens": 3891,
+    "cache_read_input_tokens": 4096,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 24853,
+    "thinking_tokens": 0,
+    "ttft_ms": 2456
+   },
+   "finish": "stop"
+  }
+ ]
+}

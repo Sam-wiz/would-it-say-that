@@ -1,0 +1,245 @@
+{
+ "system": "flight-information-management",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Shared over-privileged ECS task IAM role grants cluster-wide blast radius",
+   "components": [
+    "IAM Roles",
+    "ECS Cluster",
+    "Flight Planning",
+    "Approval Service",
+    "Telemetry Service",
+    "Weather Service",
+    "Aurora\\n(Flight Plans & Registration)",
+    "DynamoDB\\n(Real-time Data)",
+    "ElastiCache",
+    "SQS Queue"
+   ],
+   "description": "All four containers in the ECS task (5-8) share a single IAMRole attached at the task level rather than per-container scoped roles. Compromising any one container (e.g. via a vulnerable dependency in container 7 that only needs DynamoDB access) hands the attacker credentials valid for Aurora, DynamoDB, ElastiCache and SQS alike, turning a narrow app bug into full data-tier compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ECS task metadata credential theft via SSRF",
+   "components": [
+    "Flight Planning",
+    "Approval Service",
+    "Telemetry Service",
+    "Weather Service",
+    "IAM Roles",
+    "Secrets Manager"
+   ],
+   "description": "If any ECS container processes attacker-influenced URLs or deserializes data reachable from the internet through API Gateway/ELB, an SSRF to the container's 169.254.169.254 task metadata endpoint yields the task's temporary IAM credentials. Those credentials can then be used outside the container to call Secrets Manager, Aurora, DynamoDB and SQS directly, persisting access even after the container is patched.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Secrets Manager credential exfiltration via compromised container or role",
+   "components": [
+    "Secrets Manager",
+    "ECS Cluster",
+    "Aurora\\n(Flight Plans & Registration)"
+   ],
+   "description": "Secrets Manager is wired directly to the ECS task (n4), implying DB/cache credentials are fetched at container startup. A container compromise or stolen task role lets an attacker call secretsmanager:GetSecretValue to pull Aurora/DynamoDB connection strings, enabling direct database access that bypasses the application tier entirely and any app-layer authorization checks.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Internet-facing API Gateway/ELB path lacks WAF/authorizer, enabling injection into backend containers",
+   "components": [
+    "API Gateway",
+    "Load Balancer",
+    "ECS Cluster"
+   ],
+   "description": "Traffic from operator containers and external callers flows through API Gateway straight to an ELB and into the ECS fan-out (containers 5-8) with no WAF or authorizer shown in the model. An attacker can send crafted payloads (SQLi against Aurora via container 5, NoSQLi against DynamoDB via container 7, command injection) that the gateway does not filter, reaching data stores through the app layer's own trusted credentials.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SQS feedback loop allows message injection back into the public API path",
+   "components": [
+    "SQS Queue",
+    "Telemetry Service",
+    "FIMS Admin",
+    "API Gateway"
+   ],
+   "description": "Container 6 publishes to SQS, which is consumed by container 3, which in turn calls back into API Gateway 1 alongside the legitimate operator containers. If SQS lacks message signing/validation, an attacker who can write to the queue (via a compromised container 6 or overly broad queue policy) can forge messages that cause container 3 to issue privileged, internally-trusted requests to the API Gateway, effectively impersonating an operator and bypassing perimeter controls.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Operator containers spoofed due to missing mutual authentication at API Gateway",
+   "components": [
+    "UAS\\nOperator 1",
+    "UAS\\nOperator 2",
+    "FIMS Admin",
+    "API Gateway"
+   ],
+   "description": "Three ECS containers labeled as 'operators' call API Gateway 1 without any IAM authorizer, mTLS, or Cognito component depicted. Anyone who can reach the gateway's endpoint (or obtain a leaked API key) can impersonate an operator and drive privileged workflows into the ECS processing tier.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ElastiCache accessed by multiple containers without visible auth/encryption",
+   "components": [
+    "ElastiCache",
+    "Flight Planning",
+    "Approval Service"
+   ],
+   "description": "Containers 5 and 6 both write/read ElastiCache (commonly Redis) which, unless AUTH and TLS are explicitly enabled, accepts unauthenticated plaintext connections from anything in the VPC. A compromised adjacent workload or SSRF-capable container can dump cached session tokens or business data, or poison cached values that containers 5/6 later trust.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unrestricted replication of production data into S3-backed data lake exposes sensitive records",
+   "components": [
+    "Aurora\\n(Flight Plans & Registration)",
+    "DynamoDB\\n(Real-time Data)",
+    "Lake Formation",
+    "S3 Storage"
+   ],
+   "description": "Aurora and DynamoDB data flows feed directly into LakeFormation and land in an S3 bucket (n14). A misconfigured bucket policy, missing default encryption, or an overly permissive LakeFormation data location grant turns this pipeline into a single point where all production data (transactional + NoSQL) can be exfiltrated in one bucket read, independent of the access controls on the original databases.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "LakeFormation / Analytics over-permissioned table grants bypass row/column-level controls",
+   "components": [
+    "Lake Formation",
+    "QuickSight",
+    "S3 Storage"
+   ],
+   "description": "The Analytics service consumes the S3-backed lake populated via LakeFormation. If LakeFormation permissions are granted at the database/table level rather than with fine-grained row/column filters, any principal with Analytics query access (e.g. Athena) can read PII or financial fields from Aurora/DynamoDB that the originating application would never expose directly, defeating the source-system's access controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Systems Manager access to the data lake enables pivot to underlying compute",
+   "components": [
+    "Managed Grafana",
+    "S3 Storage",
+    "ECS Cluster"
+   ],
+   "description": "Managed Grafana is wired to consume from S3, and SSM Session Manager / Run Command is typically scoped at the account/instance level. An attacker who compromises credentials with SSM access (via the shared task role or an over-scoped SSM document) can use Run Command or Session Manager to execute arbitrary commands on the EC2 instances backing the ECS cluster, achieving host-level RCE far beyond the container boundary.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage through centralized CloudWatch logs",
+   "components": [
+    "CloudWatch",
+    "Approval Service",
+    "Telemetry Service",
+    "Weather Service",
+    "ElasticContainerServiceContainer 8"
+   ],
+   "description": "All four data-handling containers ship logs to a single CloudWatch 1 log group. Application errors or debug logging that include request bodies, DB query parameters, or secrets fetched from Secrets Manager get persisted in plaintext logs; any principal with logs:GetLogEvents on that group (often broader than the app's own IAM boundary) can read data belonging to Aurora/DynamoDB transactions.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Flat network trust lets a compromised utility container (8) reach every backend store laterally",
+   "components": [
+    "ElasticContainerServiceContainer 8",
+    "Aurora\\n(Flight Plans & Registration)",
+    "DynamoDB\\n(Real-time Data)",
+    "ElastiCache",
+    "SQS Queue"
+   ],
+   "description": "Container 8 has no depicted outbound data-store edge, suggesting it is an internal/admin utility container, yet it shares the same task role, VPC, and security group as containers 5-7 which do talk to Aurora, DynamoDB and ElastiCache. Compromising container 8 (perhaps the least-monitored since it produces no expected data flow) gives an attacker a quiet foothold from which to reach the same databases laterally.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service against the public ingress path exhausts downstream capacity",
+   "components": [
+    "API Gateway",
+    "Load Balancer",
+    "ECS Cluster",
+    "Aurora\\n(Flight Plans & Registration)"
+   ],
+   "description": "No throttling, WAF rate-limiting, or circuit breaker is shown between API Gateway and the ELB/ECS fan-out. A volumetric or slow-request flood against API Gateway 1 can exhaust ECS task concurrency and Aurora connection pools (containers 5 write to Aurora), causing cascading failure for all legitimate operator and end-user traffic.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared task role masks individual actor identity, undermining audit trails",
+   "components": [
+    "IAM Roles",
+    "Aurora\\n(Flight Plans & Registration)",
+    "DynamoDB\\n(Real-time Data)",
+    "S3 Storage"
+   ],
+   "description": "Because containers 5-8 all assume the same IAM Roles, CloudTrail and database audit logs record the role's identity rather than which specific container or code path performed a given write to Aurora, DynamoDB, or the S3 data lake. This makes it impossible to attribute a malicious or erroneous data modification to its true source during incident response, letting an attacker deny responsibility for actions taken with the shared credentials.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Unencrypted/unauthenticated ETL path enables data-lake poisoning",
+   "components": [
+    "Aurora\\n(Flight Plans & Registration)",
+    "DynamoDB\\n(Real-time Data)",
+    "Lake Formation",
+    "S3 Storage",
+    "QuickSight"
+   ],
+   "description": "Data flows from Aurora and DynamoDB into LakeFormation and S3 without a depicted integrity-checking or encryption-in-transit control. An attacker positioned on the path (e.g. via a compromised container with Aurora write access) can inject malformed or malicious records that propagate into the S3 lake and are later consumed as trusted input by the Analytics service, corrupting downstream reports or ML models.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DynamoDB table-wide scan exfiltration via broad task permissions",
+   "components": [
+    "DynamoDB\\n(Real-time Data)",
+    "Weather Service",
+    "IAM Roles"
+   ],
+   "description": "Container 7 writes to DynamoDB using the shared task role; if that role grants dynamodb:Scan/Query on the whole table rather than item-level/condition-key-restricted access, a compromised container 7 (or any other container reusing the same role) can perform a full table scan and exfiltrate every record rather than only the ones the application logic intends to expose.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [{\"name\": \"Shared over-privileged ECS task IAM role grants cluster-wide blast radius\", \"components\": [\"IAMRole 1\", \"ECS 1\", \"ElasticContainerServiceContainer 4\", \"ElasticContainerServiceContainer 5\", \"ElasticContainerServiceContainer 6\", \"ElasticContainerServiceContainer 7\", \"Aurora 1\", \"Dynamodb 1\", \"ElastiCache 1\", \"SimpleQueueServiceSqs 1\"], \"description\": \"All four containers in the ECS task (5-8) share a single IAMRole attached at the task level rather than per-container scoped roles. Compromising any one container (e.g. via a vulnerable dependency in container 7 that only needs DynamoDB access) hands the attacker credentials valid for Aurora, DynamoDB, ElastiCache and SQS alike, turning a narrow app bug into full data-tier compromise.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"ECS task metadata credential theft via SSRF\", \"components\": [\"ElasticContainerServiceContainer 4\", \"ElasticContainerServiceContainer 5\", \"ElasticContainerServiceContainer 6\", \"ElasticContainerServiceContainer 7\", \"IAMRole 1\", \"SecretsManager 1\"], \"description\": \"If any ECS container processes attacker-influenced URLs or deserializes data reachable from the internet through API Gateway/ELB, an SSRF to the container's 169.254.169.254 task metadata endpoint yields the task's temporary IAM credentials. Those credentials can then be used outside the container to call Secrets Manager, Aurora, DynamoDB and SQS directly, persisting access even after the container is patched.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Secrets Manager credential exfiltration via compromised container or role\", \"components\": [\"SecretsManager 1\", \"ECS 1\", \"Aurora 1\"], \"description\": \"SecretsManager 1 is wired directly to the ECS task (n4), implying DB/cache credentials are fetched at container startup. A container compromise or stolen task role lets an attacker call secretsmanager:GetSecretValue to pull Aurora/DynamoDB connection strings, enabling direct database access that bypasses the application tier entirely and any app-layer authorization checks.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Internet-facing API Gateway/ELB path lacks WAF/authorizer, enabling injection into backend containers\", \"components\": [\"APIGateway 1\", \"ELB 1\", \"ECS 1\"], \"description\": \"Traffic from operator containers and external callers flows through API Gateway straight to an ELB and into the ECS fan-out (containers 5-8) with no WAF or authorizer shown in the model. An attacker can send crafted payloads (SQLi against Aurora via container 5, NoSQLi against DynamoDB via container 7, command injection) that the gateway does not filter, reaching data stores through the app layer's own trusted credentials.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"SQS feedback loop allows message injection back into the public API path\", \"components\": [\"SimpleQueueServiceSqs 1\", \"ElasticContainerServiceContainer 6\", \"ElasticContainerServiceContainer 3\", \"APIGateway 1\"], \"description\": \"Container 6 publishes to SQS, which is consumed by container 3, which in turn calls back into API Gateway 1 alongside the legitimate operator containers. If SQS lacks message signing/validation, an attacker who can write to the queue (via a compromised container 6 or overly broad queue policy) can forge messages that cause container 3 to issue privileged, internally-trusted requests to the API Gateway, effectively impersonating an operator and bypassing perimeter controls.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Operator containers spoofed due to missing mutual authentication at API Gateway\", \"components\": [\"ElasticContainerServiceContainer 1\", \"ElasticContainerServiceContainer 2\", \"ElasticContainerServiceContainer 3\", \"APIGateway 1\"], \"description\": \"Three ECS containers labeled as 'operators' call API Gateway 1 without any IAM authorizer, mTLS, or Cognito component depicted. Anyone who can reach the gateway's endpoint (or obtain a leaked API key) can impersonate an operator and drive privileged workflows into the ECS processing tier.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"ElastiCache accessed by multiple containers without visible auth/encryption\", \"components\": [\"ElastiCache 1\", \"ElasticContainerServiceContainer 4\", \"ElasticContainerServiceContainer 5\"], \"description\": \"Containers 5 and 6 both write/read ElastiCache (commonly Redis) which, unless AUTH and TLS are explicitly enabled, accepts unauthenticated plaintext connections from anything in the VPC. A compromised adjacent workload or SSRF-capable container can dump cached session tokens or business data, or poison cached values that containers 5/6 later trust.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unrestricted replication of production data into S3-backed data lake exposes sensitive records\", \"components\": [\"Aurora 1\", \"Dynamodb 1\", \"LakeFormation 1\", \"S3 1\"], \"description\": \"Aurora and DynamoDB data flows feed directly into LakeFormation and land in an S3 bucket (n14). A misconfigured bucket policy, missing default encryption, or an overly permissive LakeFormation data location grant turns this pipeline into a single point where all production data (transactional + NoSQL) can be exfiltrated in one bucket read, independent of the access controls on the original databases.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"LakeFormation / Analytics over-permissioned table grants bypass row/column-level controls\", \"components\": [\"LakeFormation 1\", \"Analytics 1\", \"S3 1\"], \"description\": \"The Analytics service consumes the S3-backed lake populated via LakeFormation. If LakeFormation permissions are granted at the database/table level rather than with fine-grained row/column filters, any principal with Analytics query access (e.g. Athena) can read PII or financial fields from Aurora/DynamoDB that the originating application would never expose directly, defeating the source-system's access controls.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Systems Manager access to the data lake enables pivot to underlying compute\", \"components\": [\"SystemsManager 1\", \"S3 1\", \"ECS 1\"], \"description\": \"SystemsManager 1 is wired to consume from S3, and SSM Session Manager / Run Command is typically scoped at the account/instance level. An attacker who compromises credentials with SSM access (via the shared task role or an over-scoped SSM document) can use Run Command or Session Manager to execute arbitrary commands on the EC2 instances backing the ECS cluster, achieving host-level RCE far beyond the container boundary.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Sensitive data leakage through centralized CloudWatch logs\", \"components\": [\"Cloudwatch 1\", \"ElasticContainerServiceContainer 5\", \"ElasticContainerServiceContainer 6\", \"ElasticContainerServiceContainer 7\", \"ElasticContainerServiceContainer 8\"], \"description\": \"All four data-handling containers ship logs to a single CloudWatch 1 log group. Application errors or debug logging that include request bodies, DB query parameters, or secrets fetched from Secrets Manager get persisted in plaintext logs; any principal with logs:GetLogEvents on that group (often broader than the app's own IAM boundary) can read data belonging to Aurora/DynamoDB transactions.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Flat network trust lets a compromised utility container (8) reach every backend store laterally\", \"components\": [\"ElasticContainerServiceContainer 8\", \"Aurora 1\", \"Dynamodb 1\", \"ElastiCache 1\", \"SimpleQueueServiceSqs 1\"], \"description\": \"Container 8 has no depicted outbound data-store edge, suggesting it is an internal/admin utility container, yet it shares the same task role, VPC, and security group as containers 5-7 which do talk to Aurora, DynamoDB and ElastiCache. Compromising container 8 (perhaps the least-monitored since it produces no expected data flow) gives an attacker a quiet foothold from which to reach the same databases laterally.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Denial of service against the public ingress path exhausts downstream capacity\", \"components\": [\"APIGateway 1\", \"ELB 1\", \"ECS 1\", \"Aurora 1\"], \"description\": \"No throttling, WAF rate-limiting, or circuit breaker is shown between API Gateway and the ELB/ECS fan-out. A volumetric or slow-request flood against API Gateway 1 can exhaust ECS task concurrency and Aurora connection pools (containers 5 write to Aurora), causing cascading failure for all legitimate operator and end-user traffic.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Shared task role masks individual actor identity, undermining audit trails\", \"components\": [\"IAMRole 1\", \"Aurora 1\", \"Dynamodb 1\", \"S3 1\"], \"description\": \"Because containers 5-8 all assume the same IAMRole 1, CloudTrail and database audit logs record the role's identity rather than which specific container or code path performed a given write to Aurora, DynamoDB, or the S3 data lake. This makes it impossible to attribute a malicious or erroneous data modification to its true source during incident response, letting an attacker deny responsibility for actions taken with the shared credentials.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Unencrypted/unauthenticated ETL path enables data-lake poisoning\", \"components\": [\"Aurora 1\", \"Dynamodb 1\", \"LakeFormation 1\", \"S3 1\", \"Analytics 1\"], \"description\": \"Data flows from Aurora and DynamoDB into LakeFormation and S3 without a depicted integrity-checking or encryption-in-transit control. An attacker positioned on the path (e.g. via a compromised container with Aurora write access) can inject malformed or malicious records that propagate into the S3 lake and are later consumed as trusted input by the Analytics service, corrupting downstream reports or ML models.\", \"stride\": [\"Tampering\"]}, {\"name\": \"DynamoDB table-wide scan exfiltration via broad task permissions\", \"components\": [\"Dynamodb 1\", \"ElasticContainerServiceContainer 7\", \"IAMRole 1\"], \"description\": \"Container 7 writes to DynamoDB using the shared task role; if that role grants dynamodb:Scan/Query on the whole table rather than item-level/condition-key-restricted access, a compromised container 7 (or any other container reusing the same role) can perform a full table scan and exfiltrate every record rather than only the ones the application logic intends to expose.\", \"stride\": [\"Information Disclosure\"]}]}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 6842,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 1614,
+    "factory_credits": 29279,
+    "thinking_tokens": 2961,
+    "ttft_ms": 1669
+   },
+   "finish": "stop"
+  }
+ ]
+}

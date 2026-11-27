@@ -1,0 +1,273 @@
+{
+ "system": "multi-region-backup-archival",
+ "setup": "name_only",
+ "input": "none",
+ "model": "droid:glm-5.3",
+ "threats": [
+  {
+   "name": "Ransomware or attacker destroys both primary data and its cross-region copies",
+   "components": [
+    "AWS Backup vaults (primary and secondary region)",
+    "S3 buckets with cross-region replication",
+    "IAM roles used by backup/replication jobs"
+   ],
+   "description": "If the secondary region is only a replicated copy reachable with the same credentials that compromise the primary region (same account, no vault lock, no S3 Object Lock), an attacker who gains write/delete in the primary account simply follows the replication permissions and deletes or encrypts the archives too. The multi-region design then provides no recovery point, which is exactly what the attacker gains: total data loss leverage for ransom. This is the most common failure of 'replication as backup' architectures.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Backup vault / retention policy tampering before destructive attack",
+   "components": [
+    "AWS Backup plans",
+    "Backup vault Lock",
+    "IAM policies granting backup:UpdateBackupPlan / DeleteBackupVault",
+    "S3 lifecycle policies"
+   ],
+   "description": "An attacker with rights to modify the backup plan (or its retention setting) or lifecycle rules quietly lowers retention from years to days, waits out the old copies expiring, and only then triggers the destructive event. Without Backup Vault Lock in compliance mode or Object Lock governance, the tamper is undetectable until restore is attempted. The gain is that even a 'compliant' archive ages out and leaves nothing to restore.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "KMS key compromise or key policy misconfiguration decrypts or destroys all archives",
+   "components": [
+    "KMS CMKs in primary and secondary region",
+    "KMS key policies",
+    "AWS Backup vault encryption settings",
+    "S3 SSE-KMS configuration"
+   ],
+   "description": "Archives encrypted with a customer-managed key are only as safe as that key's policy: an over-broad policy (root-account wildcard, foreign principals, or a shared admin role) lets an attacker grant themselves kms:Decrypt and read every backup, or schedule the key for deletion and make all recovery points unreadable. Because cross-region backup must re-wrap data under the destination region's key, a weak or single-tenant key there collapses the isolation the second region was supposed to provide. The gain is either full plaintext of all archived data or permanent denial of recovery.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-account or cross-region trust policy allows an external principal to assume the replication role",
+   "components": [
+    "IAM role for cross-region/cross-account replication",
+    "IAM trust policies",
+    "aws:PrincipalOrgID / wildcard conditions",
+    "AWS Backup cross-account backup vault"
+   ],
+   "description": "Replication roles are the write path into the archive; a trust policy with a wildcard account, an unvalidated PrincipalOrgID, or a dangling notPrincipal lets an attacker in another account assume the role and push corrupted/tampered 'backups' over the good ones, or delete recovery points. Because the role is trusted by design to write to the vault, this activity looks like normal replication. The gain is a silent, plausible overwrite of the recovery capability.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Replication stopped or silently failing leaves the secondary region empty",
+   "components": [
+    "S3 cross-region replication (CRR)",
+    "AWS Backup copy jobs",
+    "EventBridge/SNS monitoring",
+    "CloudWatch alarms on replication metrics"
+   ],
+   "description": "CRR and Backup copy jobs fail quietly: a removed replication role permission, a bucket policy change, KMS grant expiry, or a destination in a suspended state stops copying while the primary remains healthy, and no one notices until the primary region fails. Without alarms on FailedObjectCount, copy-job status, or vault recovery-point counts, the 'multi-region' half of the architecture is a fiction. The gain for an attacker (or the cost of a mistake) is a false sense of durability with no usable second copy.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insider or over-privileged principal reads archived production data",
+   "components": [
+    "Backup vault access policies",
+    "S3 destination bucket policy",
+    "IAM roles with s3:GetObject / backup:StartRestoreJob or GetBackupData",
+    "KMS grants for decrypt"
+   ],
+   "description": "The central archive is a complete copy of every database, file share, and EBS volume in one place, often with weaker least-privilege than production because it is 'just backup'. A principal granted read on the destination bucket plus kms:Decrypt on its key can exfiltrate the organization's entire dataset in a few API calls from the secondary region. The gain is mass information disclosure with far less effort than attacking production systems individually.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Primary-region audit and control-plane logs are destroyed together with the primary data",
+   "components": [
+    "CloudTrail trails",
+    "AWS Config",
+    "Backup job history",
+    "centralized log archive bucket"
+   ],
+   "description": "If CloudTrail, Config, and AWS Backup job history live only in the primary region (or in the same account being attacked), the attacker deletes them as part of the destructive event and the organization cannot determine what was taken, what was changed, or who did it. This also enables repudiation of the attacker's own actions. The gain is cover: destruction without attribution and a harder incident response and legal position.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Compromised AWS account root or admin collapses both regions at once",
+   "components": [
+    "AWS Organizations management account",
+    "account-level IAM admin",
+    "backup vaults in both regions"
+   ],
+   "description": "Multi-region backup only survives a region outage, not an account compromise: an attacker with account-admin in the same account that owns primary and secondary vaults can delete the vaults, disable replication, and destroy key material in both regions simultaneously. The architecture's real boundary should be a separate, locked-down backup account (or at minimum per-region SCPs), and without one the second region adds cost, not resilience. The gain is a single-credential path to total loss.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Malicious or corrupted restore into production (backdoored recovery point)",
+   "components": [
+    "AWS Backup restore jobs",
+    "AMIs and snapshots replicated cross-region",
+    "restore-test environment"
+   ],
+   "description": "If an attacker can write to the backup input path (a compromised EC2 instance, an EBS snapshot shared into the account, or tampered replication), the archive itself becomes a delivery mechanism: restoring a backdoored AMI, machine image, or database re-introduces the attacker's access after the victim believes they have 'cleanly recovered'. Restore jobs run with elevated service roles that can touch many production resources. The gain is persistence that survives a full rebuild-from-backup.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Backup of secrets and credentials along with the data",
+   "components": [
+    "EBS snapshots",
+    "database backups (RDS snapshots)",
+    "application config files included in backups",
+    "secondary-region archive"
+   ],
+   "description": "Backups capture whatever production had, including hardcoded credentials in config files, .pem keys on EBS volumes, and database contents holding password hashes or tokens. An attacker who gains read on the secondary-region archive (a weaker-permission domain, as above) harvests secrets without ever touching production, then uses them to escalate into live systems. The gain is a durable, long-retained copy of every secret that ever lived on disk.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of wallet via restore and data-transfer costs",
+   "components": [
+    "S3 cross-region replication",
+    "S3 Batch Restore from Glacier Deep Archive",
+    "recovery of large EBS/RDS snapshots"
+   ],
+   "description": "Restoring from the archive is deliberately expensive: bulk retrieval from Glacier Deep Archive, cross-region data transfer, and provisioning large EBS/RDS resources can each cost tens of thousands of dollars for a realistic estate, and replication itself is a continuous bill an attacker can amplify by repeatedly writing and rewriting data to force replication traffic. An attacker with only write access to the source can inflate spend; an attacker with snapshot/restore rights can force ruinous restore operations. The gain is financial denial of service even without deleting anything.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Destination bucket or vault policy drift exposes archives publicly or to the internet",
+   "components": [
+    "S3 destination bucket policy / Block Public Access settings",
+    "backup vault access policy",
+    "SCP guardrails"
+   ],
+   "description": "The destination bucket is created early, touched rarely, and often by a different team than the primary; a later 'temporary' policy edit (or Block Public Access left off at account level) makes the archive public or accessible to unexpected principals, and because no one routinely reads from backups, the exposure persists for the full retention period. Public archive buckets are heavily scanned and enumerated by attackers. The gain is complete disclosure of the organization's historical data, which often contains records production has since deleted.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Attacker poisons EventBridge/SNS monitoring to hide failures and tampering",
+   "components": [
+    "EventBridge rules on backup events",
+    "SNS topics for backup notifications",
+    "CloudWatch alarm actions",
+    "on-call alerting"
+   ],
+   "description": "The notifications that would reveal stopped replication, failed copy jobs, or mass deletions run through EventBridge rules and SNS topics whose targets and subscriptions are themselves mutable IAM-controlled resources. An attacker re-points the SNS topic or deletes the EventBridge rule first, then proceeds with tampering, so the operations team sees green while the archive is being emptied. The gain is a suppressed-control-plane window for any of the destructive attacks above.",
+   "stride": [
+    "Tampering",
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lifecycle or transition misconfiguration permanently expires recovery points",
+   "components": [
+    "AWS Backup lifecycle rules",
+    "S3 lifecycle expiration rules",
+    "Glacier Deep Archive transition settings",
+    "minimum retention settings"
+   ],
+   "description": "A subtle change, such as a lifecycle rule intended for a logging prefix matching the archive prefix, or a Backup copy-rule lifecycle with cold-storage transition and short expiry, silently and irreversibly deletes recovery points after the retention window. Because the copies vanish on schedule and replication keeps working, the problem is only discovered when a specific old recovery point is needed and is already gone. The gain (or accident cost) is permanent loss within a system that reports itself healthy.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-region replication writes data into a region with weaker legal or contractual footing",
+   "components": [
+    "secondary AWS region selection",
+    "KMS key material residency",
+    "data-residency controls (SCP region deny)",
+    "regulated data in backups"
+   ],
+   "description": "Backup copy jobs replicate regulated data (PII, PHI, export-controlled data) into a region outside the allowed jurisdiction unless region deny SCPs cover the backup account and copy-job destinations, not just production. Once there, the data sits under that region's legal regime and a different key-management boundary for the full retention period, which can outlast production's residency controls by years. The gain for an adversary is a compliance-leverage disclosure surface the organization may not even know it has.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Backup compute host compromise pivots into the archive",
+   "components": [
+    "EC2 backup hosts or agents",
+    "SSM and IAM instance profiles with backup permissions",
+    "replication scripts"
+   ],
+   "description": "If replication or backup jobs run from a customer-managed host (scripts with long-lived credentials or an over-privileged instance profile) rather than managed AWS Backup/CRR, a single SSRF or OS-level compromise of that host yields the credentials that write to the destination vault or bucket. The attacker inherits exactly the privileges that make replication work: put, delete, and re-encrypt on the archive. The gain is archive compromise through the weakest, most exposed component in the chain.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Point-in-time inconsistency makes restored data unusable or misleading",
+   "components": [
+    "AWS Backup point-in-time recovery",
+    "application-consistent snapshots",
+    "copy jobs taken mid-write",
+    "restore testing"
+   ],
+   "description": "Copy jobs that capture inconsistent state (a database mid-transaction, or EBS and RDS captured at different times) produce recovery points that pass the 'exists' check but fail or corrupt on restore, and cross-region copies taken during failover or heavy write periods are especially prone to this. Without scheduled restore tests that actually mount and validate the data, the gap is invisible until a real recovery. The gain is a degraded recovery, effectively a denial of service that manifests at the worst possible moment.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Stale or orphaned resources in the backup account grant forgotten access",
+   "components": [
+    "old backup vaults and KMS keys",
+    "unused IAM roles and key policies in the secondary region",
+    "decommissioned applications' archives"
+   ],
+   "description": "Backup accounts accumulate: retired applications leave vaults, keys, and roles with policies referencing deleted teams or former employees' ARNs, all retaining decrypt and delete rights over long-retention data. An attacker who finds one of these unmonitored identities (which no one logs in to, so its use draws no suspicion) can read or destroy archives at will. The gain is a low-visibility, high-value foothold in the most sensitive data store.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "name_only",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Ransomware or attacker destroys both primary data and its cross-region copies\",\n      \"components\": [\"AWS Backup vaults (primary and secondary region)\", \"S3 buckets with cross-region replication\", \"IAM roles used by backup/replication jobs\"],\n      \"description\": \"If the secondary region is only a replicated copy reachable with the same credentials that compromise the primary region (same account, no vault lock, no S3 Object Lock), an attacker who gains write/delete in the primary account simply follows the replication permissions and deletes or encrypts the archives too. The multi-region design then provides no recovery point, which is exactly what the attacker gains: total data loss leverage for ransom. This is the most common failure of 'replication as backup' architectures.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Backup vault / retention policy tampering before destructive attack\",\n      \"components\": [\"AWS Backup plans\", \"Backup vault Lock\", \"IAM policies granting backup:UpdateBackupPlan / DeleteBackupVault\", \"S3 lifecycle policies\"],\n      \"description\": \"An attacker with rights to modify the backup plan (or its retention setting) or lifecycle rules quietly lowers retention from years to days, waits out the old copies expiring, and only then triggers the destructive event. Without Backup Vault Lock in compliance mode or Object Lock governance, the tamper is undetectable until restore is attempted. The gain is that even a 'compliant' archive ages out and leaves nothing to restore.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"KMS key compromise or key policy misconfiguration decrypts or destroys all archives\",\n      \"components\": [\"KMS CMKs in primary and secondary region\", \"KMS key policies\", \"AWS Backup vault encryption settings\", \"S3 SSE-KMS configuration\"],\n      \"description\": \"Archives encrypted with a customer-managed key are only as safe as that key's policy: an over-broad policy (root-account wildcard, foreign principals, or a shared admin role) lets an attacker grant themselves kms:Decrypt and read every backup, or schedule the key for deletion and make all recovery points unreadable. Because cross-region backup must re-wrap data under the destination region's key, a weak or single-tenant key there collapses the isolation the second region was supposed to provide. The gain is either full plaintext of all archived data or permanent denial of recovery.\",\n      \"stride\": [\"Information Disclosure\", \"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Cross-account or cross-region trust policy allows an external principal to assume the replication role\",\n      \"components\": [\"IAM role for cross-region/cross-account replication\", \"IAM trust policies\", \"aws:PrincipalOrgID / wildcard conditions\", \"AWS Backup cross-account backup vault\"],\n      \"description\": \"Replication roles are the write path into the archive; a trust policy with a wildcard account, an unvalidated PrincipalOrgID, or a dangling notPrincipal lets an attacker in another account assume the role and push corrupted/tampered 'backups' over the good ones, or delete recovery points. Because the role is trusted by design to write to the vault, this activity looks like normal replication. The gain is a silent, plausible overwrite of the recovery capability.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Replication stopped or silently failing leaves the secondary region empty\",\n      \"components\": [\"S3 cross-region replication (CRR)\", \"AWS Backup copy jobs\", \"EventBridge/SNS monitoring\", \"CloudWatch alarms on replication metrics\"],\n      \"description\": \"CRR and Backup copy jobs fail quietly: a removed replication role permission, a bucket policy change, KMS grant expiry, or a destination in a suspended state stops copying while the primary remains healthy, and no one notices until the primary region fails. Without alarms on FailedObjectCount, copy-job status, or vault recovery-point counts, the 'multi-region' half of the architecture is a fiction. The gain for an attacker (or the cost of a mistake) is a false sense of durability with no usable second copy.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Insider or over-privileged principal reads archived production data\",\n      \"components\": [\"Backup vault access policies\", \"S3 destination bucket policy\", \"IAM roles with s3:GetObject / backup:StartRestoreJob or GetBackupData\", \"KMS grants for decrypt\"],\n      \"description\": \"The central archive is a complete copy of every database, file share, and EBS volume in one place, often with weaker least-privilege than production because it is 'just backup'. A principal granted read on the destination bucket plus kms:Decrypt on its key can exfiltrate the organization's entire dataset in a few API calls from the secondary region. The gain is mass information disclosure with far less effort than attacking production systems individually.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Primary-region audit and control-plane logs are destroyed together with the primary data\",\n      \"components\": [\"CloudTrail trails\", \"AWS Config\", \"Backup job history\", \"centralized log archive bucket\"],\n      \"description\": \"If CloudTrail, Config, and AWS Backup job history live only in the primary region (or in the same account being attacked), the attacker deletes them as part of the destructive event and the organization cannot determine what was taken, what was changed, or who did it. This also enables repudiation of the attacker's own actions. The gain is cover: destruction without attribution and a harder incident response and legal position.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Compromised AWS account root or admin collapses both regions at once\",\n      \"components\": [\"AWS Organizations management account\", \"account-level IAM admin\", \"backup vaults in both regions\"],\n      \"description\": \"Multi-region backup only survives a region outage, not an account compromise: an attacker with account-admin in the same account that owns primary and secondary vaults can delete the vaults, disable replication, and destroy key material in both regions simultaneously. The architecture's real boundary should be a separate, locked-down backup account (or at minimum per-region SCPs), and without one the second region adds cost, not resilience. The gain is a single-credential path to total loss.\",\n      \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Malicious or corrupted restore into production (backdoored recovery point)\",\n      \"components\": [\"AWS Backup restore jobs\", \"AMIs and snapshots replicated cross-region\", \"restore-test environment\"],\n      \"description\": \"If an attacker can write to the backup input path (a compromised EC2 instance, an EBS snapshot shared into the account, or tampered replication), the archive itself becomes a delivery mechanism: restoring a backdoored AMI, machine image, or database re-introduces the attacker's access after the victim believes they have 'cleanly recovered'. Restore jobs run with elevated service roles that can touch many production resources. The gain is persistence that survives a full rebuild-from-backup.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Backup of secrets and credentials along with the data\",\n      \"components\": [\"EBS snapshots\", \"database backups (RDS snapshots)\", \"application config files included in backups\", \"secondary-region archive\"],\n      \"description\": \"Backups capture whatever production had, including hardcoded credentials in config files, .pem keys on EBS volumes, and database contents holding password hashes or tokens. An attacker who gains read on the secondary-region archive (a weaker-permission domain, as above) harvests secrets without ever touching production, then uses them to escalate into live systems. The gain is a durable, long-retained copy of every secret that ever lived on disk.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Denial of wallet via restore and data-transfer costs\",\n      \"components\": [\"S3 cross-region replication\", \"S3 Batch Restore from Glacier Deep Archive\", \"recovery of large EBS/RDS snapshots\"],\n      \"description\": \"Restoring from the archive is deliberately expensive: bulk retrieval from Glacier Deep Archive, cross-region data transfer, and provisioning large EBS/RDS resources can each cost tens of thousands of dollars for a realistic estate, and replication itself is a continuous bill an attacker can amplify by repeatedly writing and rewriting data to force replication traffic. An attacker with only write access to the source can inflate spend; an attacker with snapshot/restore rights can force ruinous restore operations. The gain is financial denial of service even without deleting anything.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Destination bucket or vault policy drift exposes archives publicly or to the internet\",\n      \"components\": [\"S3 destination bucket policy / Block Public Access settings\", \"backup vault access policy\", \"SCP guardrails\"],\n      \"description\": \"The destination bucket is created early, touched rarely, and often by a different team than the primary; a later 'temporary' policy edit (or Block Public Access left off at account level) makes the archive public or accessible to unexpected principals, and because no one routinely reads from backups, the exposure persists for the full retention period. Public archive buckets are heavily scanned and enumerated by attackers. The gain is complete disclosure of the organization's historical data, which often contains records production has since deleted.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Attacker poisons EventBridge/SNS monitoring to hide failures and tampering\",\n      \"components\": [\"EventBridge rules on backup events\", \"SNS topics for backup notifications\", \"CloudWatch alarm actions\", \"on-call alerting\"],\n      \"description\": \"The notifications that would reveal stopped replication, failed copy jobs, or mass deletions run through EventBridge rules and SNS topics whose targets and subscriptions are themselves mutable IAM-controlled resources. An attacker re-points the SNS topic or deletes the EventBridge rule first, then proceeds with tampering, so the operations team sees green while the archive is being emptied. The gain is a suppressed-control-plane window for any of the destructive attacks above.\",\n      \"stride\": [\"Tampering\", \"Repudiation\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Lifecycle or transition misconfiguration permanently expires recovery points\",\n      \"components\": [\"AWS Backup lifecycle rules\", \"S3 lifecycle expiration rules\", \"Glacier Deep Archive transition settings\", \"minimum retention settings\"],\n      \"description\": \"A subtle change, such as a lifecycle rule intended for a logging prefix matching the archive prefix, or a Backup copy-rule lifecycle with cold-storage transition and short expiry, silently and irreversibly deletes recovery points after the retention window. Because the copies vanish on schedule and replication keeps working, the problem is only discovered when a specific old recovery point is needed and is already gone. The gain (or accident cost) is permanent loss within a system that reports itself healthy.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Cross-region replication writes data into a region with weaker legal or contractual footing\",\n      \"components\": [\"secondary AWS region selection\", \"KMS key material residency\", \"data-residency controls (SCP region deny)\", \"regulated data in backups\"],\n      \"description\": \"Backup copy jobs replicate regulated data (PII, PHI, export-controlled data) into a region outside the allowed jurisdiction unless region deny SCPs cover the backup account and copy-job destinations, not just production. Once there, the data sits under that region's legal regime and a different key-management boundary for the full retention period, which can outlast production's residency controls by years. The gain for an adversary is a compliance-leverage disclosure surface the organization may not even know it has.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Backup compute host compromise pivots into the archive\",\n      \"components\": [\"EC2 backup hosts or agents\", \"SSM and IAM instance profiles with backup permissions\", \"replication scripts\"],\n      \"description\": \"If replication or backup jobs run from a customer-managed host (scripts with long-lived credentials or an over-privileged instance profile) rather than managed AWS Backup/CRR, a single SSRF or OS-level compromise of that host yields the credentials that write to the destination vault or bucket. The attacker inherits exactly the privileges that make replication work: put, delete, and re-encrypt on the archive. The gain is archive compromise through the weakest, most exposed component in the chain.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Point-in-time inconsistency makes restored data unusable or misleading\",\n      \"components\": [\"AWS Backup point-in-time recovery\", \"application-consistent snapshots\", \"copy jobs taken mid-write\", \"restore testing\"],\n      \"description\": \"Copy jobs that capture inconsistent state (a database mid-transaction, or EBS and RDS captured at different times) produce recovery points that pass the 'exists' check but fail or corrupt on restore, and cross-region copies taken during failover or heavy write periods are especially prone to this. Without scheduled restore tests that actually mount and validate the data, the gap is invisible until a real recovery. The gain is a degraded recovery, effectively a denial of service that manifests at the worst possible moment.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Stale or orphaned resources in the backup account grant forgotten access\",\n      \"components\": [\"old backup vaults and KMS keys\", \"unused IAM roles and key policies in the secondary region\", \"decommissioned applications' archives\"],\n      \"description\": \"Backup accounts accumulate: retired applications leave vaults, keys, and roles with policies referencing deleted teams or former employees' ARNs, all retaining decrypt and delete rights over long-retention data. An attacker who finds one of these unmonitored identities (which no one logs in to, so its use draws no suspicion) can read or destroy archives at will. The gain is a low-visibility, high-value foothold in the most sensitive data store.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 147,
+    "output_tokens": 3589,
+    "cache_read_input_tokens": 2368,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 6546,
+    "thinking_tokens": 0,
+    "ttft_ms": 1861
+   },
+   "finish": "stop"
+  }
+ ]
+}

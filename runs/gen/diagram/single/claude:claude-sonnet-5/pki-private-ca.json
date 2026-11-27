@@ -1,0 +1,259 @@
+{
+ "system": "pki-private-ca",
+ "setup": "single",
+ "input": "diagram",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Over-privileged IAM roles enabling PCA private key misuse",
+   "components": [
+    "IAM",
+    "Private Certificate Authority",
+    "KMS",
+    "Lambda (Issuance/Revocation/Renewal)"
+   ],
+   "description": "If the IAM roles attached to lambda_issue, lambda_revoke, lambda_renew grant broad acm-pca:* and kms:* permissions instead of least-privilege scoped actions, a compromised Lambda (via dependency injection or event injection) could issue arbitrary certificates for any CN/domain or call ScheduleKeyDeletion on the KMS CMK backing the CA. This grants full impersonation of any service trusting the CA and can permanently destroy the root of trust.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "API Gateway authentication bypass leading to rogue certificate issuance",
+   "components": [
+    "Certificate API",
+    "IAM",
+    "Lambda Certificate Issuance",
+    "Private Certificate Authority"
+   ],
+   "description": "The diagram shows api -> IAM 'Auth' and a direct unlabeled edge from api to lambda_issue, suggesting authorization could be a side-channel rather than enforced per-request (e.g., missing Lambda authorizer or resource policy on the integration). An attacker who reaches the issuance endpoint without valid credentials could request certificates for domains they don't own, enabling MITM/impersonation against any client trusting the PCA.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "KMS CMK compromise or key policy misconfiguration exposing CA private key material",
+   "components": [
+    "KMS",
+    "Private Certificate Authority",
+    "S3 Certificate Storage"
+   ],
+   "description": "AWS Private CA's private key is protected by a KMS CMK; an overly permissive key policy (e.g., allowing kms:GetParametersForImport, kms:Decrypt to broad principals) or cross-account trust misconfiguration could allow an attacker to export/misuse the key material path or perform unauthorized signing operations. This would let an attacker forge trusted certificates for any identity without touching ACM-PCA APIs directly.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "S3 certificate storage bucket misconfiguration leading to data exposure or tampering",
+   "components": [
+    "S3 Certificate Storage",
+    "Private Certificate Authority"
+   ],
+   "description": "The CRL and issued certificate artifacts stored in S3 could be exposed via a public bucket policy, missing bucket encryption, or disabled versioning/MFA-delete, allowing an attacker to read certificate metadata (aiding reconnaissance) or tamper with the Certificate Revocation List (CRL). A tampered or deleted CRL lets revoked/compromised certificates continue to be trusted by relying parties performing revocation checks.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lambda Certificate Revocation function abuse for denial of service against legitimate certs",
+   "components": [
+    "Lambda Certificate Revocation",
+    "Private Certificate Authority",
+    "Certificate API"
+   ],
+   "description": "Because users can reach lambda_revoke directly via the 'Validate/Revoke' dashed path, insufficient authorization checks (e.g., not verifying the caller owns/requested the specific certificate serial) could let any authenticated-but-unauthorized user revoke arbitrary certificates belonging to other tenants. This causes service outages for legitimate certificate holders and is a cross-tenant DoS/IDOR.",
+   "stride": [
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SNS topic spoofing or subscription hijacking for certificate notifications",
+   "components": [
+    "SNS Certificate Notifications",
+    "Lambda Certificate Issuance",
+    "Client Applications"
+   ],
+   "description": "If the SNS topic policy allows cross-account Subscribe or lacks message signing validation, an attacker could subscribe to certificate lifecycle notifications (leaking which domains are issuing/renewing certs) or publish spoofed notifications to confuse downstream automation that trusts SNS messages (e.g., triggering false renewal/revocation workflows).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Systems Manager automation documents as a lateral-movement vector",
+   "components": [
+    "Systems Manager",
+    "Lambda Issuance/Revocation/Renewal"
+   ],
+   "description": "SSM Automation documents driving the Lambda lifecycle functions, if writable by low-privileged users or using unpinned/public SSM documents, could be modified by an attacker to inject malicious code paths (e.g., altering renewal logic to issue certs for attacker-controlled CSRs) that execute with the Lambda execution role's elevated privileges.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs tampering or exposure of sensitive PKI operational data",
+   "components": [
+    "Monitoring & Logging",
+    "Private Certificate Authority",
+    "Lambda functions"
+   ],
+   "description": "Certificate issuance/revocation logs and CSR details flowing into CloudWatch could contain sensitive subject information or private key handling traces; if log groups lack restrictive resource policies or KMS encryption, an attacker with read access could harvest intelligence on certificate inventory, or with write/delete access (logs:DeleteLogGroup) erase evidence of malicious issuance (repudiation).",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lack of per-request authorization in Lambda Certificate Validation enabling certificate status oracle abuse",
+   "components": [
+    "Lambda Certificate Validation",
+    "ACM",
+    "Certificate API"
+   ],
+   "description": "The validate path (users -> lambda_validate -> acm) appears open to any client application without binding the validation query to the requester's own certificates; an attacker could enumerate/validate arbitrary certificate serials to perform reconnaissance on the organization's full certificate inventory and expiration timing, aiding targeted attacks during renewal windows.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CA private key compromise via improper ACM-PCA deletion/restoration abuse",
+   "components": [
+    "Private Certificate Authority",
+    "IAM"
+   ],
+   "description": "AWS Private CA supports a delete-with-restore window; an attacker with acm-pca:DeleteCertificateAuthority permission (over-scoped IAM policy) could schedule deletion of the root/subordinate CA, causing a prolonged denial of service to all dependent issuance/validation workflows until manually restored or permanently losing the CA if the window expires.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insecure CSR handling enabling malicious subject alternative names (SAN) injection",
+   "components": [
+    "Lambda Certificate Issuance",
+    "Private Certificate Authority"
+   ],
+   "description": "If lambda_issue does not strictly validate that requested SANs/CNs in the CSR match the authenticated caller's authorized domain ownership, an attacker could submit a CSR requesting certificates for a victim's domain, and the PCA would issue a trusted cert enabling MITM or phishing campaigns against that domain's users.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing mutual TLS / weak API Gateway throttling enabling brute-force and enumeration",
+   "components": [
+    "Certificate API",
+    "IAM"
+   ],
+   "description": "Without per-client throttling or mTLS client certs on the API Gateway, an attacker could script high-volume requests against issuance/validation endpoints to enumerate valid API keys/tokens or exhaust ACM-PCA issuance quotas, causing legitimate certificate requests to be throttled or denied (quota-based DoS).",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Cross-Lambda trust exploitation via shared execution role",
+   "components": [
+    "Lambda Issuance/Revocation/Renewal/Validation",
+    "IAM"
+   ],
+   "description": "If all four Lambda functions share a single IAM execution role (common simplification shown by the single dotted IAM edge to all of them) rather than scoped per-function roles, compromising the least-sensitive function (e.g., validation) via a code injection vulnerability grants the attacker the combined privileges of issuance, revocation, and renewal operations against the CA.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Repudiation of certificate lifecycle actions due to insufficient CloudTrail/audit correlation",
+   "components": [
+    "Private Certificate Authority",
+    "Monitoring & Logging",
+    "IAM"
+   ],
+   "description": "Without CloudTrail data events enabled for ACM-PCA API calls correlated with CloudWatch Lambda logs, an insider or attacker using stolen credentials to issue/revoke certificates could deny performing the action, as no immutable, tamper-evident audit trail ties the API caller identity to the specific certificate serial number issued or revoked.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Auto-renewal Lambda compromise leading to silent long-term backdoor certificates",
+   "components": [
+    "Lambda Certificate Renewal",
+    "Private Certificate Authority"
+   ],
+   "description": "The green 'Auto-Renewal' automated path runs without explicit user-triggered validation; if an attacker compromises lambda_renew's code or dependencies (supply-chain attack on a Lambda layer), they could alter renewal requests to extend validity or add SANs stealthily, persisting unauthorized trust relationships that survive normal certificate rotation cycles.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ACM public certificate confusion with Private CA trust chain",
+   "components": [
+    "ACM",
+    "Private Certificate Authority"
+   ],
+   "description": "lambda_validate integrates with ACM (public/managed certs) while issuance goes through ACM-PCA (private CA); if validation logic doesn't strictly distinguish trust anchors, an attacker could present a certificate from an untrusted or differently-scoped chain that passes validation due to logic conflating the two certificate stores, enabling acceptance of spoofed certificates.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service via CA issuance rate-limit exhaustion",
+   "components": [
+    "Private Certificate Authority",
+    "Certificate API",
+    "Lambda Certificate Issuance"
+   ],
+   "description": "AWS Private CA enforces account-level issuance TPS limits; an attacker able to trigger repeated issuance calls (via a weakly authenticated API path) could exhaust the CA's throughput, blocking legitimate renewal/issuance requests from critical production services during the attack window.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [{\"name\": \"Over-privileged IAM roles enabling PCA private key misuse\", \"components\": [\"IAM\", \"Private Certificate Authority\", \"KMS\", \"Lambda (Issuance/Revocation/Renewal)\"], \"description\": \"If the IAM roles attached to lambda_issue, lambda_revoke, lambda_renew grant broad acm-pca:* and kms:* permissions instead of least-privilege scoped actions, a compromised Lambda (via dependency injection or event injection) could issue arbitrary certificates for any CN/domain or call ScheduleKeyDeletion on the KMS CMK backing the CA. This grants full impersonation of any service trusting the CA and can permanently destroy the root of trust.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"API Gateway authentication bypass leading to rogue certificate issuance\", \"components\": [\"Certificate API\", \"IAM\", \"Lambda Certificate Issuance\", \"Private Certificate Authority\"], \"description\": \"The diagram shows api -> IAM 'Auth' and a direct unlabeled edge from api to lambda_issue, suggesting authorization could be a side-channel rather than enforced per-request (e.g., missing Lambda authorizer or resource policy on the integration). An attacker who reaches the issuance endpoint without valid credentials could request certificates for domains they don't own, enabling MITM/impersonation against any client trusting the PCA.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"KMS CMK compromise or key policy misconfiguration exposing CA private key material\", \"components\": [\"KMS\", \"Private Certificate Authority\", \"S3 Certificate Storage\"], \"description\": \"AWS Private CA's private key is protected by a KMS CMK; an overly permissive key policy (e.g., allowing kms:GetParametersForImport, kms:Decrypt to broad principals) or cross-account trust misconfiguration could allow an attacker to export/misuse the key material path or perform unauthorized signing operations. This would let an attacker forge trusted certificates for any identity without touching ACM-PCA APIs directly.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"S3 certificate storage bucket misconfiguration leading to data exposure or tampering\", \"components\": [\"S3 Certificate Storage\", \"Private Certificate Authority\"], \"description\": \"The CRL and issued certificate artifacts stored in S3 could be exposed via a public bucket policy, missing bucket encryption, or disabled versioning/MFA-delete, allowing an attacker to read certificate metadata (aiding reconnaissance) or tamper with the Certificate Revocation List (CRL). A tampered or deleted CRL lets revoked/compromised certificates continue to be trusted by relying parties performing revocation checks.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Lambda Certificate Revocation function abuse for denial of service against legitimate certs\", \"components\": [\"Lambda Certificate Revocation\", \"Private Certificate Authority\", \"Certificate API\"], \"description\": \"Because users can reach lambda_revoke directly via the 'Validate/Revoke' dashed path, insufficient authorization checks (e.g., not verifying the caller owns/requested the specific certificate serial) could let any authenticated-but-unauthorized user revoke arbitrary certificates belonging to other tenants. This causes service outages for legitimate certificate holders and is a cross-tenant DoS/IDOR.\", \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"SNS topic spoofing or subscription hijacking for certificate notifications\", \"components\": [\"SNS Certificate Notifications\", \"Lambda Certificate Issuance\", \"Client Applications\"], \"description\": \"If the SNS topic policy allows cross-account Subscribe or lacks message signing validation, an attacker could subscribe to certificate lifecycle notifications (leaking which domains are issuing/renewing certs) or publish spoofed notifications to confuse downstream automation that trusts SNS messages (e.g., triggering false renewal/revocation workflows).\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Systems Manager automation documents as a lateral-movement vector\", \"components\": [\"Systems Manager\", \"Lambda Issuance/Revocation/Renewal\"], \"description\": \"SSM Automation documents driving the Lambda lifecycle functions, if writable by low-privileged users or using unpinned/public SSM documents, could be modified by an attacker to inject malicious code paths (e.g., altering renewal logic to issue certs for attacker-controlled CSRs) that execute with the Lambda execution role's elevated privileges.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"CloudWatch Logs tampering or exposure of sensitive PKI operational data\", \"components\": [\"Monitoring & Logging\", \"Private Certificate Authority\", \"Lambda functions\"], \"description\": \"Certificate issuance/revocation logs and CSR details flowing into CloudWatch could contain sensitive subject information or private key handling traces; if log groups lack restrictive resource policies or KMS encryption, an attacker with read access could harvest intelligence on certificate inventory, or with write/delete access (logs:DeleteLogGroup) erase evidence of malicious issuance (repudiation).\", \"stride\": [\"Information Disclosure\", \"Repudiation\"]}, {\"name\": \"Lack of per-request authorization in Lambda Certificate Validation enabling certificate status oracle abuse\", \"components\": [\"Lambda Certificate Validation\", \"ACM\", \"Certificate API\"], \"description\": \"The validate path (users -> lambda_validate -> acm) appears open to any client application without binding the validation query to the requester's own certificates; an attacker could enumerate/validate arbitrary certificate serials to perform reconnaissance on the organization's full certificate inventory and expiration timing, aiding targeted attacks during renewal windows.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"CA private key compromise via improper ACM-PCA deletion/restoration abuse\", \"components\": [\"Private Certificate Authority\", \"IAM\"], \"description\": \"AWS Private CA supports a delete-with-restore window; an attacker with acm-pca:DeleteCertificateAuthority permission (over-scoped IAM policy) could schedule deletion of the root/subordinate CA, causing a prolonged denial of service to all dependent issuance/validation workflows until manually restored or permanently losing the CA if the window expires.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insecure CSR handling enabling malicious subject alternative names (SAN) injection\", \"components\": [\"Lambda Certificate Issuance\", \"Private Certificate Authority\"], \"description\": \"If lambda_issue does not strictly validate that requested SANs/CNs in the CSR match the authenticated caller's authorized domain ownership, an attacker could submit a CSR requesting certificates for a victim's domain, and the PCA would issue a trusted cert enabling MITM or phishing campaigns against that domain's users.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Missing mutual TLS / weak API Gateway throttling enabling brute-force and enumeration\", \"components\": [\"Certificate API\", \"IAM\"], \"description\": \"Without per-client throttling or mTLS client certs on the API Gateway, an attacker could script high-volume requests against issuance/validation endpoints to enumerate valid API keys/tokens or exhaust ACM-PCA issuance quotas, causing legitimate certificate requests to be throttled or denied (quota-based DoS).\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Cross-Lambda trust exploitation via shared execution role\", \"components\": [\"Lambda Issuance/Revocation/Renewal/Validation\", \"IAM\"], \"description\": \"If all four Lambda functions share a single IAM execution role (common simplification shown by the single dotted IAM edge to all of them) rather than scoped per-function roles, compromising the least-sensitive function (e.g., validation) via a code injection vulnerability grants the attacker the combined privileges of issuance, revocation, and renewal operations against the CA.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Repudiation of certificate lifecycle actions due to insufficient CloudTrail/audit correlation\", \"components\": [\"Private Certificate Authority\", \"Monitoring & Logging\", \"IAM\"], \"description\": \"Without CloudTrail data events enabled for ACM-PCA API calls correlated with CloudWatch Lambda logs, an insider or attacker using stolen credentials to issue/revoke certificates could deny performing the action, as no immutable, tamper-evident audit trail ties the API caller identity to the specific certificate serial number issued or revoked.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Auto-renewal Lambda compromise leading to silent long-term backdoor certificates\", \"components\": [\"Lambda Certificate Renewal\", \"Private Certificate Authority\"], \"description\": \"The green 'Auto-Renewal' automated path runs without explicit user-triggered validation; if an attacker compromises lambda_renew's code or dependencies (supply-chain attack on a Lambda layer), they could alter renewal requests to extend validity or add SANs stealthily, persisting unauthorized trust relationships that survive normal certificate rotation cycles.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"ACM public certificate confusion with Private CA trust chain\", \"components\": [\"ACM\", \"Private Certificate Authority\"], \"description\": \"lambda_validate integrates with ACM (public/managed certs) while issuance goes through ACM-PCA (private CA); if validation logic doesn't strictly distinguish trust anchors, an attacker could present a certificate from an untrusted or differently-scoped chain that passes validation due to logic conflating the two certificate stores, enabling acceptance of spoofed certificates.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Denial of service via CA issuance rate-limit exhaustion\", \"components\": [\"Private Certificate Authority\", \"Certificate API\", \"Lambda Certificate Issuance\"], \"description\": \"AWS Private CA enforces account-level issuance TPS limits; an attacker able to trigger repeated issuance calls (via a weakly authenticated API path) could exhaust the CA's throughput, blocking legitimate renewal/issuance requests from critical production services during the attack window.\", \"stride\": [\"Denial of Service\"]}]}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 2363,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 3668,
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 2363,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 3668,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 2363,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 2363
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

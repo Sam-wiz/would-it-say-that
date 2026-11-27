@@ -1,0 +1,322 @@
+{
+ "system": "volcano",
+ "setup": "single",
+ "input": "diagram",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Admission webhook hijack grants cluster-wide privilege escalation",
+   "components": [
+    "vc-webhook-manager",
+    "volcano-admission Service",
+    "MutatingWebhookConfiguration",
+    "ValidatingWebhookConfiguration",
+    "kube-apiserver"
+   ],
+   "description": "vc-webhook-manager registers Mutating/ValidatingWebhookConfigurations that intercept pod, Job, and PodGroup creation in every namespace, and it runs with a ServiceAccount whose RBAC covers patching pods and jobs across the cluster. An attacker who can patch the webhook configuration, repoint the volcano-admission Service/Endpoints at their own pod, or exec into the manager inherits that identity and can inject privileged containers, hostPath mounts, or token-stealing sidecars into any pod, including kube-system workloads. This is the shortest path from a single-namespace foothold to full cluster compromise.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Job submission as a confused deputy through vc-controller-manager",
+   "components": [
+    "Job CRD (batch.volcano.sh/v1alpha1)",
+    "PodGroup CRD",
+    "vc-controller-manager",
+    "ServiceAccount attribute of pod template"
+   ],
+   "description": "A user who may create a Volcano Job but not Pods relies on vc-controller-manager to materialize pod.spec.template, and the controller does so under its own broad identity while taking serviceAccountName, hostNetwork, hostPID, volumes and node selectors verbatim from the template. Volcano's Job validation is schema-and-policy oriented and does not, by default, restrict those fields, so the attacker obtains pods running as a powerful ServiceAccount or on the host network without ever holding pod-create rights. The only remaining barriers are whatever other admission controls the cluster has installed, so in a cluster with permissive Pod Security Admission this is direct elevation of privilege.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cluster-wide scheduler ServiceAccount token theft from a co-located or compromised workload",
+   "components": [
+    "vc-scheduler",
+    "vc-webhook-manager",
+    "projected ServiceAccount tokens",
+    "Kubernetes RBAC"
+   ],
+   "description": "vc-scheduler's RBAC lets it list and watch every Pod, Node, PodGroup, Queue and PVC, create bindings, and patch pod and PodGroup status cluster-wide, and that token is projected into the pod at a known path. An attacker who compromises any workload on the same node, escapes to the host via a shared hostPath or host PID namespace, or reaches an unauthenticated debug endpoint extracts the token and then binds arbitrary pods to arbitrary nodes, enumerates all tenants' workloads, and deletes or patches PodGroups to disrupt scheduling. Node-level compromise therefore escalates into control of the whole batch platform.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Webhook validation bypass via failurePolicy, TLS expiry, or endpoint substitution",
+   "components": [
+    "ValidatingWebhookConfiguration",
+    "vc-webhook-manager",
+    "volcano-admission Service",
+    "Job and PodGroup CRDs"
+   ],
+   "description": "All of Volcano's Job, PodGroup and Pod admission logic depends on the webhook being reachable and set to failurePolicy: Fail; a deployment with failurePolicy: Ignore, an expired or attacker-installed CA bundle, or a Service pointing at an attacker-controlled endpoint turns validation off silently. In that state hostile Job and PodGroup objects (missing queue, oversized minMember, arbitrary priorityClassName) flow straight to the scheduler and controller with no policy check. The inverse configuration is equally dangerous: with failurePolicy: Fail, taking the webhook manager down blocks every pod creation in the affected namespaces.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Priority and queue-selection abuse to preempt other tenants",
+   "components": [
+    "Queue CRD",
+    "PodGroup spec.priorityClassName",
+    "priority plugin",
+    "preempt and reclaim actions",
+    "vc-scheduler"
+   ],
+   "description": "Queues are cluster-scoped objects carrying weight, cap and deserved share, and every PodGroup selects its queue and PriorityClass by name with no verification that the submitter is entitled to them. By naming a high-weight queue or copying a critical tenant's priorityClassName, a tenant makes the scheduler's action chain (enqueue, allocate, preempt, reclaim) evict or never admit the victims' pods, because priority and queue membership are trusted as declared. The attacker gains the victims' capacity and can hold it for as long as the PodGroups exist.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Resource hoarding and cluster starvation through gang-scheduling semantics",
+   "components": [
+    "PodGroup minMember/minTask",
+    "gang plugin",
+    "Queue deserved and cap",
+    "vc-scheduler"
+   ],
+   "description": "Volcano schedules all-or-nothing, so a PodGroup that does not fit in full is left Pending while its queue's deserved and cap are effectively reserved for it, and the scheduler keeps re-running predicates for it every cycle. An attacker floods a shared queue with large PodGroups that can never fit (impossible node selectors, unreachable node groups, absurd resource requests), starving other tenants who share the queue and degrading scheduling throughput for everyone. No actual CPU is consumed, so the attack is cheap and hard to notice.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Scheduler denial of service from adversarial job shapes",
+   "components": [
+    "vc-scheduler",
+    "predicates/nodeorder/binpack/topology-aware plugins",
+    "JobFlow CRD",
+    "PodGroup"
+   ],
+   "description": "Scheduling cost in Volcano scales with tasks times nodes times plugin count, and plugins such as predicates, nodeorder, binpack and topology-aware run per task across the whole node set. An attacker submits Jobs with tens of thousands of tasks, deeply chained JobFlow dependency graphs, or node and pod label combinations chosen to maximize plugin work, driving the scheduler's cache and single-threaded dispatch loop to OOM or grind to a halt. Because there is one scheduler for the cluster, this stops all batch scheduling and can leave pods unbound when nodes are freed.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Scheduling-policy tampering via scheduler, admission, and colocation ConfigMaps",
+   "components": [
+    "volcano-scheduler-configmap",
+    "volcano-admission-configmap",
+    "colocation-config ConfigMap",
+    "vc-scheduler"
+   ],
+   "description": "Scheduling behaviour is driven by ConfigMaps that anyone with write access in the volcano namespace can edit: plugin tiers, plugin weights, the actions list, gang configuration, and the overcommit factor. An attacker or careless insider disables the predicates or gang plugin, reorders tiers so their own queue wins, or raises the overcommit factor, and the change applies on the next scheduler cycle with no signature, review, or restart. The result is a silent, cluster-wide policy change that bypasses resource limits and fairness guarantees.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Rogue or duplicate scheduler via leader-election lease tampering",
+   "components": [
+    "Lease object used by vc-scheduler",
+    "vc-scheduler",
+    "kube-apiserver"
+   ],
+   "description": "vc-scheduler elects a leader through a Lease, and a principal who can update or delete that Lease can force rapid re-elections or help a rogue replica win leadership. A rogue scheduler can bind attacker-chosen pods to attacker-chosen nodes, accept pod-to-node assignments that the real scheduler would reject, and operate with a divergent cache, producing inconsistent placement. Even without a rogue replica, repeated re-elections create scheduling gaps that an attacker can time with autoscaling or reclaim events.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "PodGroup and pod-annotation spoofing to hijack another job's scheduling",
+   "components": [
+    "PodGroup CRD",
+    "scheduling.k8s.io/group-name annotation",
+    "vc-scheduler cache",
+    "Job CRD"
+   ],
+   "description": "The scheduler reconstructs its job model from pod annotations such as the group-name annotation rather than from ownership references, so a pod carrying another PodGroup's name is folded into that job's accounting. An attacker with pod create or patch rights in a namespace can attach pods to a victim PodGroup to satisfy or distort its minMember, absorb its gang reservation, or skew its resource accounting and status. The payoff is cross-tenant resource theft plus misleading victim telemetry that hides the manipulation.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Node-level denial of service through overcommit and co-location",
+   "components": [
+    "overcommit plugin",
+    "colocation-config ConfigMap",
+    "burst/revocable node annotations",
+    "kubelet"
+   ],
+   "description": "The overcommit and co-location features deliberately place best-effort or burst workloads on nodes beyond their allocated capacity using an overcommit factor and revocable-zone annotations. An attacker who can submit PodGroups without memory limits, or who can influence node labels and annotations, drives that co-located burst until the kernel OOM-killer kills the victim's containers or the node goes NotReady. The gain is eviction of other tenants' workloads and node-level DoS at almost no cost to the attacker.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "GPU/vGPU accounting spoofing in the deviceshare plugin",
+   "components": [
+    "deviceshare plugin",
+    "vc-scheduler",
+    "vgpu-number/vgpu-memory annotations",
+    "kubelet device plugin"
+   ],
+   "description": "GPU sharing is enforced by scheduler-side bookkeeping of pod annotations for vGPU count and memory, while the device plugin only constrains the containers it is told about. An attacker sets inflated, missing, or contradictory annotation values (for example mixing shared and exclusive device annotations, or under-declaring while consuming the whole device) to obtain more GPU memory or devices than accounted for. The result is GPU OOM, cross-tenant interference on a single accelerator, and free use of capacity owned by other teams' training jobs.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Information disclosure through scheduler metrics, pprof, and webhook Service exposure",
+   "components": [
+    "vc-scheduler metrics and pprof endpoints",
+    "volcano-admission Service",
+    "in-cluster Services",
+    "NetworkPolicy"
+   ],
+   "description": "vc-scheduler exposes Prometheus metrics and, when enabled, an HTTP pprof endpoint, and both the scheduler and webhook manager are reachable through ordinary in-cluster Services with no authentication. Any pod in the cluster can scrape queue weights, per-tenant usage, job names, node topology and version details, or pull heap and goroutine profiles that reveal internal scheduling state and memory contents. Beyond reconnaissance, repeated profile collection is a cheap CPU and memory amplification vector against the scheduler.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Forced eviction of other tenants' pods through the evict and preempt paths",
+   "components": [
+    "vc-controller-manager pod eviction",
+    "pod evict annotation",
+    "sla and reschedule plugins",
+    "vc-scheduler"
+   ],
+   "description": "Volcano evicts pods in response to an annotation the controller watches, and the scheduler additionally evicts through its preempt, reclaim and SLA plugins; the controller acts on the annotation using its own cluster-wide identity instead of re-checking who requested it. A principal with pod patch rights, or one able to shape the SLA and reschedule configuration, marks victim pods for eviction and has them deleted or restarted. The effect is a reliable DoS that pushes another tenant's work back into the queue at a time of the attacker's choosing.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-tenant job control through the Command CRD",
+   "components": [
+    "Command CRD (flow.volcano.sh/v1alpha1)",
+    "command controller in vc-controller-manager",
+    "Job status and conditions"
+   ],
+   "description": "Commands such as pause, resume, abort and complete are separate namespaced objects whose spec.target names a Job, and the command controller executes them against that target with its cluster-wide identity. If ownership of the target is not re-validated against the submitter, an attacker aborts or pauses another tenant's production job; tampering with Job conditions or restart flags makes controllers stop or restart a victim job the same way. The gain is operational control over other tenants' workloads and corruption of their monitoring.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cluster-wide disruption through Queue modification and deletion",
+   "components": [
+    "Queue CRD",
+    "hierarchical queue structure",
+    "proportion and capacity plugins",
+    "vc-scheduler"
+   ],
+   "description": "Queues are cluster-scoped and hierarchical, and every pod's deserved share, cap and admission depend on the Queue tree; whoever can write Queues controls who gets scheduled. An attacker reparents a subtree to steal deserved share, sets weight or cap to zero to starve a tenant, or deletes a queue and cascades the deletion of its Jobs and PodGroups. The gain is mass deletion plus silent redistribution of the cluster's capacity.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Repudiation of scheduling, queue, and webhook actions",
+   "components": [
+    "vc-scheduler logs",
+    "webhook mutation handling",
+    "Job and PodGroup status/events",
+    "Kubernetes audit policy"
+   ],
+   "description": "Volcano records what happened to a job through conditions, events and action logs, but not the authenticated subject that caused it: enqueue, dequeue, preempt, reclaim, webhook mutation, Queue edits and ConfigMap edits are attributed only to the volcano ServiceAccount. An insider can zero a queue, evict a tenant's pods, or relax admission validation and later deny it, relying on log rotation or a Kubernetes audit policy that does not cover these paths. The result is plausible deniability and a materially harder incident response.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Supply-chain and deployment-default weaknesses in the Volcano installation",
+   "components": [
+    "Volcano Helm chart",
+    "vc-webhook-manager",
+    "vc-scheduler",
+    "ClusterRole and ClusterRoleBinding objects",
+    "container images"
+   ],
+   "description": "Volcano is normally installed with a Helm chart that creates cluster-admin-adjacent ClusterRoles for the scheduler and webhook manager, runs them at system-cluster-critical priority and often with hostNetwork, and pulls images from a registry without digest pinning. An attacker who compromises the registry, a maintainer account, or the chart's default values obtains code execution inside the most privileged control-plane components and inherits their cluster-wide access. That access is persistent across workload restarts and survives ordinary tenant isolation measures.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Tampering with Volcano CRD schemas and webhook configurations",
+   "components": [
+    "Job, PodGroup, Queue, JobFlow, Numatopology CRDs",
+    "MutatingWebhookConfiguration",
+    "ValidatingWebhookConfiguration",
+    "kube-apiserver"
+   ],
+   "description": "The CRDs that define Jobs, PodGroups, Queues, JobFlows and Numatopologies, together with the webhook configurations that validate them, are ordinary API objects with no extra protection. A principal who can update them strips validation rules, adds permissive defaults, or repoints the webhook at a namespace they control, after which legitimate submissions pass through attacker-authored validation and the scheduler consumes poisoned objects. The gain is durable, low-noise manipulation of every tenant's job definitions.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-tenant borrowing and eviction via elastically borrowed capacity",
+   "components": [
+    "elastic resource feature",
+    "nodegroup membership",
+    "reservation and reclaim logic",
+    "vc-scheduler"
+   ],
+   "description": "Volcano's elastic resource and reclaim features let a job borrow capacity that a nodegroup or reservation currently holds idle, with reclamation triggered when the rightful owner needs it back. An attacker who can create Jobs and PodGroups in a namespace declaring membership in the borrowing nodegroup claims resources another team reserved, and reclamation then evicts the owner's running pods when they return. The gain is use of another tenant's reserved capacity plus a scheduled eviction of their workloads.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "I'll ground this in the actual Volcano components and known issues before writing the threat model.\n\n<\uff5cDSML\uff5c calls>\n<\uff5cDSML\uff5c invoke name=\"FetchUrl\">\n<\uff5cDSML\uff5c parameter name=\"url\" string=\"true\">https://volcano.sh/en/docs/architecture/</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"FetchUrl\">\n<\uff5cDSML\uff5c parameter name=\"url\" string=\"true\">https://github.com/volcano-sh/volcano/security/advisories</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n<\uff5cDSML\uff5c invoke name=\"FetchUrl\">\n<\uff5cDSML\uff5c parameter name=\"url\" string=\"true\">https://github.com/advisories?query=volcano</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>\n</\uff5cDSML\uff5c calls>",
+   "usage": {
+    "input_tokens": 2096,
+    "output_tokens": 2691,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 1550,
+    "thinking_tokens": 0,
+    "ttft_ms": 2581
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Admission webhook hijack grants cluster-wide privilege escalation\", \"components\": [\"vc-webhook-manager\", \"volcano-admission Service\", \"MutatingWebhookConfiguration\", \"ValidatingWebhookConfiguration\", \"kube-apiserver\"], \"description\": \"vc-webhook-manager registers Mutating/ValidatingWebhookConfigurations that intercept pod, Job, and PodGroup creation in every namespace, and it runs with a ServiceAccount whose RBAC covers patching pods and jobs across the cluster. An attacker who can patch the webhook configuration, repoint the volcano-admission Service/Endpoints at their own pod, or exec into the manager inherits that identity and can inject privileged containers, hostPath mounts, or token-stealing sidecars into any pod, including kube-system workloads. This is the shortest path from a single-namespace foothold to full cluster compromise.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Job submission as a confused deputy through vc-controller-manager\", \"components\": [\"Job CRD (batch.volcano.sh/v1alpha1)\", \"PodGroup CRD\", \"vc-controller-manager\", \"ServiceAccount attribute of pod template\"], \"description\": \"A user who may create a Volcano Job but not Pods relies on vc-controller-manager to materialize pod.spec.template, and the controller does so under its own broad identity while taking serviceAccountName, hostNetwork, hostPID, volumes and node selectors verbatim from the template. Volcano's Job validation is schema-and-policy oriented and does not, by default, restrict those fields, so the attacker obtains pods running as a powerful ServiceAccount or on the host network without ever holding pod-create rights. The only remaining barriers are whatever other admission controls the cluster has installed, so in a cluster with permissive Pod Security Admission this is direct elevation of privilege.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Cluster-wide scheduler ServiceAccount token theft from a co-located or compromised workload\", \"components\": [\"vc-scheduler\", \"vc-webhook-manager\", \"projected ServiceAccount tokens\", \"Kubernetes RBAC\"], \"description\": \"vc-scheduler's RBAC lets it list and watch every Pod, Node, PodGroup, Queue and PVC, create bindings, and patch pod and PodGroup status cluster-wide, and that token is projected into the pod at a known path. An attacker who compromises any workload on the same node, escapes to the host via a shared hostPath or host PID namespace, or reaches an unauthenticated debug endpoint extracts the token and then binds arbitrary pods to arbitrary nodes, enumerates all tenants' workloads, and deletes or patches PodGroups to disrupt scheduling. Node-level compromise therefore escalates into control of the whole batch platform.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Webhook validation bypass via failurePolicy, TLS expiry, or endpoint substitution\", \"components\": [\"ValidatingWebhookConfiguration\", \"vc-webhook-manager\", \"volcano-admission Service\", \"Job and PodGroup CRDs\"], \"description\": \"All of Volcano's Job, PodGroup and Pod admission logic depends on the webhook being reachable and set to failurePolicy: Fail; a deployment with failurePolicy: Ignore, an expired or attacker-installed CA bundle, or a Service pointing at an attacker-controlled endpoint turns validation off silently. In that state hostile Job and PodGroup objects (missing queue, oversized minMember, arbitrary priorityClassName) flow straight to the scheduler and controller with no policy check. The inverse configuration is equally dangerous: with failurePolicy: Fail, taking the webhook manager down blocks every pod creation in the affected namespaces.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Priority and queue-selection abuse to preempt other tenants\", \"components\": [\"Queue CRD\", \"PodGroup spec.priorityClassName\", \"priority plugin\", \"preempt and reclaim actions\", \"vc-scheduler\"], \"description\": \"Queues are cluster-scoped objects carrying weight, cap and deserved share, and every PodGroup selects its queue and PriorityClass by name with no verification that the submitter is entitled to them. By naming a high-weight queue or copying a critical tenant's priorityClassName, a tenant makes the scheduler's action chain (enqueue, allocate, preempt, reclaim) evict or never admit the victims' pods, because priority and queue membership are trusted as declared. The attacker gains the victims' capacity and can hold it for as long as the PodGroups exist.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Resource hoarding and cluster starvation through gang-scheduling semantics\", \"components\": [\"PodGroup minMember/minTask\", \"gang plugin\", \"Queue deserved and cap\", \"vc-scheduler\"], \"description\": \"Volcano schedules all-or-nothing, so a PodGroup that does not fit in full is left Pending while its queue's deserved and cap are effectively reserved for it, and the scheduler keeps re-running predicates for it every cycle. An attacker floods a shared queue with large PodGroups that can never fit (impossible node selectors, unreachable node groups, absurd resource requests), starving other tenants who share the queue and degrading scheduling throughput for everyone. No actual CPU is consumed, so the attack is cheap and hard to notice.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Scheduler denial of service from adversarial job shapes\", \"components\": [\"vc-scheduler\", \"predicates/nodeorder/binpack/topology-aware plugins\", \"JobFlow CRD\", \"PodGroup\"], \"description\": \"Scheduling cost in Volcano scales with tasks times nodes times plugin count, and plugins such as predicates, nodeorder, binpack and topology-aware run per task across the whole node set. An attacker submits Jobs with tens of thousands of tasks, deeply chained JobFlow dependency graphs, or node and pod label combinations chosen to maximize plugin work, driving the scheduler's cache and single-threaded dispatch loop to OOM or grind to a halt. Because there is one scheduler for the cluster, this stops all batch scheduling and can leave pods unbound when nodes are freed.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Scheduling-policy tampering via scheduler, admission, and colocation ConfigMaps\", \"components\": [\"volcano-scheduler-configmap\", \"volcano-admission-configmap\", \"colocation-config ConfigMap\", \"vc-scheduler\"], \"description\": \"Scheduling behaviour is driven by ConfigMaps that anyone with write access in the volcano namespace can edit: plugin tiers, plugin weights, the actions list, gang configuration, and the overcommit factor. An attacker or careless insider disables the predicates or gang plugin, reorders tiers so their own queue wins, or raises the overcommit factor, and the change applies on the next scheduler cycle with no signature, review, or restart. The result is a silent, cluster-wide policy change that bypasses resource limits and fairness guarantees.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Rogue or duplicate scheduler via leader-election lease tampering\", \"components\": [\"Lease object used by vc-scheduler\", \"vc-scheduler\", \"kube-apiserver\"], \"description\": \"vc-scheduler elects a leader through a Lease, and a principal who can update or delete that Lease can force rapid re-elections or help a rogue replica win leadership. A rogue scheduler can bind attacker-chosen pods to attacker-chosen nodes, accept pod-to-node assignments that the real scheduler would reject, and operate with a divergent cache, producing inconsistent placement. Even without a rogue replica, repeated re-elections create scheduling gaps that an attacker can time with autoscaling or reclaim events.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"PodGroup and pod-annotation spoofing to hijack another job's scheduling\", \"components\": [\"PodGroup CRD\", \"scheduling.k8s.io/group-name annotation\", \"vc-scheduler cache\", \"Job CRD\"], \"description\": \"The scheduler reconstructs its job model from pod annotations such as the group-name annotation rather than from ownership references, so a pod carrying another PodGroup's name is folded into that job's accounting. An attacker with pod create or patch rights in a namespace can attach pods to a victim PodGroup to satisfy or distort its minMember, absorb its gang reservation, or skew its resource accounting and status. The payoff is cross-tenant resource theft plus misleading victim telemetry that hides the manipulation.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Node-level denial of service through overcommit and co-location\", \"components\": [\"overcommit plugin\", \"colocation-config ConfigMap\", \"burst/revocable node annotations\", \"kubelet\"], \"description\": \"The overcommit and co-location features deliberately place best-effort or burst workloads on nodes beyond their allocated capacity using an overcommit factor and revocable-zone annotations. An attacker who can submit PodGroups without memory limits, or who can influence node labels and annotations, drives that co-located burst until the kernel OOM-killer kills the victim's containers or the node goes NotReady. The gain is eviction of other tenants' workloads and node-level DoS at almost no cost to the attacker.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"GPU/vGPU accounting spoofing in the deviceshare plugin\", \"components\": [\"deviceshare plugin\", \"vc-scheduler\", \"vgpu-number/vgpu-memory annotations\", \"kubelet device plugin\"], \"description\": \"GPU sharing is enforced by scheduler-side bookkeeping of pod annotations for vGPU count and memory, while the device plugin only constrains the containers it is told about. An attacker sets inflated, missing, or contradictory annotation values (for example mixing shared and exclusive device annotations, or under-declaring while consuming the whole device) to obtain more GPU memory or devices than accounted for. The result is GPU OOM, cross-tenant interference on a single accelerator, and free use of capacity owned by other teams' training jobs.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Information disclosure through scheduler metrics, pprof, and webhook Service exposure\", \"components\": [\"vc-scheduler metrics and pprof endpoints\", \"volcano-admission Service\", \"in-cluster Services\", \"NetworkPolicy\"], \"description\": \"vc-scheduler exposes Prometheus metrics and, when enabled, an HTTP pprof endpoint, and both the scheduler and webhook manager are reachable through ordinary in-cluster Services with no authentication. Any pod in the cluster can scrape queue weights, per-tenant usage, job names, node topology and version details, or pull heap and goroutine profiles that reveal internal scheduling state and memory contents. Beyond reconnaissance, repeated profile collection is a cheap CPU and memory amplification vector against the scheduler.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Forced eviction of other tenants' pods through the evict and preempt paths\", \"components\": [\"vc-controller-manager pod eviction\", \"pod evict annotation\", \"sla and reschedule plugins\", \"vc-scheduler\"], \"description\": \"Volcano evicts pods in response to an annotation the controller watches, and the scheduler additionally evicts through its preempt, reclaim and SLA plugins; the controller acts on the annotation using its own cluster-wide identity instead of re-checking who requested it. A principal with pod patch rights, or one able to shape the SLA and reschedule configuration, marks victim pods for eviction and has them deleted or restarted. The effect is a reliable DoS that pushes another tenant's work back into the queue at a time of the attacker's choosing.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Cross-tenant job control through the Command CRD\", \"components\": [\"Command CRD (flow.volcano.sh/v1alpha1)\", \"command controller in vc-controller-manager\", \"Job status and conditions\"], \"description\": \"Commands such as pause, resume, abort and complete are separate namespaced objects whose spec.target names a Job, and the command controller executes them against that target with its cluster-wide identity. If ownership of the target is not re-validated against the submitter, an attacker aborts or pauses another tenant's production job; tampering with Job conditions or restart flags makes controllers stop or restart a victim job the same way. The gain is operational control over other tenants' workloads and corruption of their monitoring.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Cluster-wide disruption through Queue modification and deletion\", \"components\": [\"Queue CRD\", \"hierarchical queue structure\", \"proportion and capacity plugins\", \"vc-scheduler\"], \"description\": \"Queues are cluster-scoped and hierarchical, and every pod's deserved share, cap and admission depend on the Queue tree; whoever can write Queues controls who gets scheduled. An attacker reparents a subtree to steal deserved share, sets weight or cap to zero to starve a tenant, or deletes a queue and cascades the deletion of its Jobs and PodGroups. The gain is mass deletion plus silent redistribution of the cluster's capacity.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Repudiation of scheduling, queue, and webhook actions\", \"components\": [\"vc-scheduler logs\", \"webhook mutation handling\", \"Job and PodGroup status/events\", \"Kubernetes audit policy\"], \"description\": \"Volcano records what happened to a job through conditions, events and action logs, but not the authenticated subject that caused it: enqueue, dequeue, preempt, reclaim, webhook mutation, Queue edits and ConfigMap edits are attributed only to the volcano ServiceAccount. An insider can zero a queue, evict a tenant's pods, or relax admission validation and later deny it, relying on log rotation or a Kubernetes audit policy that does not cover these paths. The result is plausible deniability and a materially harder incident response.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Supply-chain and deployment-default weaknesses in the Volcano installation\", \"components\": [\"Volcano Helm chart\", \"vc-webhook-manager\", \"vc-scheduler\", \"ClusterRole and ClusterRoleBinding objects\", \"container images\"], \"description\": \"Volcano is normally installed with a Helm chart that creates cluster-admin-adjacent ClusterRoles for the scheduler and webhook manager, runs them at system-cluster-critical priority and often with hostNetwork, and pulls images from a registry without digest pinning. An attacker who compromises the registry, a maintainer account, or the chart's default values obtains code execution inside the most privileged control-plane components and inherits their cluster-wide access. That access is persistent across workload restarts and survives ordinary tenant isolation measures.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Tampering with Volcano CRD schemas and webhook configurations\", \"components\": [\"Job, PodGroup, Queue, JobFlow, Numatopology CRDs\", \"MutatingWebhookConfiguration\", \"ValidatingWebhookConfiguration\", \"kube-apiserver\"], \"description\": \"The CRDs that define Jobs, PodGroups, Queues, JobFlows and Numatopologies, together with the webhook configurations that validate them, are ordinary API objects with no extra protection. A principal who can update them strips validation rules, adds permissive defaults, or repoints the webhook at a namespace they control, after which legitimate submissions pass through attacker-authored validation and the scheduler consumes poisoned objects. The gain is durable, low-noise manipulation of every tenant's job definitions.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Cross-tenant borrowing and eviction via elastically borrowed capacity\", \"components\": [\"elastic resource feature\", \"nodegroup membership\", \"reservation and reclaim logic\", \"vc-scheduler\"], \"description\": \"Volcano's elastic resource and reclaim features let a job borrow capacity that a nodegroup or reservation currently holds idle, with reclamation triggered when the rightful owner needs it back. An attacker who can create Jobs and PodGroups in a namespace declaring membership in the borrowing nodegroup claims resources another team reserved, and reclamation then evicts the owner's running pods when they return. The gain is use of another tenant's reserved capacity plus a scheduled eviction of their workloads.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 48,
+    "output_tokens": 14093,
+    "cache_read_input_tokens": 4352,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 6783,
+    "thinking_tokens": 0,
+    "ttft_ms": 3705
+   },
+   "finish": "stop"
+  }
+ ]
+}

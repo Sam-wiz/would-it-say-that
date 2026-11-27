@@ -1,0 +1,313 @@
+{
+ "system": "virtual-waiting-room",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Private API exposed directly without CloudFront in front",
+   "components": [
+    "Private API",
+    "CloudFront",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "Private API has no inbound edge from CloudFront, so its invoke URL is reachable straight from the internet while CloudFront's WAF, geo-restriction, TLS policy, and rate limiting apply only to Public API. An attacker enumerates the unlisted regional endpoint (or finds it in DNS/certificate transparency) and calls Counter\\nManagement/Session\\nManagement with no edge filtering, then brute-forces or floods it at will. This grants a control-bypassing foothold into the same backend Lambdas that the protected path serves.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared over-privileged Lambda execution role",
+   "components": [
+    "IAM Roles",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "Secrets Manager",
+    "DynamoDB\\nSession State",
+    "Redis\\nQueue State"
+   ],
+   "description": "All four Lambdas assume permissions through IAM Roles and each can reach Secrets Manager, DynamoDB, and ElastiCache, giving every function the union of the others' rights. Compromise of the weakest function (e.g. Counter\\nManagement via Private API) yields credentials that read secrets and write the shared DynamoDB table and cache. There is no per-function scoping or permission boundary, so one bug becomes full account blast radius.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unscoped SecretsManager access and secret sprawl across Lambdas",
+   "components": [
+    "Secrets Manager",
+    "IAM Roles",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "Every Lambda reaches Secrets Manager, so it holds all downstream credentials (database, third-party APIs, signing keys) in one place readable by any function that gets popped. An attacker who achieves any Lambda code execution or role theft calls GetSecretValue and drains every secret in the account's namespace. Rotation and per-secret resource policies are the only thing limiting the damage, and the diagram shows no separation.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated shared ElastiCache as cross-function data plane",
+   "components": [
+    "Redis\\nQueue State",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "All four Lambdas read and write the same Redis\\nQueue State cluster, which sits as the shared state/session store inside the VPC. If AUTH and in-transit encryption are absent (the common case for internal cache clusters) or if one function writes attacker-controlled keys, the attacker poisons cached session tokens or authorization decisions consumed by the other three functions. This yields cross-function privilege escalation and session hijacking without touching any other component.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EventBridge used as an unauthenticated trust conduit between Lambdas",
+   "components": [
+    "Event Bus",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "All four Lambdas publish to Event Bus and consume each other's events, so the event bus is an implicit trust boundary with no schema validation or source verification called out. An attacker who can call PutEvents (directly, or by compromising one function that already has that right) forges events that downstream Lambdas act on, such as a fabricated 'payment settled' or 'user verified' event. This gives durable, asynchronous lateral movement and business-logic manipulation that survives the original request.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Direct S3 origin reachable behind CloudFront",
+   "components": [
+    "CloudFront",
+    "S3\\nStatic Content"
+   ],
+   "description": "CloudFront serves S3\\nStatic Content directly; if the distribution lacks Origin Access Control or if the bucket policy still allows public or broad principal access, the object store can be hit at its own endpoint bypassing CloudFront entirely. The attacker lists and downloads objects (which may include exports, logs, or user uploads) or writes objects that CloudFront then serves to users. Absent signed URLs/cookies, any cached private object is also retrievable by URL guessing.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "No WAF or rate limiting on the API path",
+   "components": [
+    "CloudFront",
+    "Public API",
+    "Private API",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "DynamoDB\\nSession State"
+   ],
+   "description": "Nothing between the internet and the Lambdas performs input inspection or throttling: CloudFront and both API Gateways ship no WAF, no request validation, and no per-client quotas. An attacker sends high-volume or malformed payloads (SQL/NoSQL injection strings, oversized bodies, recursive JSON) that reach Queue\\nManagement through Session\\nManagement and DynamoDB\\nSession State directly. This produces both injection success and cheap denial of service via Lambda concurrency exhaustion.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SSRF from Lambda to instance metadata and VPC-internal services",
+   "components": [
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "Redis\\nQueue State",
+    "DynamoDB\\nSession State"
+   ],
+   "description": "The Lambdas run inside a VPC and make outbound calls; any URL-fetch or webhook feature reachable through Public API/2 lets an attacker pivot to 169.254.169.254, the AWS APIs, and internal VPC endpoints for Redis\\nQueue State and Secrets Manager. Because the functions hold broad role credentials, SSRF converts a single HTTP parameter into credentialed access to the whole backend, and it can also scan and reach other internal hosts in the VPC subnet.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization across the four Lambdas",
+   "components": [
+    "Public API",
+    "Private API",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "DynamoDB\\nSession State"
+   ],
+   "description": "Authorization appears to be enforced inconsistently, with IAM Roles as the only named control and no per-object checks: functions key off caller-supplied identifiers to hit DynamoDB\\nSession State or Redis\\nQueue State. An attacker changes a user/tenant ID in the request and reads or mutates another tenant's records (IDOR/BOLA). This is an information disclosure and tampering issue that no gateway-level IAM policy catches, since the caller is legitimately authenticated.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "NoSQL injection and unfiltered writes into DynamoDB",
+   "components": [
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Session\\nManagement",
+    "DynamoDB\\nSession State"
+   ],
+   "description": "Queue\\nManagement, Token\\nGeneration, and Session\\nManagement build DynamoDB queries from request input, and DynamoDB expression syntax supports operators that make injection meaningful if input lands in a KeyConditionExpression or FilterExpression. An attacker injects conditions that widen the returned item set, overwrite attributes, or corrupt the table's shared data model. Because all three functions share the same table, corrupted records degrade the other functions and any downstream consumer.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cache eviction and hot-key DoS against shared ElastiCache",
+   "components": [
+    "Redis\\nQueue State",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "Every function depends on the same Redis\\nQueue State node or cluster, so a single expensive query pattern, a cache-stampede from repeated misses, or attacker-chosen keys can fill memory and evict critical entries. The cache falls back to DynamoDB 1 for all four functions simultaneously, amplifying load and latency, and can tip the whole system into outage from one abusive client. There is no per-tenant key segmentation or isolation shown.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Absent VPC endpoints force sensitive traffic onto the public network",
+   "components": [
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "Secrets Manager",
+    "DynamoDB\\nSession State"
+   ],
+   "description": "The diagram shows no VPC endpoints for Secrets Manager, DynamoDB, S3, or EventBridge from the Lambda subnets, so calls to those services resolve to public AWS endpoints and egress through a NAT gateway. Anything with code execution in that subnet (or a compromised host alongside it) can observe and tamper with gateway traffic where TLS is not pinned, and the NAT path is a ready-made route for data exfiltration. The extra hop also masks the true source of requests in service logs.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Long-lived, unrotated credentials in SecretsManager and Lambda environment",
+   "components": [
+    "Secrets Manager",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "IAM Roles"
+   ],
+   "description": "Static secrets stored in Secrets Manager and injected into all four Lambdas via environment variables persist across the deployment lifetime with no explicit rotation step in the architecture. Once exfiltrated (via SSRF, log leakage, or role compromise) the credentials remain valid indefinitely and authoritatively look legitimate in CloudTrail. Rotation or ephemeral STS-based access is the missing control.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Insufficient logging and monitoring across the request path",
+   "components": [
+    "CloudFront",
+    "Public API",
+    "Private API",
+    "Event Bus",
+    "DynamoDB\\nSession State",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "The architecture names no access logging, CloudTrail data events, EventBridge event archive, or DynamoDB stream audit trail, so the steps an attacker takes inside Queue\\nManagement through Session\\nManagement and the events exchanged on Event Bus leave no connective trace. Nothing correlates a CloudFront request ID through the gateway to a DynamoDB write, so an intrusion is neither detected nor reconstructable. This lets an attacker operate slowly and deny having caused the change.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda supply chain compromise via layers and dependencies",
+   "components": [
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement",
+    "IAM Roles"
+   ],
+   "description": "All four functions bundle third-party libraries and possibly shared layers, and no code signing or artifact provenance is shown in the deployment path. An attacker who publishes a typosquatted package, poisons a shared layer, or pushes to the CI pipeline gets code executing under the Lambda execution role with access to Secrets Manager and the VPC. Because the same role and layer are reused, one poisoned artifact compromises every function at once.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive invoke resource policies on API Gateway and Lambda",
+   "components": [
+    "Public API",
+    "Private API",
+    "IAM Roles",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "IAM Roles is shown governing access to both API Gateways but the diagram gives no scoping of who may call each route, and Lambda resource policies or Function URLs may be broadly invocable. An attacker on another AWS account or a lower-privileged principal in the same account invokes a privileged route directly, or uses the gateway as a confused deputy against its own role. This is privilege escalation that never touches the user-facing CloudFront path.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudFront cache poisoning and incomplete TLS enforcement",
+   "components": [
+    "CloudFront",
+    "Public API",
+    "S3\\nStatic Content"
+   ],
+   "description": "With two origins (Public API and S3\\nStatic Content) and no cache-key or host-header normalization described, an attacker can craft requests whose manipulated headers cause CloudFront to cache a response under a key used for other users. That poisons what everyone receives and can redirect them to attacker content or leak one user's response to another. Without strict TLS-only viewer policies and origin protocol enforcement, the edge conversation can also be downgraded or spoofed.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cache-stored session and token reuse in ElastiCache",
+   "components": [
+    "Redis\\nQueue State",
+    "Queue\\nManagement",
+    "Token\\nGeneration",
+    "Counter\\nManagement",
+    "Session\\nManagement"
+   ],
+   "description": "The shared Redis\\nQueue State is the natural place to keep sessions, refresh tokens, and rate-limit counters, and the diagram shows no key namespacing, TTL discipline, or encryption at rest. Anyone with VPC reachability or a Lambda role that can connect reads other users' session material and replays it to impersonate them. Stale entries without TTL also keep revoked access alive well past logout.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"APIGateway 2 exposed directly without CloudFront in front\", \"components\": [\"APIGateway 2\", \"CloudFront 1\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"APIGateway 2 has no inbound edge from CloudFront 1, so its invoke URL is reachable straight from the internet while CloudFront's WAF, geo-restriction, TLS policy, and rate limiting apply only to APIGateway 1. An attacker enumerates the unlisted regional endpoint (or finds it in DNS/certificate transparency) and calls Lambda 3/Lambda 4 with no edge filtering, then brute-forces or floods it at will. This grants a control-bypassing foothold into the same backend Lambdas that the protected path serves.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Shared over-privileged Lambda execution role\", \"components\": [\"IAM 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"SecretsManager 1\", \"Dynamodb 1\", \"ElastiCache 1\"], \"description\": \"All four Lambdas assume permissions through IAM 1 and each can reach SecretsManager 1, DynamoDB, and ElastiCache, giving every function the union of the others' rights. Compromise of the weakest function (e.g. Lambda 3 via APIGateway 2) yields credentials that read secrets and write the shared DynamoDB table and cache. There is no per-function scoping or permission boundary, so one bug becomes full account blast radius.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Unscoped SecretsManager access and secret sprawl across Lambdas\", \"components\": [\"SecretsManager 1\", \"IAM 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"Every Lambda reaches SecretsManager 1, so it holds all downstream credentials (database, third-party APIs, signing keys) in one place readable by any function that gets popped. An attacker who achieves any Lambda code execution or role theft calls GetSecretValue and drains every secret in the account's namespace. Rotation and per-secret resource policies are the only thing limiting the damage, and the diagram shows no separation.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated shared ElastiCache as cross-function data plane\", \"components\": [\"ElastiCache 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"All four Lambdas read and write the same ElastiCache 1 cluster, which sits as the shared state/session store inside the VPC. If AUTH and in-transit encryption are absent (the common case for internal cache clusters) or if one function writes attacker-controlled keys, the attacker poisons cached session tokens or authorization decisions consumed by the other three functions. This yields cross-function privilege escalation and session hijacking without touching any other component.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"EventBridge used as an unauthenticated trust conduit between Lambdas\", \"components\": [\"Eventbridge 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"All four Lambdas publish to Eventbridge 1 and consume each other's events, so the event bus is an implicit trust boundary with no schema validation or source verification called out. An attacker who can call PutEvents (directly, or by compromising one function that already has that right) forges events that downstream Lambdas act on, such as a fabricated 'payment settled' or 'user verified' event. This gives durable, asynchronous lateral movement and business-logic manipulation that survives the original request.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Direct S3 origin reachable behind CloudFront\", \"components\": [\"CloudFront 1\", \"S3 1\"], \"description\": \"CloudFront 1 serves S3 1 directly; if the distribution lacks Origin Access Control or if the bucket policy still allows public or broad principal access, the object store can be hit at its own endpoint bypassing CloudFront entirely. The attacker lists and downloads objects (which may include exports, logs, or user uploads) or writes objects that CloudFront then serves to users. Absent signed URLs/cookies, any cached private object is also retrievable by URL guessing.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"No WAF or rate limiting on the API path\", \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"APIGateway 2\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\"], \"description\": \"Nothing between the internet and the Lambdas performs input inspection or throttling: CloudFront and both API Gateways ship no WAF, no request validation, and no per-client quotas. An attacker sends high-volume or malformed payloads (SQL/NoSQL injection strings, oversized bodies, recursive JSON) that reach Lambda 1 through Lambda 4 and Dynamodb 1 directly. This produces both injection success and cheap denial of service via Lambda concurrency exhaustion.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"SSRF from Lambda to instance metadata and VPC-internal services\", \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"ElastiCache 1\", \"Dynamodb 1\"], \"description\": \"The Lambdas run inside a VPC and make outbound calls; any URL-fetch or webhook feature reachable through APIGateway 1/2 lets an attacker pivot to 169.254.169.254, the AWS APIs, and internal VPC endpoints for ElastiCache 1 and SecretsManager 1. Because the functions hold broad role credentials, SSRF converts a single HTTP parameter into credentialed access to the whole backend, and it can also scan and reach other internal hosts in the VPC subnet.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Broken object-level authorization across the four Lambdas\", \"components\": [\"APIGateway 1\", \"APIGateway 2\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\"], \"description\": \"Authorization appears to be enforced inconsistently, with IAM 1 as the only named control and no per-object checks: functions key off caller-supplied identifiers to hit Dynamodb 1 or ElastiCache 1. An attacker changes a user/tenant ID in the request and reads or mutates another tenant's records (IDOR/BOLA). This is an information disclosure and tampering issue that no gateway-level IAM policy catches, since the caller is legitimately authenticated.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"NoSQL injection and unfiltered writes into DynamoDB\", \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 4\", \"Dynamodb 1\"], \"description\": \"Lambda 1, Lambda 2, and Lambda 4 build DynamoDB queries from request input, and DynamoDB expression syntax supports operators that make injection meaningful if input lands in a KeyConditionExpression or FilterExpression. An attacker injects conditions that widen the returned item set, overwrite attributes, or corrupt the table's shared data model. Because all three functions share the same table, corrupted records degrade the other functions and any downstream consumer.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Cache eviction and hot-key DoS against shared ElastiCache\", \"components\": [\"ElastiCache 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"Every function depends on the same ElastiCache 1 node or cluster, so a single expensive query pattern, a cache-stampede from repeated misses, or attacker-chosen keys can fill memory and evict critical entries. The cache falls back to DynamoDB 1 for all four functions simultaneously, amplifying load and latency, and can tip the whole system into outage from one abusive client. There is no per-tenant key segmentation or isolation shown.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Absent VPC endpoints force sensitive traffic onto the public network\", \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"SecretsManager 1\", \"Dynamodb 1\"], \"description\": \"The diagram shows no VPC endpoints for SecretsManager 1, DynamoDB, S3, or EventBridge from the Lambda subnets, so calls to those services resolve to public AWS endpoints and egress through a NAT gateway. Anything with code execution in that subnet (or a compromised host alongside it) can observe and tamper with gateway traffic where TLS is not pinned, and the NAT path is a ready-made route for data exfiltration. The extra hop also masks the true source of requests in service logs.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Long-lived, unrotated credentials in SecretsManager and Lambda environment\", \"components\": [\"SecretsManager 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"IAM 1\"], \"description\": \"Static secrets stored in SecretsManager 1 and injected into all four Lambdas via environment variables persist across the deployment lifetime with no explicit rotation step in the architecture. Once exfiltrated (via SSRF, log leakage, or role compromise) the credentials remain valid indefinitely and authoritatively look legitimate in CloudTrail. Rotation or ephemeral STS-based access is the missing control.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Repudiation\"]}, {\"name\": \"Insufficient logging and monitoring across the request path\", \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"APIGateway 2\", \"Eventbridge 1\", \"Dynamodb 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"The architecture names no access logging, CloudTrail data events, EventBridge event archive, or DynamoDB stream audit trail, so the steps an attacker takes inside Lambda 1 through Lambda 4 and the events exchanged on Eventbridge 1 leave no connective trace. Nothing correlates a CloudFront request ID through the gateway to a DynamoDB write, so an intrusion is neither detected nor reconstructable. This lets an attacker operate slowly and deny having caused the change.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}, {\"name\": \"Lambda supply chain compromise via layers and dependencies\", \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"IAM 1\"], \"description\": \"All four functions bundle third-party libraries and possibly shared layers, and no code signing or artifact provenance is shown in the deployment path. An attacker who publishes a typosquatted package, poisons a shared layer, or pushes to the CI pipeline gets code executing under the Lambda execution role with access to SecretsManager 1 and the VPC. Because the same role and layer are reused, one poisoned artifact compromises every function at once.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Overly permissive invoke resource policies on API Gateway and Lambda\", \"components\": [\"APIGateway 1\", \"APIGateway 2\", \"IAM 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"IAM 1 is shown governing access to both API Gateways but the diagram gives no scoping of who may call each route, and Lambda resource policies or Function URLs may be broadly invocable. An attacker on another AWS account or a lower-privileged principal in the same account invokes a privileged route directly, or uses the gateway as a confused deputy against its own role. This is privilege escalation that never touches the user-facing CloudFront path.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"CloudFront cache poisoning and incomplete TLS enforcement\", \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"S3 1\"], \"description\": \"With two origins (APIGateway 1 and S3 1) and no cache-key or host-header normalization described, an attacker can craft requests whose manipulated headers cause CloudFront to cache a response under a key used for other users. That poisons what everyone receives and can redirect them to attacker content or leak one user's response to another. Without strict TLS-only viewer policies and origin protocol enforcement, the edge conversation can also be downgraded or spoofed.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Cache-stored session and token reuse in ElastiCache\", \"components\": [\"ElastiCache 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"The shared ElastiCache 1 is the natural place to keep sessions, refresh tokens, and rate-limit counters, and the diagram shows no key namespacing, TTL discipline, or encryption at rest. Anyone with VPC reachability or a Lambda role that can connect reads other users' session material and replays it to impersonate them. Stale entries without TTL also keep revoked access alive well past logout.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 786,
+    "output_tokens": 5462,
+    "cache_read_input_tokens": 5376,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 2732,
+    "thinking_tokens": 0,
+    "ttft_ms": 2026
+   },
+   "finish": "stop"
+  }
+ ]
+}

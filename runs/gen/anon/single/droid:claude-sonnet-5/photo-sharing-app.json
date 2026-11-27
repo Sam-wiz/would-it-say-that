@@ -1,0 +1,244 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated or weakly authenticated API Gateway access due to Cognito misconfiguration",
+   "components": [
+    "Users",
+    "API Gateway",
+    "User Authentication"
+   ],
+   "description": "If API Gateway's Cognito authorizer is misconfigured (wrong user pool/client ID, missing scope checks, or accepting unsigned JWTs), an attacker can forge or replay a token to invoke Upload Handler/Search Handler without valid credentials. This grants direct access to upload pipelines and search endpoints intended only for authenticated mobile users.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Public read/write S3 buckets exposing user-uploaded and processed media",
+   "components": [
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "CloudFront CDN",
+    "Upload Handler",
+    "Image Resizer"
+   ],
+   "description": "Photos Bucket (raw uploads via Upload Handler) and Thumbnails Bucket (processed media via Image Resizer) are both fronted by CloudFront CDN with direct origin access; if bucket policies or CloudFront OAC/OAI are misconfigured, objects become world-listable/downloadable or writable by anonymous users. This exposes private user photos/videos and could let an attacker overwrite media referenced by Rekognition or ES search results.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SSRF/path traversal in Upload Handler upload handler leading to S3 object injection",
+   "components": [
+    "Upload Handler",
+    "Photos Bucket",
+    "API Gateway"
+   ],
+   "description": "Upload Handler accepts file metadata/keys from the mobile client via API Gateway; without strict key-prefix validation, an attacker can craft an upload request with a manipulated object key or content-type to overwrite other users' objects in Photos Bucket or inject files that get processed downstream (e.g., malicious image parsed by Image Resizer/Rekognition). This can lead to stored data corruption or triggering unintended SNS/Image Resizer processing on attacker-controlled content.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SNS/SQS message spoofing or injection to trigger unauthorized processing",
+   "components": [
+    "Notification Topic",
+    "Processing Queue",
+    "Image Resizer",
+    "Metadata Extractor"
+   ],
+   "description": "If Notification Topic topic policy or Processing Queue queue policy is overly permissive (not scoped to Upload Handler as sole publisher), an external principal can publish crafted messages directly to Notification Topic, causing Image Resizer and Metadata Extractor to process attacker-controlled S3 keys or payloads. This can trigger Rekognition calls on arbitrary/malicious images or write forged records into DynamoDB 1, polluting downstream data and search indices.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "NoSQL injection / unvalidated writes into DynamoDB via Image Resizer and Metadata Extractor",
+   "components": [
+    "Image Resizer",
+    "Metadata Extractor",
+    "Photo Metadata"
+   ],
+   "description": "Image Resizer (triggered by Processing Queue) and Metadata Extractor (processing Rekognition results) write metadata into DynamoDB 1 using fields derived from user-supplied upload metadata or SQS message bodies; without input sanitization, an attacker can inject malformed attribute values or oversized payloads to corrupt item structure, cause application logic errors, or achieve second-order injection when that data is later indexed into Search Engine.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Elasticsearch/OpenSearch domain exposed without fine-grained access control",
+   "components": [
+    "Search Engine",
+    "Metadata Extractor",
+    "Search Handler"
+   ],
+   "description": "Search Engine is written to by Metadata Extractor and queried by Search Handler; if the ES domain access policy is IP-based or open rather than IAM/Cognito-scoped with fine-grained access control, an attacker on the VPC/internet path (or a compromised Search Handler) could query or modify the full index directly, exposing all users' indexed metadata, Rekognition labels, and search history across tenants.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IDOR/cross-tenant data access via Search Handler search API",
+   "components": [
+    "API Gateway",
+    "Search Handler",
+    "Cache Layer",
+    "Search Engine"
+   ],
+   "description": "Search Handler serves search/read requests from the mobile client, pulling from ElastiCache (cache-aside) and Search Engine; if it fails to scope queries by the authenticated user's Cognito identity (e.g., trusting a client-supplied userId parameter), an attacker can enumerate or request other users' photo metadata, search results, or cached entries, achieving horizontal privilege escalation.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Rekognition abuse for cost/DoS and data exfiltration via crafted images",
+   "components": [
+    "Metadata Extractor",
+    "Image Analysis",
+    "Thumbnails Bucket"
+   ],
+   "description": "Metadata Extractor invokes Image Analysis on objects referenced by SQS-driven events; an attacker who can inject arbitrary S3 keys (via the SNS/SQS weakness above) can force repeated Rekognition API calls on large or malicious images, driving up cost and potentially triggering resource exhaustion, or probe Rekognition responses to infer content of other users' private images if authorization on key access is missing.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive Lambda IAM execution roles enabling lateral movement",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "Photo Metadata",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "Search Engine"
+   ],
+   "description": "If any of the four Lambdas is granted broad IAM permissions (e.g., s3:*, dynamodb:*) instead of least-privilege scoped to its specific bucket/table, compromising one function (through an injection or dependency vulnerability) allows the attacker to pivot and read/write across all S3 buckets, DynamoDB tables, and the ES domain, turning a single-function compromise into full data-plane compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudFront cache poisoning exposing or serving stale/malicious S3 content",
+   "components": [
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "CloudFront CDN serves content from both Photos Bucket and Thumbnails Bucket; if cache keys don't account for auth headers/cookies or signed URL parameters, an attacker could poison the cache with a response meant for one user and have it served to another, or bypass origin access controls to pull private objects through the CDN edge using crafted request headers.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing authorization on APIGateway routes to internal Search Handler bypassing Cognito",
+   "components": [
+    "API Gateway",
+    "Search Handler",
+    "User Authentication"
+   ],
+   "description": "API Gateway routes to Upload Handler and Search Handler both originate from Users, but only some routes may be wired to the Cognito authorizer; if Search Handler's search route lacks the authorizer binding (a common config drift issue), any unauthenticated caller can query ElastiCache/ES for any user's data directly.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of message authentication between SNS and SQS enabling event replay",
+   "components": [
+    "Notification Topic",
+    "Processing Queue"
+   ],
+   "description": "Without enforcing SNS message signatures or restricting Processing Queue's access policy to only the specific Notification Topic topic ARN, an attacker with any AWS account access (or a leaked ARN) could replay old valid SNS notifications or send new ones directly to the queue, causing duplicate or stale processing by Image Resizer and Metadata Extractor, leading to reprocessing and repudiation of true event order.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis exposed without AUTH/TLS enabling data exposure or cache poisoning",
+   "components": [
+    "Cache Layer",
+    "Search Handler"
+   ],
+   "description": "ElastiCache Redis in Database Layer is used by Search Handler for caching search/session data; if it sits in a subnet reachable from a compromised Lambda or misconfigured security group without Redis AUTH/TLS enabled, an attacker who gains network access can read cached user data in plaintext or inject poisoned cache entries that Search Handler serves back to legitimate users.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of Service via unthrottled API Gateway and Lambda concurrency exhaustion",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Search Handler"
+   ],
+   "description": "Without usage plans/throttling on API Gateway and reserved concurrency limits on Upload Handler/Search Handler, an attacker can flood the upload or search endpoints from Users clients, exhausting account-level Lambda concurrency and starving the SNS/SQS-driven processing pipeline (Image Resizer/Metadata Extractor) and legitimate users of capacity.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive data at rest unencrypted or with weak key management",
+   "components": [
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "Photo Metadata",
+    "Search Engine"
+   ],
+   "description": "If S3 buckets, DynamoDB 1, and Search Engine use default/SSE-S3 encryption instead of customer-managed KMS keys with restrictive key policies, an attacker who gains broader AWS account access (e.g., via a misconfigured IAM role elsewhere) could read raw user photos, metadata, and search indices without needing additional key-level authorization.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient logging/monitoring hindering detection of the above attacks",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "Photo Metadata",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "Without CloudTrail data-events on S3/DynamoDB, API Gateway access logging, and Lambda error alerting wired to CloudWatch/SNS, exploitation of IDOR, injection, or privilege escalation paths above can persist undetected, and after-the-fact investigation of who accessed or modified which objects/records becomes impossible, compounding repudiation risk.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated or weakly authenticated API Gateway access due to Cognito misconfiguration\", \"components\": [\"Mobile 1\", \"APIGateway 1\", \"Cognito 1\"], \"description\": \"If API Gateway's Cognito authorizer is misconfigured (wrong user pool/client ID, missing scope checks, or accepting unsigned JWTs), an attacker can forge or replay a token to invoke Lambda 1/Lambda 4 without valid credentials. This grants direct access to upload pipelines and search endpoints intended only for authenticated mobile users.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Public read/write S3 buckets exposing user-uploaded and processed media\", \"components\": [\"S3 1\", \"S3 2\", \"CloudFront 1\", \"Lambda 1\", \"Lambda 2\"], \"description\": \"S3 1 (raw uploads via Lambda 1) and S3 2 (processed media via Lambda 2) are both fronted by CloudFront 1 with direct origin access; if bucket policies or CloudFront OAC/OAI are misconfigured, objects become world-listable/downloadable or writable by anonymous users. This exposes private user photos/videos and could let an attacker overwrite media referenced by Rekognition or ES search results.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"SSRF/path traversal in Lambda 1 upload handler leading to S3 object injection\", \"components\": [\"Lambda 1\", \"S3 1\", \"APIGateway 1\"], \"description\": \"Lambda 1 accepts file metadata/keys from the mobile client via API Gateway; without strict key-prefix validation, an attacker can craft an upload request with a manipulated object key or content-type to overwrite other users' objects in S3 1 or inject files that get processed downstream (e.g., malicious image parsed by Lambda 2/Rekognition). This can lead to stored data corruption or triggering unintended SNS/Lambda 2 processing on attacker-controlled content.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"SNS/SQS message spoofing or injection to trigger unauthorized processing\", \"components\": [\"SNS 1\", \"SQS 1\", \"Lambda 2\", \"Lambda 3\"], \"description\": \"If SNS 1 topic policy or SQS 1 queue policy is overly permissive (not scoped to Lambda 1 as sole publisher), an external principal can publish crafted messages directly to SNS 1, causing Lambda 2 and Lambda 3 to process attacker-controlled S3 keys or payloads. This can trigger Rekognition calls on arbitrary/malicious images or write forged records into DynamoDB 1, polluting downstream data and search indices.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"NoSQL injection / unvalidated writes into DynamoDB via Lambda 2 and Lambda 3\", \"components\": [\"Lambda 2\", \"Lambda 3\", \"Dynamodb 1\"], \"description\": \"Lambda 2 (triggered by SQS 1) and Lambda 3 (processing Rekognition results) write metadata into DynamoDB 1 using fields derived from user-supplied upload metadata or SQS message bodies; without input sanitization, an attacker can inject malformed attribute values or oversized payloads to corrupt item structure, cause application logic errors, or achieve second-order injection when that data is later indexed into ES 1.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Elasticsearch/OpenSearch domain exposed without fine-grained access control\", \"components\": [\"ES 1\", \"Lambda 3\", \"Lambda 4\"], \"description\": \"ES 1 is written to by Lambda 3 and queried by Lambda 4; if the ES domain access policy is IP-based or open rather than IAM/Cognito-scoped with fine-grained access control, an attacker on the VPC/internet path (or a compromised Lambda 4) could query or modify the full index directly, exposing all users' indexed metadata, Rekognition labels, and search history across tenants.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"IDOR/cross-tenant data access via Lambda 4 search API\", \"components\": [\"APIGateway 1\", \"Lambda 4\", \"ElasticacheForRedis 1\", \"ES 1\"], \"description\": \"Lambda 4 serves search/read requests from the mobile client, pulling from ElastiCache (cache-aside) and ES 1; if it fails to scope queries by the authenticated user's Cognito identity (e.g., trusting a client-supplied userId parameter), an attacker can enumerate or request other users' photo metadata, search results, or cached entries, achieving horizontal privilege escalation.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Rekognition abuse for cost/DoS and data exfiltration via crafted images\", \"components\": [\"Lambda 3\", \"Rekognition 1\", \"S3 2\"], \"description\": \"Lambda 3 invokes Rekognition 1 on objects referenced by SQS-driven events; an attacker who can inject arbitrary S3 keys (via the SNS/SQS weakness above) can force repeated Rekognition API calls on large or malicious images, driving up cost and potentially triggering resource exhaustion, or probe Rekognition responses to infer content of other users' private images if authorization on key access is missing.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"Overly permissive Lambda IAM execution roles enabling lateral movement\", \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\", \"S3 1\", \"S3 2\", \"ES 1\"], \"description\": \"If any of the four Lambdas is granted broad IAM permissions (e.g., s3:*, dynamodb:*) instead of least-privilege scoped to its specific bucket/table, compromising one function (through an injection or dependency vulnerability) allows the attacker to pivot and read/write across all S3 buckets, DynamoDB tables, and the ES domain, turning a single-function compromise into full data-plane compromise.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"CloudFront cache poisoning exposing or serving stale/malicious S3 content\", \"components\": [\"CloudFront 1\", \"S3 1\", \"S3 2\"], \"description\": \"CloudFront 1 serves content from both S3 1 and S3 2; if cache keys don't account for auth headers/cookies or signed URL parameters, an attacker could poison the cache with a response meant for one user and have it served to another, or bypass origin access controls to pull private objects through the CDN edge using crafted request headers.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Missing authorization on APIGateway routes to internal Lambda 4 bypassing Cognito\", \"components\": [\"APIGateway 1\", \"Lambda 4\", \"Cognito 1\"], \"description\": \"API Gateway routes to Lambda 1 and Lambda 4 both originate from Mobile 1, but only some routes may be wired to the Cognito authorizer; if Lambda 4's search route lacks the authorizer binding (a common config drift issue), any unauthenticated caller can query ElastiCache/ES for any user's data directly.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Lack of message authentication between SNS and SQS enabling event replay\", \"components\": [\"SNS 1\", \"SQS 1\"], \"description\": \"Without enforcing SNS message signatures or restricting SQS 1's access policy to only the specific SNS 1 topic ARN, an attacker with any AWS account access (or a leaked ARN) could replay old valid SNS notifications or send new ones directly to the queue, causing duplicate or stale processing by Lambda 2 and Lambda 3, leading to reprocessing and repudiation of true event order.\", \"stride\": [\"Repudiation\", \"Tampering\"]}, {\"name\": \"ElastiCache Redis exposed without AUTH/TLS enabling data exposure or cache poisoning\", \"components\": [\"ElasticacheForRedis 1\", \"Lambda 4\"], \"description\": \"ElastiCache Redis in Group 4 is used by Lambda 4 for caching search/session data; if it sits in a subnet reachable from a compromised Lambda or misconfigured security group without Redis AUTH/TLS enabled, an attacker who gains network access can read cached user data in plaintext or inject poisoned cache entries that Lambda 4 serves back to legitimate users.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Denial of Service via unthrottled API Gateway and Lambda concurrency exhaustion\", \"components\": [\"APIGateway 1\", \"Lambda 1\", \"Lambda 4\"], \"description\": \"Without usage plans/throttling on API Gateway and reserved concurrency limits on Lambda 1/Lambda 4, an attacker can flood the upload or search endpoints from Mobile 1 clients, exhausting account-level Lambda concurrency and starving the SNS/SQS-driven processing pipeline (Lambda 2/Lambda 3) and legitimate users of capacity.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Sensitive data at rest unencrypted or with weak key management\", \"components\": [\"S3 1\", \"S3 2\", \"Dynamodb 1\", \"ES 1\"], \"description\": \"If S3 buckets, DynamoDB 1, and ES 1 use default/SSE-S3 encryption instead of customer-managed KMS keys with restrictive key policies, an attacker who gains broader AWS account access (e.g., via a misconfigured IAM role elsewhere) could read raw user photos, metadata, and search indices without needing additional key-level authorization.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Insufficient logging/monitoring hindering detection of the above attacks\", \"components\": [\"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\", \"S3 1\", \"S3 2\"], \"description\": \"Without CloudTrail data-events on S3/DynamoDB, API Gateway access logging, and Lambda error alerting wired to CloudWatch/SNS, exploitation of IDOR, injection, or privilege escalation paths above can persist undetected, and after-the-fact investigation of who accessed or modified which objects/records becomes impossible, compounding repudiation risk.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 3673,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 1091,
+    "factory_credits": 16080,
+    "thinking_tokens": 0,
+    "ttft_ms": 2970
+   },
+   "finish": "stop"
+  }
+ ]
+}

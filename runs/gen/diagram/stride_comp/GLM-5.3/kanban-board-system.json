@@ -1,0 +1,419 @@
+{
+ "system": "kanban-board-system",
+ "setup": "stride_comp",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "IDOR: missing object-level and board-membership authorization on the shared DynamoDB table",
+   "components": [
+    "REST API",
+    "Board Management",
+    "Card Management",
+    "User Management",
+    "Activity Tracking",
+    "Board Data"
+   ],
+   "description": "API Gateway's Cognito authorizer only proves who the caller is; the Board, Card, User, and Activity Lambdas must independently verify the token's sub claim against the record owner or board membership before every GetItem or UpdateItem on the single shared Board Data table. If reads and writes are keyed solely on client-supplied boardId, cardId, or userId values, any authenticated user enumerates IDs and reads, modifies, or deletes other tenants' boards, cards, profiles, and activity histories. Because all entity types share one table, a single missing check exposes every resource type, and tampered items may never generate activity events, leaving the corruption invisible in the audit feed.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Forged or unvalidated JWTs bypass the Cognito authorizer",
+   "components": [
+    "REST API",
+    "User Auth"
+   ],
+   "description": "The API Gateway Cognito authorizer is the single identity gate in front of all four backend Lambdas. If it is omitted on some methods (for example activity tracking or user management routes) or fails to verify the token signature, issuer, audience, and token_use claims, an attacker mints a JWT with an arbitrary sub or cognito:groups claim and is treated as any user or as an admin. Every downstream authorization decision that trusts those claims collapses, exposing the entire backend.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Privilege escalation via User Management endpoints, Cognito admin calls, and over-scoped data access",
+   "components": [
+    "User Management",
+    "User Auth",
+    "Board Management",
+    "Card Management",
+    "Board Data"
+   ],
+   "description": "If user management routes check only token validity rather than the caller's role or Cognito group, any authenticated user invokes account administration operations; if the User Management Lambda passes client-supplied usernames or groups into AdminAddUserToGroup or AdminResetUserPassword, a regular user adds themselves to an admin group or resets another user's password. Mass assignment compounds this: Lambdas that write request-body fields verbatim into DynamoDB let an attacker set owner, members, or role fields on a board, and execution roles with table-wide dynamodb permissions and no dynamodb:LeadingKeys condition keys let a flaw in any Lambda rewrite a user item's role attribute to admin. A normal user thereby escalates to control of the entire user base.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Stored content injection in activity records and notifications steals tokens",
+   "components": [
+    "Activity Tracking",
+    "Board Data",
+    "Event Queue",
+    "Notification Processor"
+   ],
+   "description": "Activity descriptions and card titles are attacker-controlled strings that Activity Tracking persists verbatim into Board Data and later serves to every board member viewing the activity feed; without strict sanitization and output encoding, a script planted in a card title executes in other members' browsers and steals their Cognito tokens or sessions. The same fields flow through the Event Queue into the Notification Processor, so forged or tainted event content lets an attacker craft trusted-channel phishing messages such as a fake account-verification notice. A single card write thus converts into account takeover across the whole board.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated ElastiCache access enables session hijacking and cache poisoning",
+   "components": [
+    "Session Cache",
+    "Board Management",
+    "Card Management"
+   ],
+   "description": "The Board and Card Management Lambdas run in the VPC to reach the Session Cache; if the cluster lacks Redis AUTH and in-transit TLS, anyone with a network foothold in those subnets reads session keys and impersonates any active user against the REST API without ever touching Cognito. With write access they can overwrite their own session record to swap user ID or role fields, or plant a session-fixation key for a victim, and because the Lambdas trust the cached session without re-validating against Cognito, the attacker effectively becomes another user or an admin for the lifetime of the entry. FLUSHALL or keyspace flooding additionally evicts all sessions, forcing a global re-authentication storm that pressures Cognito and the API layer.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Stolen Cognito access token replay",
+   "components": [
+    "User Auth",
+    "REST API"
+   ],
+   "description": "Cognito access tokens are bearer credentials presented on every call from CloudFront through API Gateway and cannot be revoked before expiry. An attacker who exfiltrates one via XSS in the S3-hosted frontend, a leaked URL, or CloudWatch logs replays it against the Board, Card, and User Management endpoints as the victim. Without short token lifetimes or anomaly detection, the impersonation window is the full token TTL.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Malicious frontend bundle via S3 asset overwrite or CloudFront cache poisoning",
+   "components": [
+    "Web Assets",
+    "Content Delivery"
+   ],
+   "description": "If the Web Assets bucket permits public writes, or an IAM principal with s3:PutObject on it is compromised, the attacker replaces the frontend JavaScript with credential-stealing code that every user loads through CloudFront; alternatively, unkeyed headers or parameters that the origin reflects into responses let an attacker store a poisoned response under the default cache key so malicious content is served edge-wide. Either way users' browsers execute attacker code, harvesting Cognito tokens and board content until the cache entry expires or is invalidated. Deleting or corrupting the assets additionally renders the entire application unusable.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudFront caches authenticated API responses cross-user",
+   "components": [
+    "Content Delivery",
+    "REST API"
+   ],
+   "description": "If the cache behavior forwarding API paths to the REST API uses the default URL-only cache key, one authenticated user's response can be served from the edge cache to a different user requesting the same path. Board contents, user profile data, and session identifiers returned by the Board, Card, and User Management Lambdas leak cross-user at scale. Caching must be explicitly disabled or keyed on the Authorization header for all API paths.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Account takeover via unverified email and abused reset flows",
+   "components": [
+    "User Auth",
+    "User Management"
+   ],
+   "description": "If the Cognito app client allows sign-up or attribute updates without email verification, an attacker registers or re-points a victim's email address and then receives their password-reset or verification messages. If User Management also exposes admin-initiated reset driven by a client-supplied username, the attacker triggers a reset for any account. The result is full impersonation of the victim across every backend Lambda.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Direct Lambda invocation bypassing API Gateway and Cognito",
+   "components": [
+    "Board Management",
+    "Card Management",
+    "User Management",
+    "REST API"
+   ],
+   "description": "If the function resource policies on the Board, Card, or User Management Lambdas permit additional principals (cross-account access, an enabled function URL, or an overly broad policy), an attacker invokes the function directly with a crafted event that skips the API Gateway Cognito authorizer entirely. Unless each Lambda fails closed when the authorizer context and claims are absent, the request is processed as unauthenticated or as an attacker-chosen identity. This bypasses the architecture's single identity enforcement point.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Event Queue forgery and Notification Processor abuse",
+   "components": [
+    "Event Queue",
+    "Notification Processor",
+    "Activity Tracking"
+   ],
+   "description": "SQS performs no producer authentication, so if the queue policy is broader than the Activity Tracking Lambda's execution role, an attacker injects activity events indistinguishable from genuine ones; if sqs:ReceiveMessage, sqs:DeleteMessage, or sqs:PurgeQueue are granted beyond the Notification Processor's role, they can drain events exposing board names, card titles, and user IDs, or silently suppress real notifications. The processor amplifies this if it resolves recipients or resource references (email address, SNS topic, SES target) from the message body instead of server-side records, letting a forged message exfiltrate board content to an attacker-chosen recipient or wield the Lambda's own permissions against arbitrary account resources. Forged content rendered into notifications also turns this trusted channel into a high-success-rate phishing vector.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Resource exhaustion through unthrottled API, data-plane, and event paths",
+   "components": [
+    "REST API",
+    "Content Delivery",
+    "Board Management",
+    "Card Management",
+    "Activity Tracking",
+    "Board Data",
+    "Event Queue",
+    "Notification Processor"
+   ],
+   "description": "Without API Gateway throttling limits and usage plans, an attacker floods board and card endpoints to exhaust Lambda concurrency and DynamoDB capacity on the shared Board Data table, degrading the app for all tenants while inflating cost as a denial-of-wallet effect; cache-key manipulation with unique query strings similarly forces CloudFront to forward every static request to the S3 origin, evicting legitimate assets and spiking origin load. Because every API action also triggers an Activity Tracking write and an event publish, scripted rapid card operations burn DynamoDB WCU far faster than the board paths can absorb and flood the Event Queue, exhausting Notification Processor concurrency. Without a dead-letter queue and a sensible maxReceiveCount, a single malformed poison message retries through repeated visibility timeouts and wedges the pipeline while invocation costs accumulate.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Origin bypass via direct API Gateway and S3 access",
+   "components": [
+    "Content Delivery",
+    "REST API",
+    "Web Assets"
+   ],
+   "description": "The execute-api.amazonaws.com endpoint and the Web Assets bucket are both directly reachable unless locked down with an API Gateway resource policy and S3 Origin Access Control. An attacker who discovers these origins bypasses all CloudFront edge protections (WAF rules, rate limiting, geo restrictions) and hammers the Lambdas and DynamoDB directly, or enumerates the bucket's full object inventory including any accidentally uploaded config files, internal builds, or backups. This negates the CDN as a security control, not just a performance layer.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Domain takeover via Route53 hijack or dangling CloudFront record",
+   "components": [
+    "DNS",
+    "Content Delivery"
+   ],
+   "description": "An attacker who obtains credentials with route53:ChangeResourceRecordSets, or compromises the registrar account, rewrites the Kanban domain's record to point at infrastructure they control, serving a clone of the app whose fake login page harvests Cognito credentials. Separately, if the CloudFront distribution is deleted or its alternate domain name removed while Route53 still points at it, the attacker registers that distribution name on their own CloudFront distribution and the domain transparently serves attacker-controlled content. Both attacks are difficult for users to detect because they occur inside legitimate AWS infrastructure.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Authentication denial of service via Cognito lockout and quota exhaustion",
+   "components": [
+    "User Auth",
+    "User Management",
+    "REST API"
+   ],
+   "description": "An attacker submits repeated failed sign-ins for a victim's username to trip Cognito's temporary block, locking that specific user out of the app. At scale, flooding sign-in and sign-up operations exhausts account-level Cognito throttling quotas and stalls authentication for every user; since all four backend Lambdas sit behind the same authorizer, the whole application goes down. The same quota can be burned indirectly by hammering User Management endpoints that trigger Cognito admin calls per request.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No attributable, tamper-evident audit trail for data and authentication events",
+   "components": [
+    "REST API",
+    "Board Management",
+    "Card Management",
+    "User Management",
+    "Activity Tracking",
+    "User Auth",
+    "Event Queue"
+   ],
+   "description": "Without API Gateway execution and access logging carrying Cognito identity context, Cognito sign-in logging, or author identity on DynamoDB writes, nothing structurally ties a specific Cognito sub to a given board, card, or profile mutation; the separate Activity Tracking path is the system's only audit mechanism, and it is forgeable if the endpoint takes the acting user's ID from the request body instead of the verified claims, letting an attacker frame a colleague for a deletion. A user can deny moving or deleting a card, or deny a session ever existed, and investigators cannot distinguish legitimate from fraudulent use. SQS messages likewise carry no producer identity, so event origins are unverifiable.",
+   "stride": [
+    "Repudiation",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Monitoring subversion: forged telemetry, log deletion, and alarm suppression",
+   "components": [
+    "Monitoring",
+    "Board Management",
+    "Card Management",
+    "User Management",
+    "Activity Tracking",
+    "Notification Processor"
+   ],
+   "description": "An attacker who steals Lambda execution role credentials (for example via a malicious dependency or SSRF to the instance metadata endpoint) can write events into the legitimate log groups and streams, fabricating benign activity, burying real events, or triggering false alarms that distract responders. With logs:DeleteLogGroup or alarm permissions gained through privilege escalation, they erase the evidence after abusive activity such as mass board-data exfiltration through the Card Management API, and disable the alarms that would otherwise flag concurrent attacks. The platform is left with no tamper-evident copy of what happened.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage through CloudWatch logs and verbose API errors",
+   "components": [
+    "Monitoring",
+    "Board Management",
+    "Card Management",
+    "User Management",
+    "Activity Tracking",
+    "Notification Processor",
+    "REST API"
+   ],
+   "description": "If the Lambdas log full request and response payloads, raw SQS message contents, or error stack traces, card text, user PII, and Cognito tokens persist in CloudWatch log streams readable by anyone holding broad logs:GetLogEvents or FilterLogEvents permissions, a copy that has no per-board authorization and a quiet exfiltration channel because log egress is rarely alarmed. Verbose API Gateway error responses compound this by leaking DynamoDB key names and the partition key scheme, directly assisting the crafting of IDOR and tampering attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "User and account enumeration via User Management and Cognito",
+   "components": [
+    "User Management",
+    "User Auth"
+   ],
+   "description": "Profile lookups or error handling that distinguish user-not-found from access-denied, or Cognito sign-up responses confirming an email exists, let an attacker map valid accounts. If the app client also permits unauthenticated ListUsers or SearchUsersByAttributes calls, or grants OAuth scopes broader than the frontend needs, the attacker dumps usernames, emails, and phone numbers straight from the user pool. The harvested data feeds targeted phishing and the account-lockout denial of service.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Concurrent-edit race conditions corrupt board and card state",
+   "components": [
+    "Board Management",
+    "Card Management",
+    "Board Data"
+   ],
+   "description": "If Board and Card Management write to Board Data without DynamoDB conditional expressions or optimistic versioning, two racing requests (for example a card move and a delete) resolve as silent last-write-wins. An attacker can time an update to overwrite a legitimate one with neither party notified, leaving the final board state reflecting attacker-chosen data with no integrity check.",
+   "stride": [
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "components",
+   "text": "```json\n{\n  \"components\": [\n    {\n      \"name\": \"DNS\",\n      \"role\": \"Route 53 hosted zone resolving the application domain to the CloudFront distribution\"\n    },\n    {\n      \"name\": \"Content Delivery\",\n      \"role\": \"CloudFront CDN serving static frontend assets and proxying API requests to API Gateway\"\n    },\n    {\n      \"name\": \"Web Assets\",\n      \"role\": \"S3 bucket hosting static web content (HTML, JS, CSS) for the Kanban frontend\"\n    },\n    {\n      \"name\": \"REST API\",\n      \"role\": \"API Gateway REST API entry point routing requests to backend Lambda functions\"\n    },\n    {\n      \"name\": \"User Auth\",\n      \"role\": \"Cognito user pool authenticating and authorizing API callers\"\n    },\n    {\n      \"name\": \"Board Management\",\n      \"role\": \"Lambda function handling board CRUD operations\"\n    },\n    {\n      \"name\": \"Card Management\",\n      \"role\": \"Lambda function handling card CRUD operations\"\n    },\n    {\n      \"name\": \"User Management\",\n      \"role\": \"Lambda function handling user account operations\"\n    },\n    {\n      \"name\": \"Activity Tracking\",\n      \"role\": \"Lambda function recording user activity and publishing events to the queue\"\n    },\n    {\n      \"name\": \"Event Queue\",\n      \"role\": \"SQS queue buffering activity events between producers and the notification consumer\"\n    },\n    {\n      \"name\": \"Notification Processor\",\n      \"role\": \"Lambda function consuming activity events from the queue and generating notifications\"\n    },\n    {\n      \"name\": \"Board Data\",\n      \"role\": \"DynamoDB table storing boards, cards, user records, and activity data\"\n    },\n    {\n      \"name\": \"Session Cache\",\n      \"role\": \"ElastiCache cluster caching session data for board and card services\"\n    },\n    {\n      \"name\": \"Monitoring\",\n      \"role\": \"CloudWatch collecting logs and metrics from all Lambda functions\"\n    }\n  ],\n  \"flows\": [\n    {\n      \"from\": \"DNS\",\n      \"to\": \"Content Delivery\",\n      \"data\": \"DNS resolution of the application domain to the CloudFront distribution\"\n    },\n    {\n      \"from\": \"Content Delivery\",\n      \"to\": \"Web Assets\",\n      \"data\": \"Requests for static frontend assets (HTML, JS, CSS)\"\n    },\n    {\n      \"from\": \"Content Delivery\",\n      \"to\": \"REST API\",\n      \"data\": \"Proxied HTTPS API requests from the frontend\"\n    },\n    {\n      \"from\": \"REST API\",\n      \"to\": \"User Auth\",\n      \"data\": \"Authentication/authorization requests (token validation, user pool operations)\"\n    },\n    {\n      \"from\": \"REST API\",\n      \"to\": \"Board Management\",\n      \"data\": \"Authenticated REST requests for board operations\"\n    },\n    {\n      \"from\": \"REST API\",\n      \"to\": \"Card Management\",\n      \"data\": \"Authenticated REST requests for card operations\"\n    },\n    {\n      \"from\": \"REST API\",\n      \"to\": \"User Management\",\n      \"data\": \"Authenticated REST requests for user account operations\"\n    },\n    {\n      \"from\": \"REST API\",\n      \"to\": \"Activity Tracking\",\n      \"data\": \"Authenticated REST requests for activity recording\"\n    },\n    {\n      \"from\": \"Board Management\",\n      \"to\": \"Board Data\",\n      \"data\": \"Board record reads/writes to DynamoDB\"\n    },\n    {\n      \"from\": \"Card Management\",\n      \"to\": \"Board Data\",\n      \"data\": \"Card record reads/writes to DynamoDB\"\n    },\n    {\n      \"from\": \"User Management\",\n      \"to\": \"Board Data\",\n      \"data\": \"User record reads/writes to DynamoDB\"\n    },\n    {\n      \"from\": \"Activity Tracking\",\n      \"to\": \"Board Data\",\n      \"data\": \"Activity record writes to DynamoDB\"\n    },\n    {\n      \"from\": \"Board Management\",\n      \"to\": \"Session Cache\",\n      \"data\": \"Session data reads/writes to ElastiCache\"\n    },\n    {\n      \"from\": \"Card Management\",\n      \"to\": \"Session Cache\",\n      \"data\": \"Session data reads/writes to ElastiCache\"\n    },\n    {\n      \"from\": \"Activity Tracking\",\n      \"to\": \"Event Queue\",\n      \"data\": \"Activity event messages published to SQS\"\n    },\n    {\n      \"from\": \"Event Queue\",\n      \"to\": \"Notification Processor\",\n      \"data\": \"Activity event messages consumed from SQS\"\n    },\n    {\n      \"from\": \"Board Management\",\n      \"to\": \"Monitoring\",\n      \"data\": \"Application logs and metrics\"\n    },\n    {\n      \"from\": \"Card Management\",\n      \"to\": \"Monitoring\",\n      \"data\": \"Application logs and metrics\"\n    },\n    {\n      \"from\": \"User Management\",\n      \"to\": \"Monitoring\",\n      \"data\": \"Application logs and metrics\"\n    },\n    {\n      \"from\": \"Activity Tracking\",\n      \"to\": \"Monitoring\",\n      \"data\": \"Application logs and metrics\"\n    },\n    {\n      \"from\": \"Notification Processor\",\n      \"to\": \"Monitoring\",\n      \"data\": \"Application logs and metrics\"\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 868,
+    "completion_tokens": 2423,
+    "total_tokens": 3291,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 1301
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_0",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"DNS hijacking via compromised Route53 credentials or registrar account\",\n      \"components\": [\"DNS\"],\n      \"stride\": [\"Spoofing\", \"Tampering\"],\n      \"description\": \"An attacker who obtains AWS credentials with route53:ChangeResourceRecordSets (or compromises the domain registrar account) rewrites the Route53 alias record for the Kanban board domain to point at infrastructure they control. Users who resolve the domain are served an attacker-hosted clone of the app, and any Cognito credentials entered into its fake login page are harvested. Because the change is made inside legitimate AWS infrastructure, it is difficult for users to detect.\"\n    },\n    {\n      \"name\": \"Subdomain takeover via dangling CloudFront DNS record\",\n      \"components\": [\"DNS\", \"Content Delivery\"],\n      \"stride\": [\"Spoofing\", \"Tampering\"],\n      \"description\": \"If the CloudFront distribution is deleted or its alternate domain name is removed while Route53 still points the application domain at the old distribution, an attacker can register that distribution name on their own CloudFront distribution. The Kanban domain then transparently serves attacker-controlled content, enabling credential phishing against all users. This is a classic dangling-record takeover that occurs when DNS and CDN lifecycle are managed independently.\"\n    },\n    {\n      \"name\": \"Web cache poisoning at CloudFront\",\n      \"components\": [\"Content Delivery\"],\n      \"stride\": [\"Tampering\", \"Spoofing\"],\n      \"description\": \"An attacker sends requests carrying unkeyed headers or parameters that the origin reflects into responses; CloudFront stores the poisoned response under the default cache key and serves it to other users. A poisoned JavaScript bundle from the Web Assets origin would execute in every visitor's browser, stealing Cognito tokens and board content. The malicious content persists at the edge until the cache entry expires or is invalidated.\"\n    },\n    {\n      \"name\": \"CloudFront caching of authenticated API responses\",\n      \"components\": [\"Content Delivery\", \"REST API\"],\n      \"stride\": [\"Information Disclosure\"],\n      \"description\": \"If the cache behavior that forwards /api paths to the REST API is configured to cache based only on the URL (the default cache policy), one authenticated user's response can be served from the edge cache to a different user requesting the same path. Board contents, user profile data, or session identifiers returned by the Lambdas would leak cross-user. Caching must be explicitly disabled or keyed on the Authorization header for all API paths.\"\n    },\n    {\n      \"name\": \"Origin bypass via direct access to API Gateway and the S3 bucket\",\n      \"components\": [\"Content Delivery\", \"REST API\", \"Web Assets\"],\n      \"stride\": [\"Information Disclosure\", \"Denial of Service\"],\n      \"description\": \"The API Gateway execute-api.amazonaws.com endpoint and the Web Assets S3 bucket are both directly reachable unless locked down with an API Gateway resource policy and S3 Origin Access Control. An attacker who discovers these origins bypasses all CloudFront edge protections (WAF rules, geo restrictions, rate limiting) and can hammer the Lambdas and DynamoDB directly or enumerate the bucket's contents. This negates the CDN as a security control, not just a performance layer.\"\n    },\n    {\n      \"name\": \"Overwrite of static web assets via misconfigured S3 permissions\",\n      \"components\": [\"Web Assets\"],\n      \"stride\": [\"Tampering\", \"Denial of Service\"],\n      \"description\": \"If the Web Assets bucket permits public writes, or an IAM principal with s3:PutObject on the bucket is compromised, the attacker replaces the frontend JavaScript with credential-stealing code. Every user who loads the Kanban board through CloudFront executes the malicious bundle, and CloudFront caches it until invalidation. Deleting or corrupting the assets additionally renders the entire application unusable.\"\n    },\n    {\n      \"name\": \"S3 bucket content disclosure\",\n      \"components\": [\"Web Assets\"],\n      \"stride\": [\"Information Disclosure\"],\n      \"description\": \"If the bucket is directly exposed (no Origin Access Control, listing enabled) or sensitive artifacts such as config files, internal builds, or backups are accidentally uploaded alongside the frontend bundle, an attacker enumerates and downloads them. Even though the assets are intended to be public via CloudFront, direct bucket access reveals the complete object inventory and any non-public files. This also discloses implementation details useful for crafting further attacks.\"\n    },\n    {\n      \"name\": \"API request flooding without throttling or usage plans\",\n      \"components\": [\"REST API\", \"Content Delivery\"],\n      \"stride\": [\"Denial of Service\"],\n      \"description\": \"Without API Gateway throttling limits and usage plans, an attacker floods the board and card endpoints, exhausting Lambda concurrency and DynamoDB capacity so legitimate users cannot load or edit boards. Requests that miss the CloudFront cache pass straight through to the origin, so the CDN provides little protection for dynamic API calls. The flood also generates a cost-based denial of wallet effect on Lambda and DynamoDB billing.\"\n    },\n    {\n      \"name\": \"Cache-busting flood against CloudFront\",\n      \"components\": [\"Content Delivery\"],\n      \"stride\": [\"Denial of Service\"],\n      \"description\": \"An attacker requests the same static asset with unique query strings or header values that are included in the cache key, forcing CloudFront to forward every request to the S3 origin and fill the edge cache with junk entries. Legitimate assets are evicted and origin load and data transfer costs spike. This defeats the caching that makes the static content layer resilient.\"\n    },\n    {\n      \"name\": \"Acceptance of forged tokens or unauthenticated calls at API Gateway\",\n      \"components\": [\"REST API\"],\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"],\n      \"description\": \"If the Cognito authorizer is omitted on some methods (for example activity tracking or user management routes) or token validation is misconfigured, an attacker invokes those endpoints unauthenticated or with forged JWTs. They can impersonate arbitrary users, inject fake activity events into the SQS event queue, or manipulate account records. API Gateway is the single enforcement point for authentication, so a gap here exposes the entire backend.\"\n    },\n    {\n      \"name\": \"Insecure direct object references on board and card endpoints\",\n      \"components\": [\"REST API\"],\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"],\n      \"description\": \"API Gateway only validates the JWT; object-level authorization must happen in the Board Management and Card Management Lambdas. An attacker tampers the boardId or cardId in requests to read or modify other users' boards if nothing ties the Cognito sub claim to the record owner in DynamoDB. This escalates a normal user to effectively unrestricted cross-tenant access.\"\n    },\n    {\n      \"name\": \"Privilege escalation via User Management endpoints\",\n      \"components\": [\"REST API\"],\n      \"stride\": [\"Elevation of Privilege\"],\n      \"description\": \"If the user management routes only check that a token is valid rather than the caller's role or Cognito group, any authenticated board member can invoke account administration operations such as role changes or user deletion. A regular user escalates to administrator over the entire user base. The broad IAM permissions the User Management Lambda needs against DynamoDB make this a high-impact path.\"\n    },\n    {\n      \"name\": \"Missing API Gateway execution and access logging\",\n      \"components\": [\"REST API\"],\n      \"stride\": [\"Repudiation\"],\n      \"description\": \"If execution logging and access logging with the Cognito identity context are disabled, there is no record tying a specific user to destructive API calls such as deleted boards or modified cards. A user can plausibly deny malicious actions, and incident forensics cannot attribute them. CloudTrail alone does not capture per-request caller identity at this granularity.\"\n    },\n    {\n      \"name\": \"Verbose error responses leaking internal implementation details\",\n      \"components\": [\"REST API\"],\n      \"stride\": [\"Information Disclosure\"],\n      \"description\": \"Unhandled exceptions in the Board, Card, User, or Activity Lambdas can surface through API Gateway as stack traces, DynamoDB key names, or internal identifiers in error bodies. This discloses the data model and partition key scheme, directly assisting the attacker in crafting IDOR and tampering attacks. Gateway responses should be mapped to generic errors instead.\"\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1506,
+    "completion_tokens": 6347,
+    "total_tokens": 7853,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 4608
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_1",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Forged JWT claims bypass the Cognito authorizer\",\n      \"components\": [\"User Auth\"],\n      \"description\": \"The API Gateway Cognito authorizer is the single identity gate in front of the Board, Card, and User Management Lambdas. If it, or any Lambda-side validation, fails to verify the token signature, issuer, audience, and token_use claims, an attacker mints a token with an arbitrary sub or cognito:groups claim and is treated as any user or as an admin. Every downstream authorization decision that trusts those claims collapses.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Stolen access token replay\",\n      \"components\": [\"User Auth\"],\n      \"description\": \"Cognito access tokens are bearer credentials that cannot be revoked before expiry and are presented on every call from CloudFront through API Gateway. An attacker who exfiltrates one via XSS in the S3-hosted frontend, a leaked URL, or CloudWatch logs replays it against the Board/Card/User Management endpoints as the victim. Without short token lifetimes or anomaly detection, the impersonation window is the full token TTL.\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"Account takeover via unverified email or reset flows\",\n      \"components\": [\"User Auth\", \"User Management\"],\n      \"description\": \"If the Cognito app client allows sign-up or attribute updates without email verification, an attacker registers or re-points a victim's email and then receives their password-reset or verification messages. Likewise, if User Management exposes admin-initiated reset driven by a client-supplied username, the attacker triggers a reset for any account. The result is full impersonation of the victim across every backend Lambda.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"IDOR on DynamoDB board, card, and user records\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\"],\n      \"description\": \"API Gateway only proves who the caller is; each Lambda must independently verify that the token's sub is an owner or member of the target boardId, cardId, or userId before GetItem or UpdateItem on the shared Board Data table. If reads and writes are keyed solely on client-supplied IDs, any authenticated user enumerates IDs and reads, modifies, or deletes other tenants' boards, cards, and profiles. Because all services share one DynamoDB table, a single missing check exposes every resource type.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Mass assignment of ownership and ACL fields\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\"],\n      \"description\": \"If the Lambdas write request-body fields verbatim into DynamoDB items, an attacker includes owner, members, role, or createdBy in an ordinary create or update call and reassigns a board, adds themselves as a board admin, or forges audit attribution. Identity and membership fields must be derived server-side from the verified Cognito claims, never accepted from the client.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unprotected Cognito admin operations in User Management\",\n      \"components\": [\"User Management\"],\n      \"description\": \"User Management's execution role likely holds cognito-idp Admin permissions (AdminAddUserToGroup, AdminUpdateUserAttributes, AdminResetUserPassword) to keep DynamoDB user records in sync with the user pool. If any endpoint passes a client-supplied username or group into those calls without verifying the caller is an admin, any authenticated user adds themselves to an admin group or resets another user's password, escalating to full control of the application.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Direct Lambda invocation bypassing API Gateway and Cognito\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\"],\n      \"description\": \"If the function resource policies on the Board, Card, or User Management Lambdas permit additional principals (cross-account access, an enabled function URL, or an overly broad policy), an attacker invokes the function directly with a crafted event that skips the API Gateway Cognito authorizer entirely. Unless each Lambda fails closed when the authorizer context and claims are absent, the request is processed as unauthenticated or as an attacker-chosen identity.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ElastiCache session data exposure and poisoning\",\n      \"components\": [\"Board Management\", \"Card Management\"],\n      \"description\": \"Board and Card Management read and write session data in the ElastiCache cluster; if Redis AUTH and in-transit TLS are not enforced and cache keys are predictable (for example session keys scoped only by user ID), anyone with network reach or a compromised co-tenant can read cached board context or overwrite cached authorization state. Poisoned cache entries then drive the Lambdas' decisions, granting access that the authoritative DynamoDB records would deny.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Authentication denial of service via lockout and quota exhaustion\",\n      \"components\": [\"User Auth\", \"User Management\"],\n      \"description\": \"An attacker submits repeated failed sign-ins for a victim's username to trip Cognito's temporary block, locking that specific user out of the app. At scale, flooding sign-in and sign-up operations exhausts account-level Cognito throttling quotas and stalls authentication for every user, and since all four backend Lambdas sit behind the same authorizer, the whole application goes down. The same quota can also be burned indirectly by hammering User Management endpoints that trigger Cognito admin calls per request.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Unbounded writes and expensive DynamoDB operations\",\n      \"components\": [\"Board Management\", \"Card Management\"],\n      \"description\": \"With no per-user throttling at API Gateway, an attacker scripts card creation or board operations to burn DynamoDB WCU, exhaust the Lambdas' regional concurrency, and inflate cost, degrading the shared Board Data table for all tenants. Listing endpoints that use Scan or query attacker-chosen partition keys amplify RCU consumption and can hot-spot partitions.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"No actor attribution on data-plane writes\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\"],\n      \"description\": \"Board, Card, and User Management write directly to DynamoDB while activity events flow only through the separate Activity Tracking path, so nothing structurally ties a specific Cognito sub to a given board, card, or profile mutation. A user can delete or alter a board and plausibly deny it, and unless CloudWatch logs correlate request IDs with token claims, there is no tamper-evident trail to settle the dispute.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"No tamper-evident authentication event trail\",\n      \"components\": [\"User Auth\"],\n      \"description\": \"Without Cognito advanced security features or user-pool sign-in logging exported to CloudWatch, there is no durable record of who authenticated, from where, and when. After a token is stolen or an insider acts, the user can deny the session ever existed and investigators cannot distinguish legitimate from fraudulent use.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Sensitive data and tokens in CloudWatch logs\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\"],\n      \"description\": \"All three Lambdas emit logs and metrics to CloudWatch; if they log full request and response payloads, card content, user PII, or Cognito tokens end up in log streams readable by anyone with logs:GetLogEvents in the account. Unlike the data path, log access is not gated by Cognito, so a broad operator role or compromised developer account can read every tenant's data.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"User and account enumeration\",\n      \"components\": [\"User Management\", \"User Auth\"],\n      \"description\": \"Profile lookup or error handling in User Management that distinguishes user-not-found from access-denied, or Cognito sign-up responses confirming an email exists, lets an attacker map valid accounts. The harvested emails and usernames then feed targeted phishing and the account-lockout denial of service.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cognito app client misconfiguration exposes the user directory\",\n      \"components\": [\"User Auth\"],\n      \"description\": \"If the user pool's app client permits unauthenticated ListUsers or SearchUsersByAttributes calls, or grants OAuth scopes broader than the frontend needs, an attacker dumps usernames, emails, and phone numbers straight from the pool. Those attributes then power spear-phishing and account-takeover attempts against the same users.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Concurrent-edit race conditions on boards and cards\",\n      \"components\": [\"Board Management\", \"Card Management\"],\n      \"description\": \"If Board and Card Management write without DynamoDB conditional expressions or optimistic versioning, two racing requests (for example a card move and a delete) resolve as silent last-write-wins, letting an attacker's update overwrite a legitimate one with neither party notified. The final board state reflects attacker-chosen data with no integrity check.\",\n      \"stride\": [\"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1507,
+    "completion_tokens": 10146,
+    "total_tokens": 11653,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 8113
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_2",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Forged activity events injected into the Event Queue\",\n      \"components\": [\"Event Queue\", \"Notification Processor\"],\n      \"description\": \"SQS performs no producer authentication, so the Event Queue trusts any principal whose IAM policy grants sqs:SendMessage on it. If the queue policy is broader than the Activity Tracking Lambda's execution role (account-wide or wildcard principals), an attacker can inject activity events indistinguishable from genuine ones, and the Notification Processor will faithfully convert them into notifications \u2014 e.g., fake 'your card was moved' messages usable for phishing or for disinformation about teammates' actions.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Unauthorized consumption and deletion of queued activity events\",\n      \"components\": [\"Event Queue\", \"Notification Processor\"],\n      \"description\": \"If the queue policy grants sqs:ReceiveMessage, sqs:DeleteMessage, or sqs:PurgeQueue to principals beyond the Notification Processor's execution role, those principals can drain activity events containing board names, card titles, and user identifiers. Beyond the direct data exposure, deleting or purging legitimate events silently suppresses notifications, tampering with the event stream so users never learn about real board changes.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Event Queue flooding and poison-message stalling of the Notification Processor\",\n      \"components\": [\"Event Queue\", \"Notification Processor\"],\n      \"description\": \"An attacker with SendMessage access \u2014 or simply an authenticated user scripting rapid card operations, since every Activity Tracking invocation publishes an event \u2014 can flood the Event Queue and exhaust the Notification Processor's Lambda concurrency, stalling real notifications. Without a dead-letter queue and a sensible maxReceiveCount, a single malformed poison message fails and retries through repeated visibility timeouts, wedging the pipeline while invocation costs accumulate.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Activity Tracking records client-supplied actor identity\",\n      \"components\": [\"Activity Tracking\", \"Board Data\"],\n      \"description\": \"If the activity endpoint takes the acting user's ID from the request body instead of the Cognito claims the API Gateway authorizer already validated, an attacker can write activity records into Board Data under any teammate's identity \u2014 framing a colleague for deleting a card, for instance. The activity feed then becomes 'evidence' against the wrong user, and the real actor gains plausible deniability because the audit records were never bound to a verified identity.\",\n      \"stride\": [\"Spoofing\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Stored payload injection in activity records\",\n      \"components\": [\"Activity Tracking\", \"Board Data\"],\n      \"description\": \"Activity descriptions and referenced card titles are attacker-controlled strings that Activity Tracking persists verbatim into Board Data and later serves to every board member viewing the activity feed. Without strict sanitization and output encoding, a script planted in a card title executes in other members' browsers when the feed renders, stealing their Cognito tokens or sessions and letting the attacker act as them across the whole application.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"IDOR on activity reads without board-membership checks\",\n      \"components\": [\"Activity Tracking\", \"Board Data\"],\n      \"description\": \"If Activity Tracking queries Board Data for activity by boardId while validating only that the caller holds a valid Cognito token \u2014 not that they are a member of that board \u2014 any authenticated user can enumerate board IDs and read other teams' activity histories. This discloses card movements, member identities, and workflow details from every board in the system.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Shared-table IAM scope allows cross-entity writes and role-attribute tampering\",\n      \"components\": [\"Board Data\", \"Activity Tracking\"],\n      \"description\": \"Board, card, user, and activity records all live in one DynamoDB table, so if the Lambdas' execution roles grant table-wide dynamodb:PutItem/UpdateItem/Query without condition keys such as dynamodb:LeadingKeys, a flaw or injection in Activity Tracking becomes read/write access to every entity type. An attacker escalates by updating their own user item's role attribute to admin, then tampers with board membership records or dumps all users' profile data from the same table.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cross-board writes to Board Data without membership authorization\",\n      \"components\": [\"Board Data\"],\n      \"description\": \"If the API-facing Lambdas authorize writes with only a valid Cognito token and never verify the caller's membership in the target board \u2014 a fact stored in Board Data itself \u2014 any authenticated user can enumerate board and card IDs and modify or delete other teams' items. Because all tenants share the single table, one missing check exposes every board to silent corruption, and items changed this way may never generate activity events, leaving the tampering invisible in the audit feed.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"DynamoDB capacity exhaustion through unthrottled activity writes\",\n      \"components\": [\"Board Data\", \"Activity Tracking\"],\n      \"description\": \"Every API action triggers an Activity Tracking write to the shared Board Data table, so an authenticated user scripting rapid card operations can burn DynamoDB write capacity (or on-demand cost) far faster than the board and card paths can absorb. Because all four services share the table, throttling spills over and board loads and card saves start failing for everyone, turning a burst into both a cost bomb and a full-application outage.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Notification content injection turns the trusted channel into a phishing vector\",\n      \"components\": [\"Notification Processor\", \"Event Queue\"],\n      \"description\": \"The Notification Processor renders event fields such as actor name and action text into the notifications it delivers; if those fields come from a forged or tampered queue message and are not sanitized, an attacker controls what appears inside a message users trust because it originates from their own kanban tool. A notification reading 'Your board was shared \u2014 verify your account here' impersonates genuine system actions and harvests credentials at high success rates.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Notification Processor acts on message-supplied recipients and resource references\",\n      \"components\": [\"Notification Processor\", \"Event Queue\"],\n      \"description\": \"If the processor resolves its notification target from the message body (a user ID, email address, or topic/endpoint ARN) instead of deriving it server-side from verified records, a forged message can direct notifications containing board and card content to an attacker-chosen recipient \u2014 a direct exfiltration path. If its execution role is also parameterized this way (e.g., permitted to publish to any SNS topic or send via SES to any address), the attacker effectively wields the Lambda's own permissions against arbitrary account resources.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Sensitive activity and message content leaked into CloudWatch logs\",\n      \"components\": [\"Activity Tracking\", \"Notification Processor\"],\n      \"description\": \"Both Lambdas emit logs and metrics to CloudWatch, and if they dump full request payloads, activity event bodies, or raw SQS message contents, card text, user emails, and board details persist in log streams readable by anyone holding broad logs:GetLogEvents or FilterLogEvents permissions. Unlike the API path, this copy has no per-board authorization, so a single over-permissive role or developer account exposes every tenant's content well beyond the data's original lifecycle.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"No verifiable audit trail for data changes, event origins, or notification delivery\",\n      \"components\": [\"Board Data\", \"Activity Tracking\", \"Event Queue\", \"Notification Processor\"],\n      \"description\": \"DynamoDB items in Board Data carry no author identity, SQS messages carry no producer identity, and if the Notification Processor does not log which messages it processed and what it delivered, none of these layers can answer who made a change, who emitted an event, or who was notified. A user can deny moving or deleting a card, an insider can deny injecting events, and notification disputes become unresolvable \u2014 significant here because the activity feed is the system's only audit mechanism and it can be forged via the paths above.\",\n      \"stride\": [\"Repudiation\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1507,
+    "completion_tokens": 12336,
+    "total_tokens": 13843,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 10529
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_3",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated ElastiCache access enables session hijacking\",\n      \"components\": [\"Session Cache\"],\n      \"description\": \"The Board Management and Card Management Lambdas must run inside the VPC to reach the ElastiCache Session Cache; if the cluster lacks Redis AUTH and in-transit TLS (common defaults), any other workload or an attacker with a network foothold in those subnets can connect and read session keys. Harvested session identifiers let the attacker impersonate any active user against the REST API without ever touching Cognito, and the session objects themselves may disclose user IDs, roles, and board membership.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Session cache poisoning for privilege escalation\",\n      \"components\": [\"Session Cache\"],\n      \"description\": \"Because the Board and Card Management Lambdas read session state from ElastiCache to authorize operations, an attacker with write access to the cluster can overwrite their own session record (swapping user ID or role fields) or plant a session-fixation key for a victim. The Lambdas trust the cached session and never re-validate against Cognito, so the attacker effectively becomes another user or an admin for the lifetime of the cached entry.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Cache flush or memory exhaustion evicts all sessions\",\n      \"components\": [\"Session Cache\"],\n      \"description\": \"An attacker with reachability to the cluster, or code execution inside any VPC-attached Lambda, can issue FLUSHALL, flood the keyspace with junk keys, or exhaust node memory and force eviction of every legitimate session. Board Management and Card Management then fail or force the entire user base through re-authentication, and the resulting re-auth storm can in turn pressure Cognito and the API layer.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Session-state tampering leaves no audit trail\",\n      \"components\": [\"Session Cache\", \"Monitoring\"],\n      \"description\": \"ElastiCache does not log individual commands, and the only telemetry reaching CloudWatch Monitoring is what the five Lambdas choose to emit, so reads, writes, and deletes against session keys are invisible. An attacker who poisons or clears session state cannot be distinguished from normal TTL expiry, and neither responders nor users can later prove who altered a session or whether a given action was performed under a tampered one.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Forged telemetry via stolen Lambda credentials\",\n      \"components\": [\"Monitoring\"],\n      \"description\": \"All five Lambda execution roles need cloudwatch:PutLogEvents and PutMetricData, and an attacker who steals those credentials (e.g., SSRF to the instance metadata endpoint or a malicious dependency in a Lambda package) can write events into the legitimate log groups and streams, impersonating the Board, Card, User, or Activity services. This poisons the monitoring record, letting the attacker fabricate benign activity, bury real events, or trigger false alarms that distract responders.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Log deletion destroys the audit trail\",\n      \"components\": [\"Monitoring\"],\n      \"description\": \"An attacker who obtains a role with logs:DeleteLogGroup, logs:DeleteLogStream, or DeleteRetentionPolicy, for example by escalating from a compromised Lambda, can erase the Lambda log groups after abusive activity such as mass board-data exfiltration through the Card Management API. With the evidence removed they can credibly deny the actions, and the platform has no tamper-evident copy of what happened.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Sensitive data leaked through application logs\",\n      \"components\": [\"Monitoring\"],\n      \"description\": \"The five Lambdas log application events, and Cognito tokens, session identifiers, user PII, or board/card contents can leak into CloudWatch Logs via error stack traces or debug logging. Anyone holding broad logs:GetLogEvents or GetQueryResults permissions, or an attacker reusing a compromised read-capable role, can query and read this data, and CloudWatch is a quiet exfiltration channel because log egress is rarely alarmed.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Telemetry flooding and alarm suppression blind operations\",\n      \"components\": [\"Monitoring\"],\n      \"description\": \"Using stolen PutLogEvents/PutMetricData credentials, an attacker can flood CloudWatch with high-volume or high-cardinality data to hit ingestion quotas, bury real alerts in noise, and inflate the AWS bill as a cost-based denial of service. If they also gain CloudWatch alarm or dashboard permissions they can delete or disable the alarms that would otherwise flag concurrent attacks, such as the ElastiCache flush described above.\",\n      \"stride\": [\"Denial of Service\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1498,
+    "completion_tokens": 6475,
+    "total_tokens": 7973,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 5428
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "consolidate",
+   "text": "",
+   "usage": {
+    "prompt_tokens": 7159,
+    "completion_tokens": 16000,
+    "total_tokens": 23159,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16000
+    }
+   },
+   "finish": "length"
+  },
+  {
+   "step": "consolidate",
+   "text": "",
+   "usage": {
+    "prompt_tokens": 7159,
+    "completion_tokens": 16000,
+    "total_tokens": 23159,
+    "prompt_tokens_details": {
+     "cached_tokens": 7104
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16000
+    }
+   },
+   "finish": "length"
+  },
+  {
+   "step": "consolidate",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"IDOR: missing object-level and board-membership authorization on the shared DynamoDB table\",\n      \"components\": [\"REST API\", \"Board Management\", \"Card Management\", \"User Management\", \"Activity Tracking\", \"Board Data\"],\n      \"description\": \"API Gateway's Cognito authorizer only proves who the caller is; the Board, Card, User, and Activity Lambdas must independently verify the token's sub claim against the record owner or board membership before every GetItem or UpdateItem on the single shared Board Data table. If reads and writes are keyed solely on client-supplied boardId, cardId, or userId values, any authenticated user enumerates IDs and reads, modifies, or deletes other tenants' boards, cards, profiles, and activity histories. Because all entity types share one table, a single missing check exposes every resource type, and tampered items may never generate activity events, leaving the corruption invisible in the audit feed.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Forged or unvalidated JWTs bypass the Cognito authorizer\",\n      \"components\": [\"REST API\", \"User Auth\"],\n      \"description\": \"The API Gateway Cognito authorizer is the single identity gate in front of all four backend Lambdas. If it is omitted on some methods (for example activity tracking or user management routes) or fails to verify the token signature, issuer, audience, and token_use claims, an attacker mints a JWT with an arbitrary sub or cognito:groups claim and is treated as any user or as an admin. Every downstream authorization decision that trusts those claims collapses, exposing the entire backend.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Privilege escalation via User Management endpoints, Cognito admin calls, and over-scoped data access\",\n      \"components\": [\"User Management\", \"User Auth\", \"Board Management\", \"Card Management\", \"Board Data\"],\n      \"description\": \"If user management routes check only token validity rather than the caller's role or Cognito group, any authenticated user invokes account administration operations; if the User Management Lambda passes client-supplied usernames or groups into AdminAddUserToGroup or AdminResetUserPassword, a regular user adds themselves to an admin group or resets another user's password. Mass assignment compounds this: Lambdas that write request-body fields verbatim into DynamoDB let an attacker set owner, members, or role fields on a board, and execution roles with table-wide dynamodb permissions and no dynamodb:LeadingKeys condition keys let a flaw in any Lambda rewrite a user item's role attribute to admin. A normal user thereby escalates to control of the entire user base.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Stored content injection in activity records and notifications steals tokens\",\n      \"components\": [\"Activity Tracking\", \"Board Data\", \"Event Queue\", \"Notification Processor\"],\n      \"description\": \"Activity descriptions and card titles are attacker-controlled strings that Activity Tracking persists verbatim into Board Data and later serves to every board member viewing the activity feed; without strict sanitization and output encoding, a script planted in a card title executes in other members' browsers and steals their Cognito tokens or sessions. The same fields flow through the Event Queue into the Notification Processor, so forged or tainted event content lets an attacker craft trusted-channel phishing messages such as a fake account-verification notice. A single card write thus converts into account takeover across the whole board.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Unauthenticated ElastiCache access enables session hijacking and cache poisoning\",\n      \"components\": [\"Session Cache\", \"Board Management\", \"Card Management\"],\n      \"description\": \"The Board and Card Management Lambdas run in the VPC to reach the Session Cache; if the cluster lacks Redis AUTH and in-transit TLS, anyone with a network foothold in those subnets reads session keys and impersonates any active user against the REST API without ever touching Cognito. With write access they can overwrite their own session record to swap user ID or role fields, or plant a session-fixation key for a victim, and because the Lambdas trust the cached session without re-validating against Cognito, the attacker effectively becomes another user or an admin for the lifetime of the entry. FLUSHALL or keyspace flooding additionally evicts all sessions, forcing a global re-authentication storm that pressures Cognito and the API layer.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Stolen Cognito access token replay\",\n      \"components\": [\"User Auth\", \"REST API\"],\n      \"description\": \"Cognito access tokens are bearer credentials presented on every call from CloudFront through API Gateway and cannot be revoked before expiry. An attacker who exfiltrates one via XSS in the S3-hosted frontend, a leaked URL, or CloudWatch logs replays it against the Board, Card, and User Management endpoints as the victim. Without short token lifetimes or anomaly detection, the impersonation window is the full token TTL.\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"Malicious frontend bundle via S3 asset overwrite or CloudFront cache poisoning\",\n      \"components\": [\"Web Assets\", \"Content Delivery\"],\n      \"description\": \"If the Web Assets bucket permits public writes, or an IAM principal with s3:PutObject on it is compromised, the attacker replaces the frontend JavaScript with credential-stealing code that every user loads through CloudFront; alternatively, unkeyed headers or parameters that the origin reflects into responses let an attacker store a poisoned response under the default cache key so malicious content is served edge-wide. Either way users' browsers execute attacker code, harvesting Cognito tokens and board content until the cache entry expires or is invalidated. Deleting or corrupting the assets additionally renders the entire application unusable.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"CloudFront caches authenticated API responses cross-user\",\n      \"components\": [\"Content Delivery\", \"REST API\"],\n      \"description\": \"If the cache behavior forwarding API paths to the REST API uses the default URL-only cache key, one authenticated user's response can be served from the edge cache to a different user requesting the same path. Board contents, user profile data, and session identifiers returned by the Board, Card, and User Management Lambdas leak cross-user at scale. Caching must be explicitly disabled or keyed on the Authorization header for all API paths.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Account takeover via unverified email and abused reset flows\",\n      \"components\": [\"User Auth\", \"User Management\"],\n      \"description\": \"If the Cognito app client allows sign-up or attribute updates without email verification, an attacker registers or re-points a victim's email address and then receives their password-reset or verification messages. If User Management also exposes admin-initiated reset driven by a client-supplied username, the attacker triggers a reset for any account. The result is full impersonation of the victim across every backend Lambda.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Direct Lambda invocation bypassing API Gateway and Cognito\",\n      \"components\": [\"Board Management\", \"Card Management\", \"User Management\", \"REST API\"],\n      \"description\": \"If the function resource policies on the Board, Card, or User Management Lambdas permit additional principals (cross-account access, an enabled function URL, or an overly broad policy), an attacker invokes the function directly with a crafted event that skips the API Gateway Cognito authorizer entirely. Unless each Lambda fails closed when the authorizer context and claims are absent, the request is processed as unauthenticated or as an attacker-chosen identity. This bypasses the architecture's single identity enforcement point.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Event Queue forgery and Notification Processor abuse\",\n      \"components\": [\"Event Queue\", \"Notification Processor\", \"Activity Tracking\"],\n      \"description\": \"SQS performs no producer authentication, so if the queue policy is broader than the Activity Tracking Lambda's execution role, an attacker injects activity events indistinguishable from genuine ones; if sqs:ReceiveMessage, sqs:DeleteMessage, or sqs:PurgeQueue are granted beyond the Notification Processor's role, they can drain events exposing board names, card titles, and user IDs, or silently suppress real notifications. The processor amplifies this if it resolves recipients or resource references (email address, SNS topic, SES target) from the message body instead of server-side records, letting a forged message exfiltrate board content to an attacker-chosen recipient or wield the Lambda's own permissions against arbitrary account resources. Forged content rendered into notifications also turns this trusted channel into a high-success-rate phishing vector.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Resource exhaustion through unthrottled API, data-plane, and event paths\",\n      \"components\": [\"REST API\", \"Content Delivery\", \"Board Management\", \"Card Management\", \"Activity Tracking\", \"Board Data\", \"Event Queue\", \"Notification Processor\"],\n      \"description\": \"Without API Gateway throttling limits and usage plans, an attacker floods board and card endpoints to exhaust Lambda concurrency and DynamoDB capacity on the shared Board Data table, degrading the app for all tenants while inflating cost as a denial-of-wallet effect; cache-key manipulation with unique query strings similarly forces CloudFront to forward every static request to the S3 origin, evicting legitimate assets and spiking origin load. Because every API action also triggers an Activity Tracking write and an event publish, scripted rapid card operations burn DynamoDB WCU far faster than the board paths can absorb and flood the Event Queue, exhausting Notification Processor concurrency. Without a dead-letter queue and a sensible maxReceiveCount, a single malformed poison message retries through repeated visibility timeouts and wedges the pipeline while invocation costs accumulate.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Origin bypass via direct API Gateway and S3 access\",\n      \"components\": [\"Content Delivery\", \"REST API\", \"Web Assets\"],\n      \"description\": \"The execute-api.amazonaws.com endpoint and the Web Assets bucket are both directly reachable unless locked down with an API Gateway resource policy and S3 Origin Access Control. An attacker who discovers these origins bypasses all CloudFront edge protections (WAF rules, rate limiting, geo restrictions) and hammers the Lambdas and DynamoDB directly, or enumerates the bucket's full object inventory including any accidentally uploaded config files, internal builds, or backups. This negates the CDN as a security control, not just a performance layer.\",\n      \"stride\": [\"Information Disclosure\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Domain takeover via Route53 hijack or dangling CloudFront record\",\n      \"components\": [\"DNS\", \"Content Delivery\"],\n      \"description\": \"An attacker who obtains credentials with route53:ChangeResourceRecordSets, or compromises the registrar account, rewrites the Kanban domain's record to point at infrastructure they control, serving a clone of the app whose fake login page harvests Cognito credentials. Separately, if the CloudFront distribution is deleted or its alternate domain name removed while Route53 still points at it, the attacker registers that distribution name on their own CloudFront distribution and the domain transparently serves attacker-controlled content. Both attacks are difficult for users to detect because they occur inside legitimate AWS infrastructure.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Authentication denial of service via Cognito lockout and quota exhaustion\",\n      \"components\": [\"User Auth\", \"User Management\", \"REST API\"],\n      \"description\": \"An attacker submits repeated failed sign-ins for a victim's username to trip Cognito's temporary block, locking that specific user out of the app. At scale, flooding sign-in and sign-up operations exhausts account-level Cognito throttling quotas and stalls authentication for every user; since all four backend Lambdas sit behind the same authorizer, the whole application goes down. The same quota can be burned indirectly by hammering User Management endpoints that trigger Cognito admin calls per request.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"No attributable, tamper-evident audit trail for data and authentication events\",\n      \"components\": [\"REST API\", \"Board Management\", \"Card Management\", \"User Management\", \"Activity Tracking\", \"User Auth\", \"Event Queue\"],\n      \"description\": \"Without API Gateway execution and access logging carrying Cognito identity context, Cognito sign-in logging, or author identity on DynamoDB writes, nothing structurally ties a specific Cognito sub to a given board, card, or profile mutation; the separate Activity Tracking path is the system's only audit mechanism, and it is forgeable if the endpoint takes the acting user's ID from the request body instead of the verified claims, letting an attacker frame a colleague for a deletion. A user can deny moving or deleting a card, or deny a session ever existed, and investigators cannot distinguish legitimate from fraudulent use. SQS messages likewise carry no producer identity, so event origins are unverifiable.\",\n      \"stride\": [\"Repudiation\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Monitoring subversion: forged telemetry, log deletion, and alarm suppression\",\n      \"components\": [\"Monitoring\", \"Board Management\", \"Card Management\", \"User Management\", \"Activity Tracking\", \"Notification Processor\"],\n      \"description\": \"An attacker who steals Lambda execution role credentials (for example via a malicious dependency or SSRF to the instance metadata endpoint) can write events into the legitimate log groups and streams, fabricating benign activity, burying real events, or triggering false alarms that distract responders. With logs:DeleteLogGroup or alarm permissions gained through privilege escalation, they erase the evidence after abusive activity such as mass board-data exfiltration through the Card Management API, and disable the alarms that would otherwise flag concurrent attacks. The platform is left with no tamper-evident copy of what happened.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Repudiation\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Sensitive data leakage through CloudWatch logs and verbose API errors\",\n      \"components\": [\"Monitoring\", \"Board Management\", \"Card Management\", \"User Management\", \"Activity Tracking\", \"Notification Processor\", \"REST API\"],\n      \"description\": \"If the Lambdas log full request and response payloads, raw SQS message contents, or error stack traces, card text, user PII, and Cognito tokens persist in CloudWatch log streams readable by anyone holding broad logs:GetLogEvents or FilterLogEvents permissions, a copy that has no per-board authorization and a quiet exfiltration channel because log egress is rarely alarmed. Verbose API Gateway error responses compound this by leaking DynamoDB key names and the partition key scheme, directly assisting the crafting of IDOR and tampering attacks.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"User and account enumeration via User Management and Cognito\",\n      \"components\": [\"User Management\", \"User Auth\"],\n      \"description\": \"Profile lookups or error handling that distinguish user-not-found from access-denied, or Cognito sign-up responses confirming an email exists, let an attacker map valid accounts. If the app client also permits unauthenticated ListUsers or SearchUsersByAttributes calls, or grants OAuth scopes broader than the frontend needs, the attacker dumps usernames, emails, and phone numbers straight from the user pool. The harvested data feeds targeted phishing and the account-lockout denial of service.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Concurrent-edit race conditions corrupt board and card state\",\n      \"components\": [\"Board Management\", \"Card Management\", \"Board Data\"],\n      \"description\": \"If Board and Card Management write to Board Data without DynamoDB conditional expressions or optimistic versioning, two racing requests (for example a card move and a delete) resolve as silent last-write-wins. An attacker can time an update to overwrite a legitimate one with neither party notified, leaving the final board state reflecting attacker-chosen data with no integrity check.\",\n      \"stride\": [\"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 7159,
+    "completion_tokens": 15976,
+    "total_tokens": 23135,
+    "prompt_tokens_details": {
+     "cached_tokens": 7104
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 12474
+    }
+   },
+   "finish": "stop"
+  }
+ ]
+}

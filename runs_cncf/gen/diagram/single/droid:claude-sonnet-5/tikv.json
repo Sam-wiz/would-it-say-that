@@ -1,0 +1,263 @@
+{
+ "system": "tikv",
+ "setup": "single",
+ "input": "diagram",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated direct gRPC access bypasses SQL-layer authorization",
+   "components": [
+    "TiKV node gRPC service (port 20160)",
+    "PD client gRPC service (port 2379)",
+    "KV API",
+    "Raw/Txn clients"
+   ],
+   "description": "TiKV itself has no user-level authentication or RBAC; role-based access control is enforced in the SQL layer (TiDB), which TiKV blindly trusts. Any host that can reach the TiKV and PD ports can use a raw or transactional client to read, write, or delete arbitrary keys, completely bypassing the SQL-layer permission model. In flat Kubernetes or cloud networks this turns any compromised pod into full database compromise.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Rogue TiKV store joins the cluster and exfiltrates Region data",
+   "components": [
+    "Placement Driver (PD)",
+    "TiKV node (store)",
+    "Raft replication / snapshot transfer",
+    "PD store registration"
+   ],
+   "description": "Without mutual TLS between stores and PD, an attacker standing up a fake TiKV node can register it as a store with PD. PD's scheduler will then treat it as a legitimate replica target and stream Region snapshots containing real tenant data to it, giving the attacker a full copy of whichever Regions are scheduled. The rogue store can also serve malicious read responses for Regions where it becomes a peer.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "PD admin HTTP API abuse for malicious scheduling and topology manipulation",
+   "components": [
+    "Placement Driver (PD) HTTP API (port 2379)",
+    "PD scheduler",
+    "Region placement rules",
+    "Store management"
+   ],
+   "description": "PD exposes a powerful REST API for placement rules, store removal, leader transfer, and region movement, historically without strong authentication. An attacker can add placement rules directing replicas to attacker-controlled stores, evict peers until Regions lose quorum, or drain leaders to churn the cluster, and can read the full key-range-to-node topology map to plan further attacks.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "MITM and traffic interception when TLS is disabled or misconfigured",
+   "components": [
+    "gRPC channels (client-to-TiKV, client-to-PD)",
+    "TiKV inter-node Raft traffic",
+    "PD-to-TiKV control channel",
+    "TLS/OpenSSL configuration"
+   ],
+   "description": "Encryption in transit is optional and depends entirely on operator-supplied certificates; many deployments run plaintext gRPC. An attacker positioned on the network (compromised node, ARP/eBPF interception in a shared cluster) can read all keys, values, and transaction metadata in flight and inject forged Raft or client messages.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Denial of service against PD leader and Timestamp Oracle stalls all transactions",
+   "components": [
+    "Placement Driver (PD)",
+    "Timestamp Oracle (TSO)",
+    "PD leader election (embedded etcd)"
+   ],
+   "description": "Every transaction requires a timestamp from PD's TSO, making the PD leader a cluster-wide choke point. Flooding TSO allocation requests, or repeatedly forcing PD leader re-election via targeted disruption, blocks timestamp issuance and therefore halts all transactional reads and writes across every TiKV node even though the data nodes themselves are healthy.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Plaintext data at rest in RocksDB files and Raft logs",
+   "components": [
+    "RocksDB (SST files, WAL)",
+    "Raft log storage (raftdb)",
+    "TiKV node disks",
+    "Cloud volume snapshots"
+   ],
+   "description": "Older and default TiKV configurations have no built-in on-disk encryption, so all keys, values, MVCC versions, and Raft log entries sit in plaintext in RocksDB SST and WAL files. Theft of a disk, access to an EBS/volume snapshot, or compromise of the host OS exposes the entire dataset regardless of TLS in transit.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Backup exfiltration and tampered restore via BR to external storage",
+   "components": [
+    "TiKV-BR tool",
+    "External backup storage (S3/NFS/GCS)",
+    "TiKV nodes (backup SST generation)",
+    "Checksum/restore path"
+   ],
+   "description": "BR produces full-cluster backups to object storage that are often unencrypted and protected only by the storage bucket's ACLs, so an attacker with bucket read access obtains the entire database. An attacker with write access can modify backup files before a restore; if checksum validation is skipped or the attacker controls both, corrupted or backdoored data is ingested back into the cluster as trusted SST files.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Memory corruption through C/C++ dependencies parsing untrusted data",
+   "components": [
+    "RocksDB (C++)",
+    "OpenSSL",
+    "gRPC C core",
+    "SST ingestion (IngestExternalFile)"
+   ],
+   "description": "Although TiKV is written in Rust, it links memory-unsafe C++ code (RocksDB, gRPC core, OpenSSL) into the same process. Malformed SST files delivered through a compromised backup/restore or ingest path, or crafted TLS/gRPC traffic, can trigger memory-corruption bugs in these libraries, yielding remote code execution on a TiKV node and full access to everything the process holds, including data of all co-located Regions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Raft disruption via network partition or heartbeat interference",
+   "components": [
+    "Raft consensus (raftstore)",
+    "TiKV peer network",
+    "Region leaders"
+   ],
+   "description": "An attacker who can delay or drop inter-node Raft traffic (via SDN manipulation, compromised overlay network, or targeted flooding) forces repeated leader elections and prevents entries from reaching majority commit. Writes for affected Regions stop entirely and, in multi-Region partitions, large fractions of the keyspace become unavailable, violating TiKV's availability guarantee while the majority quorum exists.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Resource exhaustion through expensive scan and coprocessor requests",
+   "components": [
+    "Coprocessor / distributed query executors",
+    "TiKV read pool",
+    "gRPC streaming API",
+    "RocksDB iterators"
+   ],
+   "description": "Because TiKV accepts requests from any reachable client, an attacker can issue unbounded range scans, large aggregations, and concurrent coprocessor tasks that consume CPU, memory, and disk I/O on the Region leaders. There is no per-tenant quota enforcement at the TiKV layer, so a single malicious client can degrade or take down query capacity for all legitimate workloads.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Transaction lock poisoning against the Percolator layer",
+   "components": [
+    "Transaction layer (Percolator prewrite/commit)",
+    "MVCC lock column family",
+    "Lock resolver",
+    "TiKV scheduler/latches"
+   ],
+   "description": "A malicious client can prewrite locks on hot keys and then abandon the transactions, leaving stale primary and secondary locks behind. Legitimate readers and writers hitting those keys must run the lock-resolution protocol (TTL waits, rollback checks against the primary), serializing access to hot data and inflating latency; at scale this acts as a targeted denial of service on chosen rows or ranges.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "GC safepoint manipulation causes version accumulation and disk exhaustion",
+   "components": [
+    "MVCC garbage collection",
+    "PD GC safepoint",
+    "RocksDB storage",
+    "PD metadata"
+   ],
+   "description": "A client or attacker who can pin an old GC safepoint (long-running stale transaction, or direct interference with PD's safepoint state) prevents compaction of obsolete MVCC versions. RocksDB then accumulates unbounded versions of every updated key, inflating storage and degrading scan performance until disks fill and TiKV nodes fail.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Exposed status, metrics, and profiling endpoints leak internals and enable runtime manipulation",
+   "components": [
+    "TiKV status server (port 20180)",
+    "pprof/profiling endpoints",
+    "Prometheus metrics",
+    "PD dashboard and diagnostics"
+   ],
+   "description": "TiKV's HTTP status interface exposes metrics, configuration, and CPU/heap profiling endpoints that are frequently left reachable in cluster networks. These disclose version information, internal state, and memory contents useful for exploit development, and profiling or config-changing endpoints can be invoked repeatedly to consume resources or alter runtime behavior such as log levels.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Clock manipulation skews the TSO and breaks transaction ordering",
+   "components": [
+    "Timestamp Oracle (TSO)",
+    "PD nodes",
+    "Host NTP/time synchronization"
+   ],
+   "description": "The TSO's physical time component derives from the PD leader's system clock. An attacker who manipulates NTP or the host clock on PD nodes can force large timestamp jumps or regressions, triggering PD's timestamp-validation failures or producing out-of-order timestamps that corrupt snapshot isolation boundaries for in-flight and historical transactions.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Absence of audit logging prevents attribution of malicious access",
+   "components": [
+    "TiKV gRPC API",
+    "PD API",
+    "Client access path"
+   ],
+   "description": "TiKV has no built-in audit trail recording which client performed which key operations, so reads and writes made through stolen credentials or the unauthenticated KV API leave no attributable record. After an intrusion, operators cannot determine what data was read or modified, defeating incident response and compliance obligations.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Malicious or coerced peer removal destroys Region quorum and data",
+   "components": [
+    "PD operators (ConfChange)",
+    "Raft membership changes",
+    "TiKV stores",
+    "Tombstone store handling"
+   ],
+   "description": "Membership changes (adding/removing peers, taking stores offline) are driven by PD and executed by Raft ConfChange. An attacker who gains PD control, or who combines store removal with simultaneous node disruption, can shrink Regions below their replication factor; losing the remaining replicas makes the Region permanently unavailable and can cause acknowledged data loss that Raft cannot recover without majority.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Weak certificate lifecycle undermines the TLS trust model",
+   "components": [
+    "TLS certificates (TiKV, PD, client)",
+    "OpenSSL",
+    "Cluster CA",
+    "Certificate rotation process"
+   ],
+   "description": "TiKV's entire authentication story rests on mutual TLS with operator-managed certificates, and long-lived shared certificates without hostname verification or rotation are common. A single leaked node or client private key lets an attacker impersonate a store to PD, join the Raft group, or MITM clients, and the compromise persists until a fleet-wide rotation is performed.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated direct gRPC access bypasses SQL-layer authorization\",\n      \"components\": [\"TiKV node gRPC service (port 20160)\", \"PD client gRPC service (port 2379)\", \"KV API\", \"Raw/Txn clients\"],\n      \"description\": \"TiKV itself has no user-level authentication or RBAC; role-based access control is enforced in the SQL layer (TiDB), which TiKV blindly trusts. Any host that can reach the TiKV and PD ports can use a raw or transactional client to read, write, or delete arbitrary keys, completely bypassing the SQL-layer permission model. In flat Kubernetes or cloud networks this turns any compromised pod into full database compromise.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Rogue TiKV store joins the cluster and exfiltrates Region data\",\n      \"components\": [\"Placement Driver (PD)\", \"TiKV node (store)\", \"Raft replication / snapshot transfer\", \"PD store registration\"],\n      \"description\": \"Without mutual TLS between stores and PD, an attacker standing up a fake TiKV node can register it as a store with PD. PD's scheduler will then treat it as a legitimate replica target and stream Region snapshots containing real tenant data to it, giving the attacker a full copy of whichever Regions are scheduled. The rogue store can also serve malicious read responses for Regions where it becomes a peer.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"PD admin HTTP API abuse for malicious scheduling and topology manipulation\",\n      \"components\": [\"Placement Driver (PD) HTTP API (port 2379)\", \"PD scheduler\", \"Region placement rules\", \"Store management\"],\n      \"description\": \"PD exposes a powerful REST API for placement rules, store removal, leader transfer, and region movement, historically without strong authentication. An attacker can add placement rules directing replicas to attacker-controlled stores, evict peers until Regions lose quorum, or drain leaders to churn the cluster, and can read the full key-range-to-node topology map to plan further attacks.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"MITM and traffic interception when TLS is disabled or misconfigured\",\n      \"components\": [\"gRPC channels (client-to-TiKV, client-to-PD)\", \"TiKV inter-node Raft traffic\", \"PD-to-TiKV control channel\", \"TLS/OpenSSL configuration\"],\n      \"description\": \"Encryption in transit is optional and depends entirely on operator-supplied certificates; many deployments run plaintext gRPC. An attacker positioned on the network (compromised node, ARP/eBPF interception in a shared cluster) can read all keys, values, and transaction metadata in flight and inject forged Raft or client messages.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Denial of service against PD leader and Timestamp Oracle stalls all transactions\",\n      \"components\": [\"Placement Driver (PD)\", \"Timestamp Oracle (TSO)\", \"PD leader election (embedded etcd)\"],\n      \"description\": \"Every transaction requires a timestamp from PD's TSO, making the PD leader a cluster-wide choke point. Flooding TSO allocation requests, or repeatedly forcing PD leader re-election via targeted disruption, blocks timestamp issuance and therefore halts all transactional reads and writes across every TiKV node even though the data nodes themselves are healthy.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Plaintext data at rest in RocksDB files and Raft logs\",\n      \"components\": [\"RocksDB (SST files, WAL)\", \"Raft log storage (raftdb)\", \"TiKV node disks\", \"Cloud volume snapshots\"],\n      \"description\": \"Older and default TiKV configurations have no built-in on-disk encryption, so all keys, values, MVCC versions, and Raft log entries sit in plaintext in RocksDB SST and WAL files. Theft of a disk, access to an EBS/volume snapshot, or compromise of the host OS exposes the entire dataset regardless of TLS in transit.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Backup exfiltration and tampered restore via BR to external storage\",\n      \"components\": [\"TiKV-BR tool\", \"External backup storage (S3/NFS/GCS)\", \"TiKV nodes (backup SST generation)\", \"Checksum/restore path\"],\n      \"description\": \"BR produces full-cluster backups to object storage that are often unencrypted and protected only by the storage bucket's ACLs, so an attacker with bucket read access obtains the entire database. An attacker with write access can modify backup files before a restore; if checksum validation is skipped or the attacker controls both, corrupted or backdoored data is ingested back into the cluster as trusted SST files.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Memory corruption through C/C++ dependencies parsing untrusted data\",\n      \"components\": [\"RocksDB (C++)\", \"OpenSSL\", \"gRPC C core\", \"SST ingestion (IngestExternalFile)\"],\n      \"description\": \"Although TiKV is written in Rust, it links memory-unsafe C++ code (RocksDB, gRPC core, OpenSSL) into the same process. Malformed SST files delivered through a compromised backup/restore or ingest path, or crafted TLS/gRPC traffic, can trigger memory-corruption bugs in these libraries, yielding remote code execution on a TiKV node and full access to everything the process holds, including data of all co-located Regions.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Raft disruption via network partition or heartbeat interference\",\n      \"components\": [\"Raft consensus (raftstore)\", \"TiKV peer network\", \"Region leaders\"],\n      \"description\": \"An attacker who can delay or drop inter-node Raft traffic (via SDN manipulation, compromised overlay network, or targeted flooding) forces repeated leader elections and prevents entries from reaching majority commit. Writes for affected Regions stop entirely and, in multi-Region partitions, large fractions of the keyspace become unavailable, violating TiKV's availability guarantee while the majority quorum exists.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Resource exhaustion through expensive scan and coprocessor requests\",\n      \"components\": [\"Coprocessor / distributed query executors\", \"TiKV read pool\", \"gRPC streaming API\", \"RocksDB iterators\"],\n      \"description\": \"Because TiKV accepts requests from any reachable client, an attacker can issue unbounded range scans, large aggregations, and concurrent coprocessor tasks that consume CPU, memory, and disk I/O on the Region leaders. There is no per-tenant quota enforcement at the TiKV layer, so a single malicious client can degrade or take down query capacity for all legitimate workloads.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Transaction lock poisoning against the Percolator layer\",\n      \"components\": [\"Transaction layer (Percolator prewrite/commit)\", \"MVCC lock column family\", \"Lock resolver\", \"TiKV scheduler/latches\"],\n      \"description\": \"A malicious client can prewrite locks on hot keys and then abandon the transactions, leaving stale primary and secondary locks behind. Legitimate readers and writers hitting those keys must run the lock-resolution protocol (TTL waits, rollback checks against the primary), serializing access to hot data and inflating latency; at scale this acts as a targeted denial of service on chosen rows or ranges.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"GC safepoint manipulation causes version accumulation and disk exhaustion\",\n      \"components\": [\"MVCC garbage collection\", \"PD GC safepoint\", \"RocksDB storage\", \"PD metadata\"],\n      \"description\": \"A client or attacker who can pin an old GC safepoint (long-running stale transaction, or direct interference with PD's safepoint state) prevents compaction of obsolete MVCC versions. RocksDB then accumulates unbounded versions of every updated key, inflating storage and degrading scan performance until disks fill and TiKV nodes fail.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Exposed status, metrics, and profiling endpoints leak internals and enable runtime manipulation\",\n      \"components\": [\"TiKV status server (port 20180)\", \"pprof/profiling endpoints\", \"Prometheus metrics\", \"PD dashboard and diagnostics\"],\n      \"description\": \"TiKV's HTTP status interface exposes metrics, configuration, and CPU/heap profiling endpoints that are frequently left reachable in cluster networks. These disclose version information, internal state, and memory contents useful for exploit development, and profiling or config-changing endpoints can be invoked repeatedly to consume resources or alter runtime behavior such as log levels.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Clock manipulation skews the TSO and breaks transaction ordering\",\n      \"components\": [\"Timestamp Oracle (TSO)\", \"PD nodes\", \"Host NTP/time synchronization\"],\n      \"description\": \"The TSO's physical time component derives from the PD leader's system clock. An attacker who manipulates NTP or the host clock on PD nodes can force large timestamp jumps or regressions, triggering PD's timestamp-validation failures or producing out-of-order timestamps that corrupt snapshot isolation boundaries for in-flight and historical transactions.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Absence of audit logging prevents attribution of malicious access\",\n      \"components\": [\"TiKV gRPC API\", \"PD API\", \"Client access path\"],\n      \"description\": \"TiKV has no built-in audit trail recording which client performed which key operations, so reads and writes made through stolen credentials or the unauthenticated KV API leave no attributable record. After an intrusion, operators cannot determine what data was read or modified, defeating incident response and compliance obligations.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Malicious or coerced peer removal destroys Region quorum and data\",\n      \"components\": [\"PD operators (ConfChange)\", \"Raft membership changes\", \"TiKV stores\", \"Tombstone store handling\"],\n      \"description\": \"Membership changes (adding/removing peers, taking stores offline) are driven by PD and executed by Raft ConfChange. An attacker who gains PD control, or who combines store removal with simultaneous node disruption, can shrink Regions below their replication factor; losing the remaining replicas makes the Region permanently unavailable and can cause acknowledged data loss that Raft cannot recover without majority.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Weak certificate lifecycle undermines the TLS trust model\",\n      \"components\": [\"TLS certificates (TiKV, PD, client)\", \"OpenSSL\", \"Cluster CA\", \"Certificate rotation process\"],\n      \"description\": \"TiKV's entire authentication story rests on mutual TLS with operator-managed certificates, and long-lived shared certificates without hostname verification or rotation are common. A single leaked node or client private key lets an attacker impersonate a store to PD, join the Raft group, or MITM clients, and the compromise persists until a fleet-wide rotation is performed.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 4464,
+    "output_tokens": 4774,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 34001,
+    "thinking_tokens": 0,
+    "ttft_ms": 1917
+   },
+   "finish": "stop"
+  }
+ ]
+}

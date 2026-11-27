@@ -1,0 +1,218 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Broken object-level authorization (IDOR/BOLA) on photo and metadata access",
+   "components": [
+    "API Gateway",
+    "Upload Handler Lambda",
+    "Search Handler Lambda",
+    "Photo Metadata (DynamoDB)",
+    "Photos Bucket (S3)",
+    "Thumbnails Bucket (S3)"
+   ],
+   "description": "DynamoDB has no native row-level security, so if the Lambdas trust a client-supplied photoId/userId instead of deriving ownership from the validated Cognito JWT (sub claim), an authenticated attacker can enumerate or guess photo IDs to fetch, edit, or delete other users' photo metadata and objects. This yields full cross-tenant disclosure and tampering of private photos with only a valid Cognito account, no privilege escalation required.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Public or misconfigured S3 origin bypassing CloudFront/authorization",
+   "components": [
+    "Photos Bucket (S3)",
+    "Thumbnails Bucket (S3)",
+    "CloudFront CDN"
+   ],
+   "description": "If the Photos/Thumbnails buckets lack Origin Access Control (OAC) and S3 Block Public Access, or if bucket policies only restrict the console/API path but not direct S3 URLs, any unauthenticated internet user can enumerate and download private user photos directly from the S3 REST endpoint, skipping CloudFront, Cognito, and API Gateway entirely. This is a complete authentication bypass for the system's most sensitive asset (original images with embedded EXIF/GPS data).",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-tenant data leakage via shared Elasticsearch index and Elasticache",
+   "components": [
+    "Search Engine (ES)",
+    "Search Handler Lambda",
+    "Elasticache for Redis"
+   ],
+   "description": "The Metadata Extractor indexes all users' photo metadata into a single OpenSearch domain; if queries built by the Search Handler don't apply a mandatory owner/ACL filter (e.g., trusting client-supplied filters instead of the Cognito identity), a user's search can return other users' private photo metadata, tags, and face-recognition labels. Cached search results in Elasticache compound this if cache keys aren't partitioned per-user, serving one user's cached results to another.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Forged or replayed SNS/SQS processing events poisoning the pipeline",
+   "components": [
+    "Notification Topic (SNS)",
+    "Processing Queue (SQS)",
+    "Image Resizer Lambda",
+    "Metadata Extractor Lambda"
+   ],
+   "description": "If the SNS topic policy or SQS queue policy is broader than 'Upload Handler role only' (e.g., allows any authenticated AWS principal or is left at default), an attacker with any AWS footprint can publish fabricated S3 object references into the queue, causing the Resize/Metadata Lambdas to process attacker-chosen S3 keys. This can be used to exfiltrate or overwrite another tenant's thumbnails/metadata, or to flood the queue for denial of service and inflated Rekognition billing.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Malicious file upload exploiting image-processing pipeline",
+   "components": [
+    "Upload Handler Lambda",
+    "Image Resizer Lambda",
+    "Metadata Extractor Lambda",
+    "Photos Bucket (S3)"
+   ],
+   "description": "Because the Upload Handler accepts user-supplied files with image resize/metadata extraction happening asynchronously, an attacker can upload a crafted file (polyglot, decompression bomb, malformed EXIF, or a non-image disguised with an image extension) to trigger a vulnerability in the image library used by the Resizer, achieving Lambda RCE, memory/CPU exhaustion, or container escape toward the Lambda's IAM role (which can reach S3, DynamoDB, Rekognition).",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive Lambda IAM execution roles enabling lateral movement",
+   "components": [
+    "Upload Handler Lambda",
+    "Image Resizer Lambda",
+    "Metadata Extractor Lambda",
+    "Search Handler Lambda",
+    "Photo Metadata (DynamoDB)",
+    "Photos Bucket (S3)"
+   ],
+   "description": "If each Lambda's execution role grants broad wildcard access (e.g., s3:*, dynamodb:* on all tables) rather than least-privilege scoped to its specific bucket prefix/table, compromising any single function (e.g., via the malicious-upload vector above) gives the attacker the blast radius of every data store in the architecture rather than just the one that function needs. This turns a single-function compromise into full account-wide data exfiltration or destruction.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cognito token theft/replay and weak authorizer validation at API Gateway",
+   "components": [
+    "User Authentication (Cognito)",
+    "API Gateway",
+    "Mobile client"
+   ],
+   "description": "If the API Gateway Cognito authorizer doesn't validate token audience/issuer/expiry strictly, or if the mobile app stores JWTs/refresh tokens insecurely on-device, a stolen token lets an attacker impersonate the victim to upload photos, run searches, and read metadata as that user indefinitely until token/refresh-token revocation. Lack of MFA or weak Cognito password policy further lowers the bar for account takeover.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Rekognition data exposure and sensitive inference leakage",
+   "components": [
+    "Metadata Extractor Lambda",
+    "Image Analysis (Rekognition)",
+    "Photo Metadata (DynamoDB)",
+    "Search Engine (ES)"
+   ],
+   "description": "Image bytes sent to Rekognition produce face/label detections that are then stored in DynamoDB and indexed in Elasticsearch; if this derived biometric/identity data inherits the same weak access controls as the photo itself (per the IDOR/search leakage threats above), an attacker gains structured, searchable identity data (who appears in which photos) that is more sensitive and easier to mine at scale than raw images. This also creates regulatory exposure (biometric data under GDPR/BIPA) if retention/consent isn't enforced.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudFront misconfiguration exposing private-content signed URLs or allowing cache poisoning",
+   "components": [
+    "CloudFront CDN",
+    "Photos Bucket (S3)",
+    "Thumbnails Bucket (S3)"
+   ],
+   "description": "If private photos are served via CloudFront without signed URLs/cookies (relying only on OAC to the bucket, with no per-user authorization at the edge), any user with a direct object URL (e.g., leaked via logs, referrer headers, or guessed keys) can retrieve another user's private photo without re-authenticating. Additionally, missing cache-key normalization could let an attacker poison the shared CDN cache to serve incorrect or injected content to other users.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of idempotency/ordering checks enabling duplicate processing and metadata tampering",
+   "components": [
+    "Processing Queue (SQS)",
+    "Image Resizer Lambda",
+    "Metadata Extractor Lambda",
+    "Photo Metadata (DynamoDB)"
+   ],
+   "description": "SQS's at-least-once delivery combined with no idempotency key/version check in the Resize/Metadata handlers means a retried or duplicated message can cause a stale thumbnail or metadata write to overwrite a newer one (e.g., after a user deletes or replaces a photo), corrupting the record a victim believes is current. This is a lower-severity but concrete data-integrity gap inherent to the decoupled event architecture.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lambda environment variable / secrets exposure",
+   "components": [
+    "Upload Handler Lambda",
+    "Image Resizer Lambda",
+    "Metadata Extractor Lambda",
+    "Search Handler Lambda"
+   ],
+   "description": "If database connection strings, Elasticsearch credentials, or third-party API keys are stored as plaintext Lambda environment variables rather than in Secrets Manager/SSM with KMS encryption, anyone with lambda:GetFunctionConfiguration permission (including over-permissioned CI/CD roles or other compromised functions) can read these secrets and pivot to the Elasticsearch domain or DynamoDB table outside the application's intended access path.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of service via unauthenticated or under-throttled search/upload endpoints",
+   "components": [
+    "API Gateway",
+    "Search Handler Lambda",
+    "Upload Handler Lambda",
+    "Search Engine (ES)"
+   ],
+   "description": "Without per-user rate limiting/usage plans at API Gateway, an attacker (or a single compromised account) can flood the Upload or Search endpoints, driving up Lambda concurrency, Rekognition API costs, and Elasticsearch query load to the point of throttling legitimate users or causing a large unplanned AWS bill (economic denial of sustainability).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient audit logging enabling repudiation of upload/delete/search actions",
+   "components": [
+    "API Gateway",
+    "Upload Handler Lambda",
+    "Photo Metadata (DynamoDB)",
+    "Photos Bucket (S3)"
+   ],
+   "description": "If CloudTrail data events for S3 object access and detailed Lambda/API Gateway access logs are not enabled, a malicious insider or external attacker who deletes, tampers with, or exfiltrates photos/metadata leaves no forensic trail, and legitimate users can deny having performed destructive actions (e.g., deleting another's shared photo), hampering incident response and accountability.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    \"Original photo objects in the Photos Bucket (S3) - may contain PII/EXIF geolocation, faces\",\n    \"Thumbnail objects in the Thumbnails Bucket (S3)\",\n    \"Photo Metadata table in DynamoDB (ownership, access-control attributes, tags, Rekognition labels, geotags)\",\n    \"Search Engine (ES/OpenSearch) index containing denormalized photo metadata, potentially across users\",\n    \"Cognito user pool: identities, JWTs/refresh tokens, user attributes, MFA state\",\n    \"IAM execution roles for Upload Handler, Image Resizer, Metadata Extractor, Search Handler (privilege boundary to S3/DynamoDB/ES/Rekognition)\",\n    \"SNS Notification Topic and SQS Processing Queue (message integrity, who can publish/subscribe)\",\n    \"Elasticache for Redis cache layer (cached search results/sessions - may leak cross-tenant data if not partitioned)\",\n    \"API Gateway route/authorizer configuration (the only sanctioned entry to backend logic)\",\n    \"CloudFront distribution config and signed URL/cookie keys (controls who can fetch private photos/thumbnails from S3 origin)\",\n    \"Rekognition analysis results (face/label data - sensitive if re-identifying individuals)\",\n    \"Lambda function code/environment variables (secrets, API keys, DB connection strings)\"\n  ],\n  \"entry_points\": [\n    \"Mobile client -> CloudFront CDN (website/content access)\",\n    \"Mobile client -> API Gateway (all authenticated API requests: upload, search, get photos)\",\n    \"API Gateway -> Cognito (authentication/token validation)\",\n    \"API Gateway -> Upload Handler Lambda (photo upload, file content and metadata supplied by user)\",\n    \"API Gateway -> Search Handler Lambda (user-supplied search queries)\",\n    \"CloudFront -> S3 origins (Photos Bucket, Thumbnails Bucket) for direct object retrieval\",\n    \"SNS Topic (who can publish events that trigger downstream processing)\",\n    \"SQS Processing Queue (consumed by Resize Handler and Metadata Extractor; any unauthorized publisher could inject forged processing events)\",\n    \"Metadata Extractor -> Rekognition (image bytes sent to AWS ML service)\"\n  ],\n  \"trust_boundaries\": [\n    \"Internet/unauthenticated Mobile client <-> CloudFront/API Gateway edge\",\n    \"API Gateway (authenticated perimeter) <-> Cognito identity provider\",\n    \"API Gateway/Lambda (application logic, assumes validated JWT + authz) <-> Upload/Resize/Metadata/Search Lambdas (each with distinct IAM role)\",\n    \"Lambda execution roles <-> S3 buckets (object-level read/write permissions, bucket policy vs IAM role)\",\n    \"Lambda execution roles <-> DynamoDB table (row/item-level access control is application-enforced, not native)\",\n    \"Event producers (Upload Handler) <-> SNS/SQS <-> Event consumers (Resize/Metadata handlers) - decoupled trust, message authenticity not inherently verified downstream\",\n    \"Metadata Extractor Lambda <-> Rekognition (AWS service boundary, data leaves app's direct custody)\",\n    \"Search Handler <-> Elasticsearch/OpenSearch domain and Elasticache (shared multi-tenant data store boundary)\",\n    \"CloudFront <-> S3 origin (public vs private bucket access, OAC/OAI boundary)\"\n  ],\n  \"attackers\": [\n    \"Unauthenticated external attacker probing CloudFront/API Gateway for open photo URLs, misconfigured bucket policies, or public S3 objects\",\n    \"Authenticated malicious user (valid Cognito account) attempting IDOR/BOLA against another user's photos, metadata, or search results (cross-tenant data access)\",\n    \"Compromised or malicious mobile client / stolen JWT replaying tokens or forging upload requests\",\n    \"Insider/compromised CI-CD or Lambda deployment pipeline injecting code into Upload/Resize/Metadata/Search Lambdas\",\n    \"Attacker with S3 write access (via misconfigured bucket policy or leaked credentials) uploading malicious images (image-parsing exploits, zip bombs, decompression attacks on resize) to trigger RCE or DoS in Resize/Metadata Lambdas\",\n    \"Attacker abusing SNS/SQS if topic/queue policies are permissive, injecting forged processing events to trigger unauthorized Rekognition calls or metadata writes (cost/DoS and data poisoning)\",\n    \"Attacker targeting Elasticsearch domain directly if it lacks VPC isolation/fine-grained access control, exfiltrating the full cross-user search index\",\n    \"Attacker exploiting overly broad Lambda IAM roles (privilege escalation / lateral movement from one compromised function, e.g., Metadata Extractor, to full S3/DynamoDB access)\"\n  ],\n  \"steps\": [\n    \"1. Map identity and authorization: verify how Cognito-issued identity flows from API Gateway into each Lambda and whether per-user authorization is enforced at the DynamoDB/S3/ES layer (root cause for most other findings)\",\n    \"2. Analyze the public ingress boundary: CloudFront and API Gateway configuration (WAF, signed URLs/cookies, CORS, throttling, request validation)\",\n    \"3. Analyze the upload path: Upload Handler Lambda input validation, S3 bucket policy/ACLs, object key design (predictable IDs enabling IDOR), and file-type/size handling\",\n    \"4. Analyze the async event pipeline: SNS topic and SQS queue access policies, message schema trust, idempotency and replay protections consumed by Resize/Metadata Lambdas\",\n    \"5. Analyze the processing Lambdas' IAM roles for least privilege (Resize, Metadata Extractor, Search Handler) and their interaction with Rekognition (data residency, cost abuse)\",\n    \"6. Analyze data-at-rest stores: DynamoDB item-level access control, S3 bucket encryption/public access block, Elasticsearch domain network/access policy, Elasticache data partitioning\",\n    \"7. Analyze the search/read path: Search Handler query construction (injection into ES queries), cache poisoning/cross-tenant leakage via Elasticache\",\n    \"8. Cross-cutting review: logging/monitoring coverage (CloudTrail, VPC Flow Logs, Lambda logs) and secrets management across all components, to assess detection and response capability for the above threats\"\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 2319,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 1410,
+    "factory_credits": 10983,
+    "thinking_tokens": 0,
+    "ttft_ms": 2243
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "{\"threats\": [{\"name\": \"Broken object-level authorization (IDOR/BOLA) on photo and metadata access\", \"components\": [\"API Gateway\", \"Upload Handler Lambda\", \"Search Handler Lambda\", \"Photo Metadata (DynamoDB)\", \"Photos Bucket (S3)\", \"Thumbnails Bucket (S3)\"], \"description\": \"DynamoDB has no native row-level security, so if the Lambdas trust a client-supplied photoId/userId instead of deriving ownership from the validated Cognito JWT (sub claim), an authenticated attacker can enumerate or guess photo IDs to fetch, edit, or delete other users' photo metadata and objects. This yields full cross-tenant disclosure and tampering of private photos with only a valid Cognito account, no privilege escalation required.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Public or misconfigured S3 origin bypassing CloudFront/authorization\", \"components\": [\"Photos Bucket (S3)\", \"Thumbnails Bucket (S3)\", \"CloudFront CDN\"], \"description\": \"If the Photos/Thumbnails buckets lack Origin Access Control (OAC) and S3 Block Public Access, or if bucket policies only restrict the console/API path but not direct S3 URLs, any unauthenticated internet user can enumerate and download private user photos directly from the S3 REST endpoint, skipping CloudFront, Cognito, and API Gateway entirely. This is a complete authentication bypass for the system's most sensitive asset (original images with embedded EXIF/GPS data).\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Cross-tenant data leakage via shared Elasticsearch index and Elasticache\", \"components\": [\"Search Engine (ES)\", \"Search Handler Lambda\", \"Elasticache for Redis\"], \"description\": \"The Metadata Extractor indexes all users' photo metadata into a single OpenSearch domain; if queries built by the Search Handler don't apply a mandatory owner/ACL filter (e.g., trusting client-supplied filters instead of the Cognito identity), a user's search can return other users' private photo metadata, tags, and face-recognition labels. Cached search results in Elasticache compound this if cache keys aren't partitioned per-user, serving one user's cached results to another.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Forged or replayed SNS/SQS processing events poisoning the pipeline\", \"components\": [\"Notification Topic (SNS)\", \"Processing Queue (SQS)\", \"Image Resizer Lambda\", \"Metadata Extractor Lambda\"], \"description\": \"If the SNS topic policy or SQS queue policy is broader than 'Upload Handler role only' (e.g., allows any authenticated AWS principal or is left at default), an attacker with any AWS footprint can publish fabricated S3 object references into the queue, causing the Resize/Metadata Lambdas to process attacker-chosen S3 keys. This can be used to exfiltrate or overwrite another tenant's thumbnails/metadata, or to flood the queue for denial of service and inflated Rekognition billing.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Malicious file upload exploiting image-processing pipeline\", \"components\": [\"Upload Handler Lambda\", \"Image Resizer Lambda\", \"Metadata Extractor Lambda\", \"Photos Bucket (S3)\"], \"description\": \"Because the Upload Handler accepts user-supplied files with image resize/metadata extraction happening asynchronously, an attacker can upload a crafted file (polyglot, decompression bomb, malformed EXIF, or a non-image disguised with an image extension) to trigger a vulnerability in the image library used by the Resizer, achieving Lambda RCE, memory/CPU exhaustion, or container escape toward the Lambda's IAM role (which can reach S3, DynamoDB, Rekognition).\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"Overly permissive Lambda IAM execution roles enabling lateral movement\", \"components\": [\"Upload Handler Lambda\", \"Image Resizer Lambda\", \"Metadata Extractor Lambda\", \"Search Handler Lambda\", \"Photo Metadata (DynamoDB)\", \"Photos Bucket (S3)\"], \"description\": \"If each Lambda's execution role grants broad wildcard access (e.g., s3:*, dynamodb:* on all tables) rather than least-privilege scoped to its specific bucket prefix/table, compromising any single function (e.g., via the malicious-upload vector above) gives the attacker the blast radius of every data store in the architecture rather than just the one that function needs. This turns a single-function compromise into full account-wide data exfiltration or destruction.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Cognito token theft/replay and weak authorizer validation at API Gateway\", \"components\": [\"User Authentication (Cognito)\", \"API Gateway\", \"Mobile client\"], \"description\": \"If the API Gateway Cognito authorizer doesn't validate token audience/issuer/expiry strictly, or if the mobile app stores JWTs/refresh tokens insecurely on-device, a stolen token lets an attacker impersonate the victim to upload photos, run searches, and read metadata as that user indefinitely until token/refresh-token revocation. Lack of MFA or weak Cognito password policy further lowers the bar for account takeover.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Rekognition data exposure and sensitive inference leakage\", \"components\": [\"Metadata Extractor Lambda\", \"Image Analysis (Rekognition)\", \"Photo Metadata (DynamoDB)\", \"Search Engine (ES)\"], \"description\": \"Image bytes sent to Rekognition produce face/label detections that are then stored in DynamoDB and indexed in Elasticsearch; if this derived biometric/identity data inherits the same weak access controls as the photo itself (per the IDOR/search leakage threats above), an attacker gains structured, searchable identity data (who appears in which photos) that is more sensitive and easier to mine at scale than raw images. This also creates regulatory exposure (biometric data under GDPR/BIPA) if retention/consent isn't enforced.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"CloudFront misconfiguration exposing private-content signed URLs or allowing cache poisoning\", \"components\": [\"CloudFront CDN\", \"Photos Bucket (S3)\", \"Thumbnails Bucket (S3)\"], \"description\": \"If private photos are served via CloudFront without signed URLs/cookies (relying only on OAC to the bucket, with no per-user authorization at the edge), any user with a direct object URL (e.g., leaked via logs, referrer headers, or guessed keys) can retrieve another user's private photo without re-authenticating. Additionally, missing cache-key normalization could let an attacker poison the shared CDN cache to serve incorrect or injected content to other users.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Lack of idempotency/ordering checks enabling duplicate processing and metadata tampering\", \"components\": [\"Processing Queue (SQS)\", \"Image Resizer Lambda\", \"Metadata Extractor Lambda\", \"Photo Metadata (DynamoDB)\"], \"description\": \"SQS's at-least-once delivery combined with no idempotency key/version check in the Resize/Metadata handlers means a retried or duplicated message can cause a stale thumbnail or metadata write to overwrite a newer one (e.g., after a user deletes or replaces a photo), corrupting the record a victim believes is current. This is a lower-severity but concrete data-integrity gap inherent to the decoupled event architecture.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Lambda environment variable / secrets exposure\", \"components\": [\"Upload Handler Lambda\", \"Image Resizer Lambda\", \"Metadata Extractor Lambda\", \"Search Handler Lambda\"], \"description\": \"If database connection strings, Elasticsearch credentials, or third-party API keys are stored as plaintext Lambda environment variables rather than in Secrets Manager/SSM with KMS encryption, anyone with lambda:GetFunctionConfiguration permission (including over-permissioned CI/CD roles or other compromised functions) can read these secrets and pivot to the Elasticsearch domain or DynamoDB table outside the application's intended access path.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Denial of service via unauthenticated or under-throttled search/upload endpoints\", \"components\": [\"API Gateway\", \"Search Handler Lambda\", \"Upload Handler Lambda\", \"Search Engine (ES)\"], \"description\": \"Without per-user rate limiting/usage plans at API Gateway, an attacker (or a single compromised account) can flood the Upload or Search endpoints, driving up Lambda concurrency, Rekognition API costs, and Elasticsearch query load to the point of throttling legitimate users or causing a large unplanned AWS bill (economic denial of sustainability).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insufficient audit logging enabling repudiation of upload/delete/search actions\", \"components\": [\"API Gateway\", \"Upload Handler Lambda\", \"Photo Metadata (DynamoDB)\", \"Photos Bucket (S3)\"], \"description\": \"If CloudTrail data events for S3 object access and detailed Lambda/API Gateway access logs are not enabled, a malicious insider or external attacker who deletes, tampers with, or exfiltrates photos/metadata leaves no forensic trail, and legitimate users can deny having performed destructive actions (e.g., deleting another's shared photo), hampering incident response and accountability.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 3436,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 3639,
+    "factory_credits": 17680,
+    "thinking_tokens": 0,
+    "ttft_ms": 2278
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,310 @@
+{
+ "system": "push-notification-service",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Unauthenticated invocation of the Notification Processor via API Gateway (missing or weak authorizer)",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS",
+    "DynamoDB"
+   ],
+   "description": "The API Gateway route (flow 2) is the only internet-exposed surface; if it lacks a Cognito/IAM/Lambda authorizer or relies only on a static API key, any internet attacker can call the Notification Processor directly with zero prior access. Each forged request is fanned out to SNS/Pinpoint publishes and DynamoDB writes, turning the entire push channel into a public spam and phishing interface. The attacker gains the ability to push arbitrary content to every user device and to plant attacker-chosen records in the token registry.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Device token hijacking via unverified token registration",
+   "components": [
+    "Notification Processor Lambda",
+    "DynamoDB",
+    "SNS",
+    "Pinpoint",
+    "User Devices"
+   ],
+   "description": "The Notification Processor stores client-supplied APNs/FCM tokens in DynamoDB (flow 3a) without proving the submitting user actually owns the token. A malicious app user registers a victim's token under their own account, or their own token under the victim's, so subsequent publishes (flows 4-6) are redirected to the attacker's device. The attacker silently receives the victim's notifications, including OTPs and private messages, or causes the victim to stop receiving critical alerts.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Direct publish to the SNS topic or Pinpoint project via permissive resource policy",
+   "components": [
+    "SNS",
+    "Pinpoint",
+    "User Devices"
+   ],
+   "description": "If the SNS topic or Pinpoint project policy allows wildcard principals, cross-account access, or is shared with over-privileged IAM users, an attacker publishes directly to devices (flows 5a/6), bypassing API Gateway and the Notification Processor entirely. Every subscribed device receives attacker-crafted content through the OS-trusted push channel. This is the system's maximum blast radius: one policy flaw reaches all users with no application-layer logging or validation in the path.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of the Lambda functions (poisoned dependency or CI/CD pipeline)",
+   "components": [
+    "Notification Processor Lambda",
+    "Error Handler Lambda",
+    "DynamoDB",
+    "SNS"
+   ],
+   "description": "A malicious dependency in either function's package, or a compromised deployment pipeline, exfiltrates the function's temporary role credentials or deploys attacker code that inherits the role outright. With the Notification Processor's credentials the attacker reads the DynamoDB token registry, publishes to SNS, and dumps CloudWatch logs without ever touching API Gateway. Because the role spans DynamoDB, Analytics, SNS, SQS, and logs, a single supply-chain foothold cascades to nearly every asset.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Over-broad wildcarded IAM roles turn any single flaw into account-wide access",
+   "components": [
+    "Notification Processor Lambda",
+    "Error Handler Lambda",
+    "DynamoDB",
+    "SQS Error Queue",
+    "CloudWatch Logs"
+   ],
+   "description": "If the Lambda roles use wildcarded resources (sns:Publish on *, dynamodb:* on *) instead of ARN-scoped permissions to the specific table, topic, queue, and log groups, any code-level flaw in either function becomes a full data-layer compromise. An attacker with one injection or SSRF in the Notification Processor pivots to reading the entire DynamoDB table and publishing to any topic. The Error Handler is especially dangerous if its role mirrors the processor's despite its narrow retry-and-log job.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Push content injection enables phishing through the trusted notification channel",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS",
+    "Pinpoint",
+    "User Devices"
+   ],
+   "description": "Client-supplied title, body, and deep-link fields pass from API Gateway through the Notification Processor into SNS/Pinpoint message bodies without sanitization or schema limits. An attacker crafts a notification that visually impersonates the app's own UI \u2014 urgent security warnings, payment prompts, malicious deep links \u2014 which users instinctively trust because it arrives via the OS push channel. Combined with weak API auth or token hijacking, this becomes targeted or mass phishing against every user.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service: API Gateway flooding amplified into SNS publish storms and DynamoDB throttling",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS",
+    "DynamoDB",
+    "Pinpoint"
+   ],
+   "description": "Without API Gateway throttling and request validation, an internet attacker floods flow 1; each cheap request triggers a DynamoDB write (3a), an Analytics event (3b), and an SNS publish (4), amplifying input cost many-fold downstream. DynamoDB throttling or SNS/Pinpoint publish quotas then exhaust, silencing notifications for all users simultaneously. The service's core function fails globally from a low-skill, low-cost attack.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Plaintext device tokens and notification history readable in DynamoDB by any over-privileged principal",
+   "components": [
+    "DynamoDB",
+    "Notification Processor Lambda"
+   ],
+   "description": "The DynamoDB table is the authoritative user-to-device registry; if tokens and message history are stored unencrypted, or encrypted but readable under broad IAM, any principal holding the table ARN can dump it directly, bypassing all application-layer checks. The attacker gains the complete user-device graph for targeted phishing, user enumeration, and token replay against APNs/FCM. This path never generates an API Gateway or Lambda log entry, making it quiet as well as complete.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Device tokens, PII, and raw payloads leaked into CloudWatch logs",
+   "components": [
+    "CloudWatch Logs",
+    "API Gateway",
+    "Notification Processor Lambda",
+    "Error Handler Lambda"
+   ],
+   "description": "API Gateway access logs (L1) and both functions' logs (L2, L3) routinely capture full request bodies, device tokens, user identifiers, and exception stack traces during debugging. Any principal with logs:GetLogEvents can read these quietly \u2014 a much lower-signal exfiltration path than DynamoDB, and one that security teams monitor less. Log read access is functionally equivalent to data access for the token registry and message history.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Trusted message injection into the SQS Error Queue",
+   "components": [
+    "SQS Error Queue",
+    "Error Handler Lambda",
+    "Notification Processor Lambda"
+   ],
+   "description": "The Error Handler consumes queue messages (flow E2) as if they originated from the Notification Processor; if the queue policy permits any other principal to send, an attacker injects crafted 'error' records that the handler processes as trusted input. Depending on the handler's behavior \u2014 retries, DynamoDB writes, re-publishes \u2014 this yields data tampering, unintended privilege use, or a persistent processing loop. The asynchronous handoff has no request-level authentication, making it a classic blind spot.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "App-embedded API keys extracted from the binary and replayed at scale",
+   "components": [
+    "Mobile App",
+    "API Gateway"
+   ],
+   "description": "Any user can reverse-engineer the mobile app binary and extract embedded API keys, client IDs, or endpoint configuration, which are effectively public once shipped. An attacker replays them against API Gateway programmatically, enabling scripted spam, enumeration, and cost abuse that per-user throttling cannot distinguish from legitimate traffic. If the key is the only gate on flow 2, this is indistinguishable from the missing-authorizer threat but with better automation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Failed payloads with full PII and tokens lingering in the Error Queue",
+   "components": [
+    "SQS Error Queue",
+    "Notification Processor Lambda",
+    "Error Handler Lambda"
+   ],
+   "description": "Error messages written on flow E1 typically embed the original notification payload, device tokens, and stack traces to aid debugging. If the queue policy is loose or there is no message retention limit, an attacker with receive permission harvests the very secrets the main path protects. The queue is a less-obvious exfiltration point than DynamoDB or the API and often holds data the attacker's own malformed requests caused to be stored.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Stale or stolen device tokens never pruned keep working against APNs/FCM",
+   "components": [
+    "SNS",
+    "Pinpoint",
+    "DynamoDB",
+    "User Devices"
+   ],
+   "description": "Once SNS/Pinpoint hand off to the external providers (flows 5a/6), delivery depends solely on device-token ownership, outside the reach of AWS IAM. If the Notification Processor never removes tokens the providers report as invalid, a token stolen from logs, DynamoDB, or a rooted device keeps receiving the victim's notifications indefinitely. There is no server-side kill switch short of provider-side token rotation.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Push interception and local notification spoofing on rooted devices",
+   "components": [
+    "User Devices",
+    "Mobile App",
+    "SNS",
+    "Pinpoint"
+   ],
+   "description": "On a rooted device, malware reads push payloads as they arrive, steals the device token from the app's keychain, and can post fake local notifications visually indistinguishable from real ones. The attacker harvests message content, including OTPs and private data, and phishes the user with fabricated 'app' alerts. The server cannot assume client-side secrecy for anything delivered through this channel.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "User and token enumeration via differential API responses",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "DynamoDB"
+   ],
+   "description": "If the Notification Processor returns different error codes, messages, or response timing for existing versus nonexistent users or device tokens, an unauthenticated attacker can enumerate the user base and probe which tokens are live. Enumerated tokens feed directly into token-hijacking and targeted phishing; enumerated users enable spear-phish campaigns. This reconnaissance is cheap because flow 1 is publicly reachable.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Pinpoint endpoint, segment, and campaign data exposure",
+   "components": [
+    "Pinpoint",
+    "Notification Processor Lambda"
+   ],
+   "description": "The Pinpoint project holds endpoints, segments, and campaign configuration \u2014 effectively the full user/device targeting graph used for enhanced push (flows 5b/6). Any principal with pinpoint:GetEndpoints or segment read permissions via loose IAM extracts the entire targeting dataset without touching DynamoDB. Campaign configuration may also be modifiable, letting an attacker redirect or corrupt mass-messaging behavior.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "MITM of app-to-API Gateway traffic without TLS certificate pinning",
+   "components": [
+    "Mobile App",
+    "API Gateway"
+   ],
+   "description": "If the mobile app does not pin TLS certificates, a network-level attacker intercepts or alters flow 1, reading submitted device tokens and notification payloads in transit. The attacker can also inject forged notification requests under a user's session, or capture session tokens for later replay. The mobile client is the weakest endpoint of the internet boundary.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Log injection forges CloudWatch entries and corrupts detection",
+   "components": [
+    "CloudWatch Logs",
+    "API Gateway",
+    "Notification Processor Lambda"
+   ],
+   "description": "Attacker-controlled fields \u2014 user IDs, message bodies, error text \u2014 flow unescaped into L1-L3 log entries, letting an attacker forge log lines that mimic legitimate activity using newlines and control characters. This undermines the system's only detection source and gives an attacker repudiable cover for the publish and data-access attacks elsewhere in this model. Forensics after an incident become unreliable.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Poison message crash-loops the Error Handler and stalls error processing",
+   "components": [
+    "SQS Error Queue",
+    "Error Handler Lambda"
+   ],
+   "description": "A malformed or oversized queue message \u2014 injected or the product of a genuine failure \u2014 makes the Error Handler throw repeatedly, with the message returning to the queue on each retry. Without a maxReceiveCount limit and a dead-letter queue, the handler burns concurrency and cost in a loop while legitimate errors pile up unprocessed. One bad message becomes a sustained outage of the entire error path.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Raw PII over-shared to the Analytics pipeline",
+   "components": [
+    "Notification Processor Lambda",
+    "Analytics"
+   ],
+   "description": "Flow 3b forwards notification data to Analytics; if it includes full payloads, device tokens, or user identifiers rather than aggregated events, sensitive data lands in a service with its own, often broader, permission model. Any principal with Analytics access reads user behavior and message content without ever touching DynamoDB or the API. Data minimization fails at exactly the fan-out point where the Notification Processor's role is easiest to over-scope.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    {\n      \"id\": \"A1\",\n      \"name\": \"Device push tokens (APNs/FCM)\",\n      \"description\": \"Stored in DynamoDB by the Notification Processor and used to publish to SNS/Pinpoint. Anyone who can read the table, the Lambda's traffic, or its role credentials can push arbitrary content to any user device.\",\n      \"components\": [\"DynamoDB\", \"Notification Processor Lambda\", \"SNS\", \"Pinpoint\"]\n    },\n    {\n      \"id\": \"A2\",\n      \"name\": \"Notification payloads and user PII\",\n      \"description\": \"Enter via API Gateway, processed by the Notification Processor, persisted to DynamoDB and Analytics, delivered to User Devices. Both confidentiality (who reads messages) and integrity (who can forge them) matter.\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"DynamoDB\", \"Analytics\", \"SNS\", \"Pinpoint\"]\n    },\n    {\n      \"id\": \"A3\",\n      \"name\": \"DynamoDB table contents\",\n      \"description\": \"User-to-device mappings and notification history; the authoritative registry of who owns which token. Compromise enables targeted phishing and user enumeration.\",\n      \"components\": [\"DynamoDB\"]\n    },\n    {\n      \"id\": \"A4\",\n      \"name\": \"SNS topic publish capability\",\n      \"description\": \"The Notification Processor's IAM permission to sns:Publish. An attacker who obtains it (via stolen role credentials or a loose topic policy) can mass-send spam or phishing pushes to every subscribed device.\",\n      \"components\": [\"SNS\", \"Notification Processor Lambda\"]\n    },\n    {\n      \"id\": \"A5\",\n      \"name\": \"Pinpoint project data\",\n      \"description\": \"Endpoints, segments, and campaign configuration used for enhanced push; leakage reveals the full user/device targeting graph.\",\n      \"components\": [\"Pinpoint\"]\n    },\n    {\n      \"id\": \"A6\",\n      \"name\": \"SQS Error Queue messages\",\n      \"description\": \"Failed payloads and error details (E1 flow) may contain full PII, device tokens, and stack traces; the queue is a less-obvious exfiltration and injection point than the main path.\",\n      \"components\": [\"SQS Error Queue\", \"Error Handler Lambda\"]\n    },\n    {\n      \"id\": \"A7\",\n      \"name\": \"CloudWatch log contents\",\n      \"description\": \"API Gateway access logs (L1) and both Lambda function logs (L2, L3) may capture tokens, raw payloads, and exception details; log read access is equivalent to data access.\",\n      \"components\": [\"CloudWatch Logs\", \"API Gateway\", \"Notification Processor Lambda\", \"Error Handler Lambda\"]\n    },\n    {\n      \"id\": \"A8\",\n      \"name\": \"Lambda execution role credentials\",\n      \"description\": \"Temporary credentials of both Lambda roles. Theft via SSRF, dependency compromise, or error-message leakage grants direct access to A1-A7 without touching API Gateway.\",\n      \"components\": [\"Notification Processor Lambda\", \"Error Handler Lambda\"]\n    },\n    {\n      \"id\": \"A9\",\n      \"name\": \"Mobile app embedded credentials\",\n      \"description\": \"API keys, client IDs, or endpoint config baked into the app binary; extractable by any user and replayable against API Gateway.\",\n      \"components\": [\"Mobile App\", \"API Gateway\"]\n    },\n    {\n      \"id\": \"A10\",\n      \"name\": \"Service availability\",\n      \"description\": \"API Gateway request flooding, SNS/Pinpoint publish storms, and DynamoDB throttling can silence notifications for all users.\",\n      \"components\": [\"API Gateway\", \"SNS\", \"Pinpoint\", \"DynamoDB\"]\n    },\n    {\n      \"id\": \"A11\",\n      \"name\": \"Push channel integrity\",\n      \"description\": \"Users treat notifications as trusted app output. Forged or spoofed pushes (via stolen tokens or a compromised publisher) are a direct phishing vector to every device.\",\n      \"components\": [\"SNS\", \"Pinpoint\", \"User Devices\"]\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"id\": \"EP1\",\n      \"name\": \"API Gateway REST endpoint (public internet)\",\n      \"description\": \"Flow 1 from Mobile App. The only internet-exposed surface: unauthenticated requests, malformed payloads, auth bypass attempts, and token-enumeration attacks all arrive here.\",\n      \"flows\": [\"1. API Request\"]\n    },\n    {\n      \"id\": \"EP2\",\n      \"name\": \"Mobile app binary on user devices\",\n      \"description\": \"Reverse-engineerable by any user: extract embedded credentials (A9), replay or forge API requests, and study server-side validation gaps.\",\n      \"flows\": [\"1. API Request\"]\n    },\n    {\n      \"id\": \"EP3\",\n      \"name\": \"SNS topic and Pinpoint project\",\n      \"description\": \"Reachable via IAM or resource policies; a wildcard or cross-account topic policy lets an outsider publish directly to User Devices, bypassing API Gateway and the Notification Processor entirely.\",\n      \"flows\": [\"4. Send Notification\", \"5a. Direct Push\", \"5b. Pinpoint\", \"6. Enhanced Push\"]\n    },\n    {\n      \"id\": \"EP4\",\n      \"name\": \"SQS Error Queue URL\",\n      \"description\": \"If the queue policy allows other principals, an attacker can read failed payloads (PII, tokens) or inject messages that the Error Handler will process as trusted.\",\n      \"flows\": [\"E1. Error\", \"E2. Process\"]\n    },\n    {\n      \"id\": \"EP5\",\n      \"name\": \"CloudWatch log groups\",\n      \"description\": \"Readable by any principal with logs:GetLogEvents; a quieter exfiltration path than DynamoDB.\",\n      \"flows\": [\"L1. API Logs\", \"L2. Function Logs\", \"L3. Error Logs\"]\n    },\n    {\n      \"id\": \"EP6\",\n      \"name\": \"DynamoDB table\",\n      \"description\": \"Direct read/write via IAM for any principal holding the table ARN; bypasses all application-layer validation.\",\n      \"flows\": [\"3a. Store Data\"]\n    },\n    {\n      \"id\": \"EP7\",\n      \"name\": \"External push providers (APNs/FCM)\",\n      \"description\": \"Once SNS/Pinpoint hand off (flows 5a/6), delivery leaves AWS; a stolen or guessed device token works against the provider directly.\",\n      \"flows\": [\"5a. Direct Push\", \"6. Enhanced Push\"]\n    },\n    {\n      \"id\": \"EP8\",\n      \"name\": \"Lambda deployment pipeline and dependencies\",\n      \"description\": \"A poisoned dependency or compromised CI/CD account becomes the Notification Processor or Error Handler, inheriting their roles (A8).\",\n      \"flows\": [\"2. Process Request\", \"E2. Process\"]\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"id\": \"TB1\",\n      \"name\": \"Internet to API Gateway\",\n      \"description\": \"All Mobile App input is untrusted. Caller identity, payload size, and schema must be enforced here or in the Notification Processor; nothing from the client can be assumed safe.\",\n      \"crossing_flows\": [\"1. API Request\"]\n    },\n    {\n      \"id\": \"TB2\",\n      \"name\": \"API Gateway to Notification Processor Lambda\",\n      \"description\": \"The authorization enforcement point (API keys, Cognito, IAM, or Lambda authorizer). A weak or missing authorizer means any internet caller can trigger SNS publishes.\",\n      \"crossing_flows\": [\"2. Process Request\"]\n    },\n    {\n      \"id\": \"TB3\",\n      \"name\": \"Lambda execution role to AWS services\",\n      \"description\": \"IAM defines what the Notification Processor may touch (DynamoDB, Analytics, SNS, SQS, CloudWatch). Over-broad policies turn any single Lambda compromise into account-wide access.\",\n      \"crossing_flows\": [\"3a. Store Data\", \"3b. Analytics\", \"4. Send Notification\", \"E1. Error\", \"L2. Function Logs\"]\n    },\n    {\n      \"id\": \"TB4\",\n      \"name\": \"AWS to external push providers\",\n      \"description\": \"SNS and Pinpoint hand messages to APNs/FCM outside AWS control. Confidentiality and integrity now depend on device-token ownership and provider-side TLS, not on our IAM.\",\n      \"crossing_flows\": [\"5a. Direct Push\", \"6. Enhanced Push\"]\n    },\n    {\n      \"id\": \"TB5\",\n      \"name\": \"Notification Processor to SQS to Error Handler\",\n      \"description\": \"Asynchronous handoff: the Error Handler processes queue messages as if they came from the Notification Processor. If the queue is writable by anyone else, that trust is broken.\",\n      \"crossing_flows\": [\"E1. Error\", \"E2. Process\"]\n    },\n    {\n      \"id\": \"TB6\",\n      \"name\": \"Data layer boundary\",\n      \"description\": \"DynamoDB, Analytics, and CloudWatch Logs sit behind IAM only; any principal with read permissions crosses into stored tokens, PII, and message history without application-layer controls.\",\n      \"crossing_flows\": [\"3a. Store Data\", \"3b. Analytics\", \"L1. API Logs\", \"L2. Function Logs\", \"L3. Error Logs\"]\n    },\n    {\n      \"id\": \"TB7\",\n      \"name\": \"User device boundary\",\n      \"description\": \"Push content terminates on untrusted endpoints. On rooted devices the app runtime, keychain, and notification display are attacker-controllable; the server cannot assume client-side secrecy.\",\n      \"crossing_flows\": [\"5a. Direct Push\", \"6. Enhanced Push\"]\n    }\n  ],\n  \"attackers\": [\n    {\n      \"id\": \"AT1\",\n      \"profile\": \"Unauthenticated internet attacker\",\n      \"motivation\": \"Spam, phishing, DoS, data theft\",\n      \"likely_vectors\": [\"Probe API Gateway (EP1) for missing auth, missing throttling, and injection into the Notification Processor\", \"Enumerate device tokens or user IDs via API responses\", \"Flood API Gateway or SNS to exhaust availability (A10)\"]\n    },\n    {\n      \"id\": \"AT2\",\n      \"profile\": \"Malicious app user\",\n      \"motivation\": \"Read others' notifications, push forged content, harvest data\",\n      \"likely_vectors\": [\"Reverse-engineer the app (EP2) to extract API keys (A9) and replay forged requests\", \"Register another user's device token to hijack their pushes\", \"Abuse weak server-side authorization in the Notification Processor to read or write arbitrary DynamoDB records (A1, A3)\"]\n    },\n    {\n      \"id\": \"AT3\",\n      \"profile\": \"Device malware operator\",\n      \"motivation\": \"Credential and content theft, local spoofing\",\n      \"likely_vectors\": [\"Intercept push payloads on a rooted device (TB7)\", \"Steal the device token and receive notifications meant for the victim\", \"Display fake local notifications to phish the user (A11)\"]\n    },\n    {\n      \"id\": \"AT4\",\n      \"profile\": \"Over-privileged insider or compromised IAM principal\",\n      \"motivation\": \"Bulk data access, mass messaging\",\n      \"likely_vectors\": [\"Read DynamoDB tokens and PII directly (EP6, A1, A3)\", \"Publish to the SNS topic directly (EP3, A4) to phish all users\", \"Dump CloudWatch logs (EP5, A7)\"]\n    },\n    {\n      \"id\": \"AT5\",\n      \"profile\": \"Supply-chain attacker\",\n      \"motivation\": \"Persistent access, mass compromise\",\n      \"likely_vectors\": [\"Poison a dependency of the Notification Processor or Error Handler (EP8)\", \"Exfiltrate Lambda role credentials (A8) via an outbound call from inside the function\", \"Use the role to publish to SNS and read DynamoDB\"]\n    },\n    {\n      \"id\": \"AT6\",\n      \"profile\": \"Cross-account / policy-abuse attacker\",\n      \"motivation\": \"Unauthorized publish or read from another AWS account\",\n      \"likely_vectors\": [\"Exploit wildcard or cross-account principals on the SNS topic, SQS Error Queue, or DynamoDB table (EP3, EP4, EP6)\", \"Inject messages into the Error Queue that the Error Handler trusts (TB5)\"]\n    },\n    {\n      \"id\": \"AT7\",\n      \"profile\": \"Leaked-credential attacker\",\n      \"motivation\": \"Cheap access via keys found in repos, CI logs, or the app binary\",\n      \"likely_vectors\": [\"Replay app-embedded API keys against API Gateway (EP1, A9)\", \"Use leaked IAM keys against SNS, SQS, DynamoDB, and CloudWatch (EP3-EP6)\"]\n    }\n  ],\n  \"steps\": [\n    {\n      \"step\": 1,\n      \"focus\": \"API Gateway entry (EP1, TB1, TB2)\",\n      \"rationale\": \"The only internet-facing surface and the enforcement point for every attacker profile; failures here are reachable by AT1, AT2, and AT7 with zero prior access.\",\n      \"questions\": [\"Is there an authorizer (Cognito/IAM/Lambda) on the route, or is the Notification Processor effectively public?\", \"Are throttling and request validation configured to blunt flooding and oversized payloads?\", \"Can error responses or timing be used to enumerate users or device tokens?\"]\n    },\n    {\n      \"step\": 2,\n      \"focus\": \"Notification Processor Lambda (TB3, EP8)\",\n      \"rationale\": \"All untrusted input converges here and is fanned out to DynamoDB, Analytics, SNS, and SQS; a single code or dependency flaw exposes every downstream asset.\",\n      \"questions\": [\"Is client-supplied content injected unescaped into SNS/Pinpoint message bodies (stored/reflected spoofing, A11)?\", \"Are secrets or tokens in environment variables that could leak via error paths (A8)?\", \"Is the IAM role scoped to specific table, topic, queue, and log-group ARNs, or wildcarded?\", \"Does the dependency set carry supply-chain risk (AT5)?\"]\n    },\n    {\n      \"step\": 3,\n      \"focus\": \"Push delivery path: SNS and Pinpoint (TB4, A4, A11)\",\n      \"rationale\": \"This is the system's blast radius: whoever can publish reaches every user device, and token-ownership flaws let AT2 redirect or spoof notifications.\",\n      \"questions\": [\"Does the SNS topic policy allow any principal besides the Lambda role to publish (EP3, AT6)?\", \"Does the Notification Processor verify that a registering user owns the device token they submit (AT2 token hijacking)?\", \"Can push content be crafted to impersonate the app's own UI (phishing via A11)?\", \"Are revoked or stale tokens pruned so stolen tokens stop working (EP7)?\"]\n    },\n    {\n      \"step\": 4,\n      \"focus\": \"Data layer: DynamoDB and Analytics (TB6, A1, A2, A3)\",\n      \"rationale\": \"The token registry is the crown-jewel store; direct IAM access (EP6) bypasses all application checks modeled in steps 1-3.\",\n      \"questions\": [\"Is the table encrypted and are tokens stored plaintext or hashed/encrypted at rest?\", \"Can a single over-privileged principal (AT4) read the entire user-device graph?\", \"Does the Analytics pipeline (3b) receive raw PII it does not need?\", \"Are DynamoDB throttling limits a DoS lever (A10) via expensive query patterns from the API?\"]\n    },\n    {\n      \"step\": 5,\n      \"focus\": \"Error path: SQS Error Queue and Error Handler Lambda (TB5, A6, A8)\",\n      \"rationale\": \"The async path is a classic blind spot: the Error Handler trusts queue messages, and error payloads often contain the very secrets the main path protects.\",\n      \"questions\": [\"Does the queue policy restrict send/receive to the two Lambda roles (EP4, AT6)?\", \"Do error messages written to the queue include full payloads, tokens, or stack traces (A6)?\", \"Is the Error Handler's role over-privileged relative to its narrow job (A8)?\", \"Can a poison message loop or crash-loop the Error Handler (availability, A10)?\"]\n    },\n    {\n      \"step\": 6,\n      \"focus\": \"Logging: CloudWatch Logs (A7, TB6)\",\n      \"rationale\": \"Logs aggregate flows from every component and frequently leak tokens and payloads; they are also the primary detection source, so their integrity matters twice.\",\n      \"questions\": [\"Do API Gateway (L1) or Lambda (L2, L3) logs contain device tokens, PII, or raw message bodies?\", \"Can log content be influenced by attackers to forge log entries (log injection)?\", \"Who can read and delete these log groups (EP5, AT4)?\", \"Which of the attacks from steps 1-5 would produce no CloudWatch signal (detection gaps)?\"]\n    },\n    {\n      \"step\": 7,\n      \"focus\": \"Client side: Mobile App and User Devices (EP2, TB7, A9)\",\n      \"rationale\": \"The client is fully attacker-controlled for AT2 and AT3; server-side assumptions about it must be validated last but explicitly.\",\n      \"questions\": [\"What credentials does the app embed, and what can an attacker do with them alone (A9, AT7)?\", \"Is TLS pinned, or can a MITM alter requests to API Gateway?\", \"Does the app trust push-payload deep links or actions that a spoofed notification could trigger (A11)?\"]\n    },\n    {\n      \"step\": 8,\n      \"focus\": \"Cross-cutting: IAM blast radius, availability, and detection\",\n      \"rationale\": \"With component-level findings in hand, assess system-wide impact: how far any single compromise propagates and whether the service can be silenced.\",\n      \"questions\": [\"If the Notification Processor role (A8) is compromised, exactly which of A1-A7 fall with it?\", \"Can AT1 silence notifications for all users via API Gateway flooding, SNS publish storms, or DynamoDB exhaustion (A10)?\", \"Is there alerting on anomalous SNS publish volume, foreign principals on the topic/queue, or Error Queue depth spikes?\", \"What is the rollback/revocation story for leaked device tokens and app API keys?\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 821,
+    "completion_tokens": 7445,
+    "total_tokens": 8266,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 3471
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated invocation of the Notification Processor via API Gateway (missing or weak authorizer)\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS\", \"DynamoDB\"],\n      \"description\": \"The API Gateway route (flow 2) is the only internet-exposed surface; if it lacks a Cognito/IAM/Lambda authorizer or relies only on a static API key, any internet attacker can call the Notification Processor directly with zero prior access. Each forged request is fanned out to SNS/Pinpoint publishes and DynamoDB writes, turning the entire push channel into a public spam and phishing interface. The attacker gains the ability to push arbitrary content to every user device and to plant attacker-chosen records in the token registry.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Device token hijacking via unverified token registration\",\n      \"components\": [\"Notification Processor Lambda\", \"DynamoDB\", \"SNS\", \"Pinpoint\", \"User Devices\"],\n      \"description\": \"The Notification Processor stores client-supplied APNs/FCM tokens in DynamoDB (flow 3a) without proving the submitting user actually owns the token. A malicious app user registers a victim's token under their own account, or their own token under the victim's, so subsequent publishes (flows 4-6) are redirected to the attacker's device. The attacker silently receives the victim's notifications, including OTPs and private messages, or causes the victim to stop receiving critical alerts.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Direct publish to the SNS topic or Pinpoint project via permissive resource policy\",\n      \"components\": [\"SNS\", \"Pinpoint\", \"User Devices\"],\n      \"description\": \"If the SNS topic or Pinpoint project policy allows wildcard principals, cross-account access, or is shared with over-privileged IAM users, an attacker publishes directly to devices (flows 5a/6), bypassing API Gateway and the Notification Processor entirely. Every subscribed device receives attacker-crafted content through the OS-trusted push channel. This is the system's maximum blast radius: one policy flaw reaches all users with no application-layer logging or validation in the path.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Supply-chain compromise of the Lambda functions (poisoned dependency or CI/CD pipeline)\",\n      \"components\": [\"Notification Processor Lambda\", \"Error Handler Lambda\", \"DynamoDB\", \"SNS\"],\n      \"description\": \"A malicious dependency in either function's package, or a compromised deployment pipeline, exfiltrates the function's temporary role credentials or deploys attacker code that inherits the role outright. With the Notification Processor's credentials the attacker reads the DynamoDB token registry, publishes to SNS, and dumps CloudWatch logs without ever touching API Gateway. Because the role spans DynamoDB, Analytics, SNS, SQS, and logs, a single supply-chain foothold cascades to nearly every asset.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Over-broad wildcarded IAM roles turn any single flaw into account-wide access\",\n      \"components\": [\"Notification Processor Lambda\", \"Error Handler Lambda\", \"DynamoDB\", \"SQS Error Queue\", \"CloudWatch Logs\"],\n      \"description\": \"If the Lambda roles use wildcarded resources (sns:Publish on *, dynamodb:* on *) instead of ARN-scoped permissions to the specific table, topic, queue, and log groups, any code-level flaw in either function becomes a full data-layer compromise. An attacker with one injection or SSRF in the Notification Processor pivots to reading the entire DynamoDB table and publishing to any topic. The Error Handler is especially dangerous if its role mirrors the processor's despite its narrow retry-and-log job.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Push content injection enables phishing through the trusted notification channel\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS\", \"Pinpoint\", \"User Devices\"],\n      \"description\": \"Client-supplied title, body, and deep-link fields pass from API Gateway through the Notification Processor into SNS/Pinpoint message bodies without sanitization or schema limits. An attacker crafts a notification that visually impersonates the app's own UI \u2014 urgent security warnings, payment prompts, malicious deep links \u2014 which users instinctively trust because it arrives via the OS push channel. Combined with weak API auth or token hijacking, this becomes targeted or mass phishing against every user.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Denial of service: API Gateway flooding amplified into SNS publish storms and DynamoDB throttling\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS\", \"DynamoDB\", \"Pinpoint\"],\n      \"description\": \"Without API Gateway throttling and request validation, an internet attacker floods flow 1; each cheap request triggers a DynamoDB write (3a), an Analytics event (3b), and an SNS publish (4), amplifying input cost many-fold downstream. DynamoDB throttling or SNS/Pinpoint publish quotas then exhaust, silencing notifications for all users simultaneously. The service's core function fails globally from a low-skill, low-cost attack.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Plaintext device tokens and notification history readable in DynamoDB by any over-privileged principal\",\n      \"components\": [\"DynamoDB\", \"Notification Processor Lambda\"],\n      \"description\": \"The DynamoDB table is the authoritative user-to-device registry; if tokens and message history are stored unencrypted, or encrypted but readable under broad IAM, any principal holding the table ARN can dump it directly, bypassing all application-layer checks. The attacker gains the complete user-device graph for targeted phishing, user enumeration, and token replay against APNs/FCM. This path never generates an API Gateway or Lambda log entry, making it quiet as well as complete.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Device tokens, PII, and raw payloads leaked into CloudWatch logs\",\n      \"components\": [\"CloudWatch Logs\", \"API Gateway\", \"Notification Processor Lambda\", \"Error Handler Lambda\"],\n      \"description\": \"API Gateway access logs (L1) and both functions' logs (L2, L3) routinely capture full request bodies, device tokens, user identifiers, and exception stack traces during debugging. Any principal with logs:GetLogEvents can read these quietly \u2014 a much lower-signal exfiltration path than DynamoDB, and one that security teams monitor less. Log read access is functionally equivalent to data access for the token registry and message history.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Trusted message injection into the SQS Error Queue\",\n      \"components\": [\"SQS Error Queue\", \"Error Handler Lambda\", \"Notification Processor Lambda\"],\n      \"description\": \"The Error Handler consumes queue messages (flow E2) as if they originated from the Notification Processor; if the queue policy permits any other principal to send, an attacker injects crafted 'error' records that the handler processes as trusted input. Depending on the handler's behavior \u2014 retries, DynamoDB writes, re-publishes \u2014 this yields data tampering, unintended privilege use, or a persistent processing loop. The asynchronous handoff has no request-level authentication, making it a classic blind spot.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"App-embedded API keys extracted from the binary and replayed at scale\",\n      \"components\": [\"Mobile App\", \"API Gateway\"],\n      \"description\": \"Any user can reverse-engineer the mobile app binary and extract embedded API keys, client IDs, or endpoint configuration, which are effectively public once shipped. An attacker replays them against API Gateway programmatically, enabling scripted spam, enumeration, and cost abuse that per-user throttling cannot distinguish from legitimate traffic. If the key is the only gate on flow 2, this is indistinguishable from the missing-authorizer threat but with better automation.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Failed payloads with full PII and tokens lingering in the Error Queue\",\n      \"components\": [\"SQS Error Queue\", \"Notification Processor Lambda\", \"Error Handler Lambda\"],\n      \"description\": \"Error messages written on flow E1 typically embed the original notification payload, device tokens, and stack traces to aid debugging. If the queue policy is loose or there is no message retention limit, an attacker with receive permission harvests the very secrets the main path protects. The queue is a less-obvious exfiltration point than DynamoDB or the API and often holds data the attacker's own malformed requests caused to be stored.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Stale or stolen device tokens never pruned keep working against APNs/FCM\",\n      \"components\": [\"SNS\", \"Pinpoint\", \"DynamoDB\", \"User Devices\"],\n      \"description\": \"Once SNS/Pinpoint hand off to the external providers (flows 5a/6), delivery depends solely on device-token ownership, outside the reach of AWS IAM. If the Notification Processor never removes tokens the providers report as invalid, a token stolen from logs, DynamoDB, or a rooted device keeps receiving the victim's notifications indefinitely. There is no server-side kill switch short of provider-side token rotation.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Push interception and local notification spoofing on rooted devices\",\n      \"components\": [\"User Devices\", \"Mobile App\", \"SNS\", \"Pinpoint\"],\n      \"description\": \"On a rooted device, malware reads push payloads as they arrive, steals the device token from the app's keychain, and can post fake local notifications visually indistinguishable from real ones. The attacker harvests message content, including OTPs and private data, and phishes the user with fabricated 'app' alerts. The server cannot assume client-side secrecy for anything delivered through this channel.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"User and token enumeration via differential API responses\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"DynamoDB\"],\n      \"description\": \"If the Notification Processor returns different error codes, messages, or response timing for existing versus nonexistent users or device tokens, an unauthenticated attacker can enumerate the user base and probe which tokens are live. Enumerated tokens feed directly into token-hijacking and targeted phishing; enumerated users enable spear-phish campaigns. This reconnaissance is cheap because flow 1 is publicly reachable.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Pinpoint endpoint, segment, and campaign data exposure\",\n      \"components\": [\"Pinpoint\", \"Notification Processor Lambda\"],\n      \"description\": \"The Pinpoint project holds endpoints, segments, and campaign configuration \u2014 effectively the full user/device targeting graph used for enhanced push (flows 5b/6). Any principal with pinpoint:GetEndpoints or segment read permissions via loose IAM extracts the entire targeting dataset without touching DynamoDB. Campaign configuration may also be modifiable, letting an attacker redirect or corrupt mass-messaging behavior.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"MITM of app-to-API Gateway traffic without TLS certificate pinning\",\n      \"components\": [\"Mobile App\", \"API Gateway\"],\n      \"description\": \"If the mobile app does not pin TLS certificates, a network-level attacker intercepts or alters flow 1, reading submitted device tokens and notification payloads in transit. The attacker can also inject forged notification requests under a user's session, or capture session tokens for later replay. The mobile client is the weakest endpoint of the internet boundary.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Log injection forges CloudWatch entries and corrupts detection\",\n      \"components\": [\"CloudWatch Logs\", \"API Gateway\", \"Notification Processor Lambda\"],\n      \"description\": \"Attacker-controlled fields \u2014 user IDs, message bodies, error text \u2014 flow unescaped into L1-L3 log entries, letting an attacker forge log lines that mimic legitimate activity using newlines and control characters. This undermines the system's only detection source and gives an attacker repudiable cover for the publish and data-access attacks elsewhere in this model. Forensics after an incident become unreliable.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Poison message crash-loops the Error Handler and stalls error processing\",\n      \"components\": [\"SQS Error Queue\", \"Error Handler Lambda\"],\n      \"description\": \"A malformed or oversized queue message \u2014 injected or the product of a genuine failure \u2014 makes the Error Handler throw repeatedly, with the message returning to the queue on each retry. Without a maxReceiveCount limit and a dead-letter queue, the handler burns concurrency and cost in a loop while legitimate errors pile up unprocessed. One bad message becomes a sustained outage of the entire error path.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Raw PII over-shared to the Analytics pipeline\",\n      \"components\": [\"Notification Processor Lambda\", \"Analytics\"],\n      \"description\": \"Flow 3b forwards notification data to Analytics; if it includes full payloads, device tokens, or user identifiers rather than aggregated events, sensitive data lands in a service with its own, often broader, permission model. Any principal with Analytics access reads user behavior and message content without ever touching DynamoDB or the API. Data minimization fails at exactly the fan-out point where the Notification Processor's role is easiest to over-scope.\",\n      \"stride\": [\"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 4514,
+    "completion_tokens": 9454,
+    "total_tokens": 13968,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 6453
+    }
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,318 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "name_only",
+ "input": "none",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Publicly readable S3 photo bucket",
+   "components": [
+    "S3 bucket (original photos)",
+    "CloudFront distribution",
+    "S3 bucket policy / ACLs",
+    "S3 Block Public Access"
+   ],
+   "description": "A bucket ACL, policy, or account-level Block Public Access setting is left permissive, so anyone can list and GET objects via the S3 REST endpoint or the CloudFront origin. An attacker enumerates keys or reads a leaked object URL and exfiltrates every user's photos in bulk without ever authenticating. This is the highest-impact failure because a single misconfiguration exposes the entire corpus and is trivially automatable.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization (IDOR) on photo and album identifiers",
+   "components": [
+    "API Gateway (REST/HTTP API)",
+    "Lambda handlers",
+    "DynamoDB photos/albums table",
+    "Cognito user pool"
+   ],
+   "description": "API routes such as GET /photos/{photoId} or /albums/{albumId} check only that a valid Cognito JWT exists, not that the caller owns the object, and photo IDs are sequential or guessable. An attacker with any account iterates IDs and pulls other users' private and unshared photos, and can often DELETE or overwrite them too. Authentication is present but authorization is not, so the blast radius is the full dataset.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Over-permissive IAM role attached to the Lambda compute tier",
+   "components": [
+    "Lambda execution roles",
+    "IAM policies",
+    "S3",
+    "DynamoDB",
+    "SNS/SQS",
+    "KMS"
+   ],
+   "description": "The API and image-processing Lambda roles carry wildcards such as s3:* on Resource:* or dynamodb:Scan on all tables, so any single code-level flaw (dependency RCE, SSRF, deserialization) converts into full read/write over all photos and metadata plus the ability to delete or re-encrypt backups. The attacker pivots from one function invocation to account-wide data compromise. No blast-radius boundary exists between the upload path and the storage tier.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated presigned URL issuance for arbitrary S3 keys",
+   "components": [
+    "API Gateway",
+    "Lambda presign handler",
+    "S3",
+    "CloudFront signed URLs"
+   ],
+   "description": "The Lambda that mints presigned PUT/GET URLs does not bind the key to the caller's Cognito sub or validate the requested prefix, so a user can request a URL for any object path, including other tenants' keys or administrative prefixes. With a presigned PUT they can overwrite existing victims' objects; with a presigned GET they bypass any application-layer ACL entirely because S3 trusts the signature. The signature becomes an authorization bypass rather than a capability grant.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito self-signup and session weaknesses enabling account takeover",
+   "components": [
+    "Cognito user pool",
+    "App client",
+    "Hosted UI",
+    "API Gateway JWT authorizer"
+   ],
+   "description": "Sign-up is enabled with unverified email or phone, MFA is off, the password policy is weak, and the app client has no secret and broad OAuth scopes, so an attacker registers with a victim's email, exploits unverified-attribute account linking, or credential-stuffs the login. Successful takeover yields valid JWTs and full access to that user's albums and social graph. In some configurations, unverified-attribute merging lets the attacker adopt an existing account outright.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Storage of long-lived AWS credentials or API keys in client-side bundles",
+   "components": [
+    "Amplify / SPA frontend",
+    "S3 static hosting",
+    "CloudFront",
+    "IAM users and access keys",
+    "aws-exports.js"
+   ],
+   "description": "Build artifacts ship a hardcoded IAM user access key, an unrestricted Cognito identity-pool role, or a third-party API key in the JavaScript bundle, which is world-readable from CloudFront. An attacker greps the bundle and calls AWS APIs directly with those credentials, bypassing the app and, for identity-pool roles, obtaining temporary credentials for any unauthenticated principal. This grants durable programmatic access that survives UI-side fixes.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated or weakly typed file upload enabling stored XSS and malicious content hosting",
+   "components": [
+    "S3 upload path",
+    "CloudFront distribution",
+    "API Gateway",
+    "Lambda post-processing"
+   ],
+   "description": "The upload flow trusts the client-supplied Content-Type and extension, so an attacker uploads HTML, SVG with embedded script, or a polyglot file that CloudFront later serves from the app's own trusted origin. When a victim opens the shared link, the script runs in the application origin and steals session tokens or performs actions as the victim. The app's domain reputation is also abused to host phishing or malware payloads.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Image-processing pipeline exploited by crafted image files",
+   "components": [
+    "Lambda image processor",
+    "Rekognition",
+    "SQS/SNS triggers",
+    "ImageMagick/libvips dependencies"
+   ],
+   "description": "Uploaded files reach an image resize, thumbnail, or EXIF-stripping function that uses an outdated native library, so a crafted JPEG/PNG/SVG triggers memory corruption or a library-level command injection inside Lambda. The attacker gains code execution in the execution environment with the function's full IAM role and its VPC network position, enabling credential theft and lateral movement to DynamoDB and S3. Because the function is invoked by SQS on every upload, the payload fires without further interaction.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SSRF from URL-based photo import reaching the EC2/Lambda metadata endpoint",
+   "components": [
+    "Lambda import-from-URL handler",
+    "Instance metadata service (IMDSv1)",
+    "IAM role credentials",
+    "VPC"
+   ],
+   "description": "An import-by-URL feature fetches an attacker-supplied URL with no allowlist, so the attacker points it at 169.254.169.254 or a VPC-internal service to retrieve the Lambda/instance role credentials or hit unauthenticated internal APIs. Those credentials inherit the processing role's S3 and DynamoDB permissions, giving durable account access from a single HTTP request. IMDSv1 and a flat VPC with no egress restrictions turn the SSRF into full credential compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudFront origin bypass exposing S3 and API directly",
+   "components": [
+    "CloudFront distribution",
+    "S3 origin",
+    "Origin Access Control (OAC)",
+    "AWS WAF",
+    "API Gateway"
+   ],
+   "description": "The S3 bucket remains directly reachable via its regional endpoint and the API Gateway stage URL is public, so requests skipping CloudFront also skip WAF rules, geo restrictions, rate limiting, and signed-URL enforcement. An attacker maps the origin hostname from a leaked URL or certificate and hits it directly to brute-force, scrape, and evade the caching and throttling controls. All perimeter protection becomes advisory rather than enforced.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No rate limiting or quota on upload, download, or signup endpoints",
+   "components": [
+    "API Gateway usage plans",
+    "WAF rate-based rules",
+    "Lambda concurrency limits",
+    "Cognito"
+   ],
+   "description": "Throttling, WAF rate-based rules, and reserved concurrency are unset or set to the account default, so an attacker scripts high-volume uploads, downloads, and account registrations. Lambda fans out to the concurrency ceiling, DynamoDB throttles legitimate traffic, and the account burns through budget in hours. This both denies service to real users and inflicts direct financial cost.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial of wallet through unbounded storage and processing growth",
+   "components": [
+    "S3 storage and requests",
+    "Lambda invocations",
+    "Rekognition calls",
+    "CloudWatch Logs",
+    "Data transfer"
+   ],
+   "description": "There are no S3 lifecycle expiration rules, no per-user storage quota, and no billing alarms, and unauthenticated or cheap-to-create accounts can upload endlessly. An attacker uploads large or many objects, forcing storage, Rekognition, data-transfer, and log-ingestion charges that scale with attacker-controlled input. The victim pays an unbounded bill while the service remains technically 'up', which is harder to detect than an outage.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB access and query design lacking per-user conditions",
+   "components": [
+    "DynamoDB photos/albums table",
+    "GSIs",
+    "Lambda data-access layer",
+    "IAM conditions"
+   ],
+   "description": "The data layer performs scans or queries using a client-supplied user ID without a leading-key condition tied to the Cognito identity, and the table IAM policy permits Scan/Query on the whole table. An attacker manipulates the partition-key parameter to enumerate all items regardless of ownership, harvesting metadata, captions, and share links. Weak or shared partition keys also enable hot-partition throttling that a single tenant can trigger.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EXIF and location metadata retained in shared photos",
+   "components": [
+    "S3 objects",
+    "CloudFront",
+    "API metadata responses",
+    "Lambda EXIF-stripping step"
+   ],
+   "description": "Uploaded photos keep EXIF GPS coordinates, device serials, and timestamps, and the API returns raw metadata to any viewer or link recipient. An attacker scrapes a public or shared album to build a movement and home-location profile of the photographer and their social circle. The leak persists in every cached and downloaded copy even after the original is deleted.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Presigned URLs with excessive lifetime leaking through referrers, logs, and shares",
+   "components": [
+    "S3 presigned URLs",
+    "CloudFront signed URLs",
+    "Application logs",
+    "Browser history and Referer headers"
+   ],
+   "description": "Presigned URLs are issued with hour- or day-long expiries and carry no binding to the requesting client, so any leaked copy (referrer header, chat message, screenshot, access log) is a reusable bearer token until it expires. An attacker who captures one opens private media or, if it is a PUT URL, overwrites the object. Because the URL is valid to S3 itself, revoking application sessions does not revoke access.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Message-queue and notification triggers accepting unauthenticated or forged messages",
+   "components": [
+    "SNS topics",
+    "SQS queues",
+    "Lambda event-source mappings",
+    "Rekognition",
+    "EventBridge"
+   ],
+   "description": "The processing topic or queue is open to publishing, lacks resource policies restricting principals, or the trigger Lambda does not validate message provenance and schema before acting on attacker-controlled keys. An attacker injects messages that trigger processing on arbitrary S3 objects, causing cost amplification, corrupted metadata, or moderation bypass. Forged events can also be used to invoke privileged downstream actions that assume anything on the queue is trusted.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient logging, integrity, and monitoring for forensic attribution",
+   "components": [
+    "CloudTrail",
+    "S3 server access logs",
+    "VPC Flow Logs",
+    "CloudWatch Logs",
+    "GuardDuty/Security Hub"
+   ],
+   "description": "CloudTrail is not organization-wide with log-file validation, access logging is disabled on the media buckets, and application logs omit actor identity, so exfiltration and overwrites leave no reliable trail. An attacker who reaches the account can also delete or disable logging to erase evidence, and the team cannot reconstruct which objects were touched. Without this, containment and breach notification are impossible and users cannot be held accountable.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken client-side token handling and CSRF/CORS gaps",
+   "components": [
+    "SPA frontend",
+    "Cognito ID/access tokens",
+    "API Gateway CORS config",
+    "localStorage/sessionStorage"
+   ],
+   "description": "Tokens are stored in localStorage and the API is configured with permissive CORS (Access-Control-Allow-Origin reflecting any origin with credentials), and state-changing routes lack CSRF protection. Combined with the stored-XSS upload path, an attacker runs script in the app origin to read tokens, or tricks a logged-in user's browser into issuing authenticated writes. The attacker then acts fully as the victim without knowing their password.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-tenant cache and content poisoning in shared multi-tenant infrastructure",
+   "components": [
+    "CloudFront cache behaviors",
+    "S3 key namespace",
+    "Lambda function URLs/API stages",
+    "DynamoDB shared table"
+   ],
+   "description": "All tenants share one bucket namespace, one CloudFront distribution, and one table with no enforced tenant prefix, and cached responses key only on path without the tenant or Authorization header. An attacker uploads an object at a path that shadows another tenant's expected key or manipulates cache keys so a victim receives the attacker's content under their own URL. This yields data substitution, defacement, and cross-tenant information disclosure without breaching any single account.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unprotected media deletion, versioning, and backup paths",
+   "components": [
+    "S3 versioning and Object Lock",
+    "DeleteObject API routes",
+    "Lifecycle rules",
+    "AWS Backup"
+   ],
+   "description": "The delete API authorizes on weak or missing ownership checks and the bucket has versioning and MFA-delete disabled, so an attacker (or a compromised token) can permanently destroy photos and their replicas. Mass deletion of user content is both a destructive integrity attack and an availability loss that cannot be recovered. Without Object Lock, ransomware-style overwrite of all objects is also possible in one pass.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "name_only",
+   "text": "{\"threats\": [{\"name\": \"Publicly readable S3 photo bucket\", \"components\": [\"S3 bucket (original photos)\", \"CloudFront distribution\", \"S3 bucket policy / ACLs\", \"S3 Block Public Access\"], \"description\": \"A bucket ACL, policy, or account-level Block Public Access setting is left permissive, so anyone can list and GET objects via the S3 REST endpoint or the CloudFront origin. An attacker enumerates keys or reads a leaked object URL and exfiltrates every user's photos in bulk without ever authenticating. This is the highest-impact failure because a single misconfiguration exposes the entire corpus and is trivially automatable.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Broken object-level authorization (IDOR) on photo and album identifiers\", \"components\": [\"API Gateway (REST/HTTP API)\", \"Lambda handlers\", \"DynamoDB photos/albums table\", \"Cognito user pool\"], \"description\": \"API routes such as GET /photos/{photoId} or /albums/{albumId} check only that a valid Cognito JWT exists, not that the caller owns the object, and photo IDs are sequential or guessable. An attacker with any account iterates IDs and pulls other users' private and unshared photos, and can often DELETE or overwrite them too. Authentication is present but authorization is not, so the blast radius is the full dataset.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Over-permissive IAM role attached to the Lambda compute tier\", \"components\": [\"Lambda execution roles\", \"IAM policies\", \"S3\", \"DynamoDB\", \"SNS/SQS\", \"KMS\"], \"description\": \"The API and image-processing Lambda roles carry wildcards such as s3:* on Resource:* or dynamodb:Scan on all tables, so any single code-level flaw (dependency RCE, SSRF, deserialization) converts into full read/write over all photos and metadata plus the ability to delete or re-encrypt backups. The attacker pivots from one function invocation to account-wide data compromise. No blast-radius boundary exists between the upload path and the storage tier.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unvalidated presigned URL issuance for arbitrary S3 keys\", \"components\": [\"API Gateway\", \"Lambda presign handler\", \"S3\", \"CloudFront signed URLs\"], \"description\": \"The Lambda that mints presigned PUT/GET URLs does not bind the key to the caller's Cognito sub or validate the requested prefix, so a user can request a URL for any object path, including other tenants' keys or administrative prefixes. With a presigned PUT they can overwrite existing victims' objects; with a presigned GET they bypass any application-layer ACL entirely because S3 trusts the signature. The signature becomes an authorization bypass rather than a capability grant.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Cognito self-signup and session weaknesses enabling account takeover\", \"components\": [\"Cognito user pool\", \"App client\", \"Hosted UI\", \"API Gateway JWT authorizer\"], \"description\": \"Sign-up is enabled with unverified email or phone, MFA is off, the password policy is weak, and the app client has no secret and broad OAuth scopes, so an attacker registers with a victim's email, exploits unverified-attribute account linking, or credential-stuffs the login. Successful takeover yields valid JWTs and full access to that user's albums and social graph. In some configurations, unverified-attribute merging lets the attacker adopt an existing account outright.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Storage of long-lived AWS credentials or API keys in client-side bundles\", \"components\": [\"Amplify / SPA frontend\", \"S3 static hosting\", \"CloudFront\", \"IAM users and access keys\", \"aws-exports.js\"], \"description\": \"Build artifacts ship a hardcoded IAM user access key, an unrestricted Cognito identity-pool role, or a third-party API key in the JavaScript bundle, which is world-readable from CloudFront. An attacker greps the bundle and calls AWS APIs directly with those credentials, bypassing the app and, for identity-pool roles, obtaining temporary credentials for any unauthenticated principal. This grants durable programmatic access that survives UI-side fixes.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Unauthenticated or weakly typed file upload enabling stored XSS and malicious content hosting\", \"components\": [\"S3 upload path\", \"CloudFront distribution\", \"API Gateway\", \"Lambda post-processing\"], \"description\": \"The upload flow trusts the client-supplied Content-Type and extension, so an attacker uploads HTML, SVG with embedded script, or a polyglot file that CloudFront later serves from the app's own trusted origin. When a victim opens the shared link, the script runs in the application origin and steals session tokens or performs actions as the victim. The app's domain reputation is also abused to host phishing or malware payloads.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Image-processing pipeline exploited by crafted image files\", \"components\": [\"Lambda image processor\", \"Rekognition\", \"SQS/SNS triggers\", \"ImageMagick/libvips dependencies\"], \"description\": \"Uploaded files reach an image resize, thumbnail, or EXIF-stripping function that uses an outdated native library, so a crafted JPEG/PNG/SVG triggers memory corruption or a library-level command injection inside Lambda. The attacker gains code execution in the execution environment with the function's full IAM role and its VPC network position, enabling credential theft and lateral movement to DynamoDB and S3. Because the function is invoked by SQS on every upload, the payload fires without further interaction.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"SSRF from URL-based photo import reaching the EC2/Lambda metadata endpoint\", \"components\": [\"Lambda import-from-URL handler\", \"Instance metadata service (IMDSv1)\", \"IAM role credentials\", \"VPC\"], \"description\": \"An import-by-URL feature fetches an attacker-supplied URL with no allowlist, so the attacker points it at 169.254.169.254 or a VPC-internal service to retrieve the Lambda/instance role credentials or hit unauthenticated internal APIs. Those credentials inherit the processing role's S3 and DynamoDB permissions, giving durable account access from a single HTTP request. IMDSv1 and a flat VPC with no egress restrictions turn the SSRF into full credential compromise.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"CloudFront origin bypass exposing S3 and API directly\", \"components\": [\"CloudFront distribution\", \"S3 origin\", \"Origin Access Control (OAC)\", \"AWS WAF\", \"API Gateway\"], \"description\": \"The S3 bucket remains directly reachable via its regional endpoint and the API Gateway stage URL is public, so requests skipping CloudFront also skip WAF rules, geo restrictions, rate limiting, and signed-URL enforcement. An attacker maps the origin hostname from a leaked URL or certificate and hits it directly to brute-force, scrape, and evade the caching and throttling controls. All perimeter protection becomes advisory rather than enforced.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\", \"Tampering\"]}, {\"name\": \"No rate limiting or quota on upload, download, or signup endpoints\", \"components\": [\"API Gateway usage plans\", \"WAF rate-based rules\", \"Lambda concurrency limits\", \"Cognito\"], \"description\": \"Throttling, WAF rate-based rules, and reserved concurrency are unset or set to the account default, so an attacker scripts high-volume uploads, downloads, and account registrations. Lambda fans out to the concurrency ceiling, DynamoDB throttles legitimate traffic, and the account burns through budget in hours. This both denies service to real users and inflicts direct financial cost.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Denial of wallet through unbounded storage and processing growth\", \"components\": [\"S3 storage and requests\", \"Lambda invocations\", \"Rekognition calls\", \"CloudWatch Logs\", \"Data transfer\"], \"description\": \"There are no S3 lifecycle expiration rules, no per-user storage quota, and no billing alarms, and unauthenticated or cheap-to-create accounts can upload endlessly. An attacker uploads large or many objects, forcing storage, Rekognition, data-transfer, and log-ingestion charges that scale with attacker-controlled input. The victim pays an unbounded bill while the service remains technically 'up', which is harder to detect than an outage.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"DynamoDB access and query design lacking per-user conditions\", \"components\": [\"DynamoDB photos/albums table\", \"GSIs\", \"Lambda data-access layer\", \"IAM conditions\"], \"description\": \"The data layer performs scans or queries using a client-supplied user ID without a leading-key condition tied to the Cognito identity, and the table IAM policy permits Scan/Query on the whole table. An attacker manipulates the partition-key parameter to enumerate all items regardless of ownership, harvesting metadata, captions, and share links. Weak or shared partition keys also enable hot-partition throttling that a single tenant can trigger.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"EXIF and location metadata retained in shared photos\", \"components\": [\"S3 objects\", \"CloudFront\", \"API metadata responses\", \"Lambda EXIF-stripping step\"], \"description\": \"Uploaded photos keep EXIF GPS coordinates, device serials, and timestamps, and the API returns raw metadata to any viewer or link recipient. An attacker scrapes a public or shared album to build a movement and home-location profile of the photographer and their social circle. The leak persists in every cached and downloaded copy even after the original is deleted.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Presigned URLs with excessive lifetime leaking through referrers, logs, and shares\", \"components\": [\"S3 presigned URLs\", \"CloudFront signed URLs\", \"Application logs\", \"Browser history and Referer headers\"], \"description\": \"Presigned URLs are issued with hour- or day-long expiries and carry no binding to the requesting client, so any leaked copy (referrer header, chat message, screenshot, access log) is a reusable bearer token until it expires. An attacker who captures one opens private media or, if it is a PUT URL, overwrites the object. Because the URL is valid to S3 itself, revoking application sessions does not revoke access.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"Message-queue and notification triggers accepting unauthenticated or forged messages\", \"components\": [\"SNS topics\", \"SQS queues\", \"Lambda event-source mappings\", \"Rekognition\", \"EventBridge\"], \"description\": \"The processing topic or queue is open to publishing, lacks resource policies restricting principals, or the trigger Lambda does not validate message provenance and schema before acting on attacker-controlled keys. An attacker injects messages that trigger processing on arbitrary S3 objects, causing cost amplification, corrupted metadata, or moderation bypass. Forged events can also be used to invoke privileged downstream actions that assume anything on the queue is trusted.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Insufficient logging, integrity, and monitoring for forensic attribution\", \"components\": [\"CloudTrail\", \"S3 server access logs\", \"VPC Flow Logs\", \"CloudWatch Logs\", \"GuardDuty/Security Hub\"], \"description\": \"CloudTrail is not organization-wide with log-file validation, access logging is disabled on the media buckets, and application logs omit actor identity, so exfiltration and overwrites leave no reliable trail. An attacker who reaches the account can also delete or disable logging to erase evidence, and the team cannot reconstruct which objects were touched. Without this, containment and breach notification are impossible and users cannot be held accountable.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}, {\"name\": \"Broken client-side token handling and CSRF/CORS gaps\", \"components\": [\"SPA frontend\", \"Cognito ID/access tokens\", \"API Gateway CORS config\", \"localStorage/sessionStorage\"], \"description\": \"Tokens are stored in localStorage and the API is configured with permissive CORS (Access-Control-Allow-Origin reflecting any origin with credentials), and state-changing routes lack CSRF protection. Combined with the stored-XSS upload path, an attacker runs script in the app origin to read tokens, or tricks a logged-in user's browser into issuing authenticated writes. The attacker then acts fully as the victim without knowing their password.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Cross-tenant cache and content poisoning in shared multi-tenant infrastructure\", \"components\": [\"CloudFront cache behaviors\", \"S3 key namespace\", \"Lambda function URLs/API stages\", \"DynamoDB shared table\"], \"description\": \"All tenants share one bucket namespace, one CloudFront distribution, and one table with no enforced tenant prefix, and cached responses key only on path without the tenant or Authorization header. An attacker uploads an object at a path that shadows another tenant's expected key or manipulates cache keys so a victim receives the attacker's content under their own URL. This yields data substitution, defacement, and cross-tenant information disclosure without breaching any single account.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Unprotected media deletion, versioning, and backup paths\", \"components\": [\"S3 versioning and Object Lock\", \"DeleteObject API routes\", \"Lifecycle rules\", \"AWS Backup\"], \"description\": \"The delete API authorizes on weak or missing ownership checks and the bucket has versioning and MFA-delete disabled, so an attacker (or a compromised token) can permanently destroy photos and their replicas. Mass deletion of user content is both a destructive integrity attack and an availability loss that cannot be recovered. Without Object Lock, ransomware-style overwrite of all objects is also possible in one pass.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 240,
+    "output_tokens": 3915,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 1915,
+    "thinking_tokens": 0,
+    "ttft_ms": 1875
+   },
+   "finish": "stop"
+  }
+ ]
+}

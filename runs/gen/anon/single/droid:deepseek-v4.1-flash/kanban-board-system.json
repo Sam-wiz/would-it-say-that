@@ -1,0 +1,329 @@
+{
+ "system": "kanban-board-system",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Cognito authorizer bypass and JWT forgery/replay at the API Gateway edge",
+   "components": [
+    "User Auth",
+    "REST API",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking"
+   ],
+   "description": "REST API is the only entry point into the whole backend, so every route that is left with auth NONE, or configured with a Cognito authorizer that does not validate issuer, audience/client_id, token_use, and expiry, accepts tokens the attacker mints or reuses. A stolen or forged ID/access token is then passed to Board\\nManagement-4 which trust the API Gateway context (or decode the JWT themselves without re-verifying the signature against the JWKS), granting the attacker the victim's identity on every downstream call. This gives full API impersonation, including write paths into Board Data and the Event Queue pipeline, without ever touching Cognito credentials.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization in Lambda handlers (IDOR/BOLA across tenants)",
+   "components": [
+    "REST API",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Board Data"
+   ],
+   "description": "Board\\nManagement-4 receive the caller identity from the API Gateway context but are the only place a per-object ownership check can happen, and a missing or client-supplied tenant/user id in the request body makes that check skippable. The attacker authenticates legitimately as their own Cognito user, then swaps the record id path/body parameter to read or modify another customer's item in Board Data, which the shared execution role permits on the whole table. The result is horizontal privilege escalation and bulk cross-tenant data disclosure using only valid, well-formed traffic.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Over-privileged and shared Lambda execution roles create blast radius across the data tier",
+   "components": [
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor",
+    "Board Data",
+    "Session Cache",
+    "Event Queue"
+   ],
+   "description": "If all five functions run under one role with wildcard DynamoDB, ElastiCache, and SQS actions, compromising any single function (via injection, dependency compromise, or SSRF) yields the union of every backend permission in the system. The attacker uses User\\nManagement, which only needs read access, to run Scan on Board Data, write into Event Queue, and pivot to the Session Cache endpoint, turning a narrow bug into total data-plane control. Wildcard resource ARNs also remove the per-table and per-queue boundaries that would otherwise limit the damage.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 bucket directly reachable or OAC misconfigured, exposing static content and uploaded objects",
+   "components": [
+    "Web Assets",
+    "Content\\nDelivery",
+    "DNS"
+   ],
+   "description": "Web Assets is fronted by Content\\nDelivery, but if the bucket policy still allows public read or a broad principal, or the origin access control is replaced by a legacy public origin, the attacker fetches the bucket's regional endpoint directly and bypasses CloudFront entirely. Because CloudFront distributes Web Assets over the DNS hostname, any object the app treats as protected (config files, exports, user uploads) is enumerable and downloadable without authentication. This is a straight information-disclosure path, and an attacker with write access to the policy can also plant objects that CloudFront will happily serve.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Direct API Gateway origin bypass and CloudFront cache poisoning/cache deception",
+   "components": [
+    "Content\\nDelivery",
+    "REST API",
+    "DNS",
+    "Web Assets"
+   ],
+   "description": "The execute-api endpoint of REST API is reachable on its own, so any WAF, geo rule, or rate limit configured only on Content\\nDelivery is bypassed by hitting the origin URL directly. Where Content\\nDelivery's cache key omits Authorization or other varying headers, the attacker also poisons the edge with a response generated for their identity and serves it to subsequent users on the DNS hostname, or caches an authenticated API response that leaks another user's data. Both paths let the attacker tamper with what other users consume and read data they should never see.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SSRF from Lambda to the instance metadata service steals the function's IAM credentials",
+   "components": [
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor"
+   ],
+   "description": "Any Lambda that fetches an attacker-supplied URL, or is exploitable through request parsing, can be pointed at the link-local metadata address on 169.254.169.254 to retrieve the temporary role credentials, especially if IMDSv1 is still reachable or the hop limit is not forced to 1. The attacker then uses those credentials from outside AWS to call DynamoDB, ElastiCache, and SQS directly with the function's role, bypassing REST API, User Auth, and all application-level authorization. This converts a single web-layer bug into persistent, out-of-band privilege escalation.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "NoSQL injection into DynamoDB via unsanitized event input",
+   "components": [
+    "REST API",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Board Data"
+   ],
+   "description": "Lambda handlers that interpolate request values into FilterExpression, KeyConditionExpression, UpdateExpression, or PartiQL strings let the attacker inject operators and alter the query that runs against Board Data. A crafted filter such as one that is always true or that removes the tenant condition turns a scoped lookup into a full table read, and injected update expressions can overwrite attributes the caller should not control. The gain is cross-record data disclosure and integrity loss on the primary datastore.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Message injection and poisoning of the SQS to Notification\\nProcessor asynchronous pipeline",
+   "components": [
+    "Event Queue",
+    "Activity\\nTracking",
+    "Notification\\nProcessor"
+   ],
+   "description": "Activity\\nTracking produces into Event Queue and Notification\\nProcessor consumes it, so a permissive queue policy or stolen producer credentials let the attacker push arbitrary messages onto the queue. If Notification\\nProcessor trusts message contents for identity, amounts, or target resources, injected or replayed messages cause it to perform state changes on the attacker's behalf, and a replayed legitimate message triggers the same privileged action twice. Malformed or poison messages with no maximum receive count and no dead-letter queue also wedge the pipeline, giving a cheap denial of service.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ElastiCache reachable without authentication or TLS, enabling cache poisoning and token theft",
+   "components": [
+    "Session Cache",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "Activity\\nTracking"
+   ],
+   "description": "If the Session Cache cluster has no AUTH token, no in-transit TLS, and a security group open to the Lambda subnets, any other workload on that network path (including a compromised function) can read and write cache entries. The attacker steals cached session or authorization state for other users, or overwrites cached values so Board\\nManagement, Card\\nManagement, and Activity\\nTracking make decisions on attacker-supplied data. That yields both credential theft and silent corruption of application behavior.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Credential stuffing and account takeover against Cognito user pools",
+   "components": [
+    "User Auth",
+    "REST API"
+   ],
+   "description": "User Auth is the only identity provider, so if advanced security features, MFA, and compromised-credential detection are off, the attacker replays breached credential pairs at the user pool and obtains valid tokens for a fraction of accounts. Enumeration through sign-up and forgot-password responses confirms which addresses exist, and the resulting tokens are accepted everywhere by REST API because the tokens are technically valid. The gain is authenticated access to victim accounts and their data, indistinguishable from legitimate logins.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Denial of service and cost exhaustion across the request and async paths",
+   "components": [
+    "Content\\nDelivery",
+    "REST API",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor",
+    "Board Data",
+    "Event Queue"
+   ],
+   "description": "With no API Gateway throttle or usage plan, no Lambda reserved concurrency, and no CloudFront rate limiting, the attacker floods REST API with valid or cheaply forged requests and drives Lambda concurrency until other callers are starved. The same attacker can flood Event Queue so Notification\\nProcessor scales up and repeatedly re-reads messages, and can amplify DynamoDB consumption on Board Data with expensive queries, all of which bills the account. The result is genuine unavailability for real users plus direct financial damage.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Secrets and sensitive data written into CloudWatch Logs",
+   "components": [
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor",
+    "Monitoring"
+   ],
+   "description": "All five functions emit to Monitoring, and handlers that log the full event, headers, or exception objects write bearer tokens, Cognito identifiers, and database payloads into log groups in plaintext. Anyone with broad logs read access, including a lower-trust operator or a compromised role, can harvest valid tokens and PII, and there is typically no retention limit to reduce exposure. This is a durable, low-noise disclosure channel that undercuts the token protections elsewhere in the design.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Repudiation through missing audit trail and mutable logging",
+   "components": [
+    "Monitoring",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor",
+    "Board Data"
+   ],
+   "description": "If the caller identity is not propagated into every log line and the functions hold logs write permissions that allow deleting or overwriting their own log streams, an attacker can act and then erase or never generate the evidence. Without CloudTrail data events on Board Data and the Event Queue queue, there is no independent record that a given record was read, changed, or a message produced. The attacker can then credibly deny the action, and incident response cannot reconstruct what was touched.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "DNS takeover via a dangling Route53 record",
+   "components": [
+    "DNS",
+    "Content\\nDelivery",
+    "REST API"
+   ],
+   "description": "If the DNS alias or CNAME points at a CloudFront distribution or custom API Gateway domain that was deleted without removing the record, the attacker claims that hostname themselves. Traffic for the application's real name is then served by attacker-controlled infrastructure, enabling credential capture, malware delivery, and total bypass of the deployed stack. Even without full takeover, an attacker with hosted-zone write access can silently redirect users.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lambda supply-chain compromise through dependencies, layers, and image tags",
+   "components": [
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor"
+   ],
+   "description": "Functions that pull public layers, mutable package versions, or container images by tag without code signing can be silently repointed to attacker code, and a dependency-confusion or typosquatted package achieves the same at build time. Because all functions share broad permissions, the injected code executes with the Lambda role and has direct reach into Board Data, Session Cache, and Event Queue. The attacker gains durable code execution inside the trust boundary with no change to any deployed resource.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unsafe deserialization or object parsing in Lambda event handlers",
+   "components": [
+    "REST API",
+    "Event Queue",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor"
+   ],
+   "description": "Both the API Gateway event and the Event Queue message body are fully attacker-controlled JSON, and parsing them with a deserializer that supports object instantiation, or building objects from untrusted keys, can yield code execution or prototype pollution inside the runtime. Once code runs in the function, the attacker inherits its credentials and can query Board Data, poison Session Cache, and enqueue further messages. The compromise is invisible to the API layer because the requests themselves are valid.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Non-atomic read-modify-write against DynamoDB enables integrity and logic abuse",
+   "components": [
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Board Data"
+   ],
+   "description": "Handlers that read a record, act on the value, then write it back without a conditional expression or transaction let the attacker fire concurrent requests and win the race repeatedly. In flows that move money, consume quotas, or grant entitlements, this yields double-spend and lost-update outcomes that the application considers legitimate. It requires no exploit primitive beyond parallel valid requests, which also sidesteps per-request anomaly detection.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Weak encryption at rest and plaintext secrets in function configuration",
+   "components": [
+    "Board Data",
+    "Event Queue",
+    "Session Cache",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking",
+    "Notification\\nProcessor"
+   ],
+   "description": "Default AWS-managed keys, unencrypted SQS payloads, and in-transit-unencrypted ElastiCache reduce the cost of any other compromise, and application secrets stored as plaintext Lambda environment variables are readable by anyone who can call GetFunctionConfiguration. An attacker who reaches the control plane, or who exploits the permissive logs path, obtains both the data and the credentials to reach further services. Rotation and least privilege are undermined because the same secrets are shared across all five functions.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudFront TLS, security-header, and authenticated-response caching misconfiguration",
+   "components": [
+    "Content\\nDelivery",
+    "REST API",
+    "Web Assets",
+    "DNS"
+   ],
+   "description": "A permissive TLS policy, no HSTS or security headers, and cache behaviors that store responses to authenticated API calls or user-specific S3 objects expose traffic to downgrade and to cross-user leakage at the edge. A network-positioned attacker or a misconfigured shared cache can then read another user's API responses or inject content into the browser session. This weakens every protection upstream of REST API because the client never verifies what it is actually talking to.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Missing API Gateway request validation leading to parameter pollution and mass assignment",
+   "components": [
+    "REST API",
+    "Board\\nManagement",
+    "Card\\nManagement",
+    "User\\nManagement",
+    "Activity\\nTracking"
+   ],
+   "description": "With no request models, validators, or WAF rules in front, the attacker sends duplicate parameters, unexpected JSON keys, or injected headers that Lambda handlers bind directly onto internal objects. Supplying fields such as role, tenantId, or ownership flags lets the attacker set values the API never intended to accept, and polluted parameters cause handlers to act on the wrong resource. The gain is unauthorized state modification and privilege changes using otherwise well-formed authenticated requests.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Cognito authorizer bypass and JWT forgery/replay at the API Gateway edge\",\n      \"components\": [\"Cognito 1\", \"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"],\n      \"description\": \"APIGateway 1 is the only entry point into the whole backend, so every route that is left with auth NONE, or configured with a Cognito authorizer that does not validate issuer, audience/client_id, token_use, and expiry, accepts tokens the attacker mints or reuses. A stolen or forged ID/access token is then passed to Lambda 1-4 which trust the API Gateway context (or decode the JWT themselves without re-verifying the signature against the JWKS), granting the attacker the victim's identity on every downstream call. This gives full API impersonation, including write paths into Dynamodb 1 and the SimpleQueueService 1 pipeline, without ever touching Cognito credentials.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Broken object-level authorization in Lambda handlers (IDOR/BOLA across tenants)\",\n      \"components\": [\"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\"],\n      \"description\": \"Lambda 1-4 receive the caller identity from the API Gateway context but are the only place a per-object ownership check can happen, and a missing or client-supplied tenant/user id in the request body makes that check skippable. The attacker authenticates legitimately as their own Cognito user, then swaps the record id path/body parameter to read or modify another customer's item in Dynamodb 1, which the shared execution role permits on the whole table. The result is horizontal privilege escalation and bulk cross-tenant data disclosure using only valid, well-formed traffic.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Over-privileged and shared Lambda execution roles create blast radius across the data tier\",\n      \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\", \"Dynamodb 1\", \"ElastiCache 1\", \"SimpleQueueService 1\"],\n      \"description\": \"If all five functions run under one role with wildcard DynamoDB, ElastiCache, and SQS actions, compromising any single function (via injection, dependency compromise, or SSRF) yields the union of every backend permission in the system. The attacker uses Lambda 3, which only needs read access, to run Scan on Dynamodb 1, write into SimpleQueueService 1, and pivot to the ElastiCache 1 endpoint, turning a narrow bug into total data-plane control. Wildcard resource ARNs also remove the per-table and per-queue boundaries that would otherwise limit the damage.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"S3 bucket directly reachable or OAC misconfigured, exposing static content and uploaded objects\",\n      \"components\": [\"S3 1\", \"CloudFront 1\", \"Route53 1\"],\n      \"description\": \"S3 1 is fronted by CloudFront 1, but if the bucket policy still allows public read or a broad principal, or the origin access control is replaced by a legacy public origin, the attacker fetches the bucket's regional endpoint directly and bypasses CloudFront entirely. Because CloudFront distributes S3 1 over the Route53 1 hostname, any object the app treats as protected (config files, exports, user uploads) is enumerable and downloadable without authentication. This is a straight information-disclosure path, and an attacker with write access to the policy can also plant objects that CloudFront will happily serve.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Direct API Gateway origin bypass and CloudFront cache poisoning/cache deception\",\n      \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"Route53 1\", \"S3 1\"],\n      \"description\": \"The execute-api endpoint of APIGateway 1 is reachable on its own, so any WAF, geo rule, or rate limit configured only on CloudFront 1 is bypassed by hitting the origin URL directly. Where CloudFront 1's cache key omits Authorization or other varying headers, the attacker also poisons the edge with a response generated for their identity and serves it to subsequent users on the Route53 1 hostname, or caches an authenticated API response that leaks another user's data. Both paths let the attacker tamper with what other users consume and read data they should never see.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"SSRF from Lambda to the instance metadata service steals the function's IAM credentials\",\n      \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\"],\n      \"description\": \"Any Lambda that fetches an attacker-supplied URL, or is exploitable through request parsing, can be pointed at the link-local metadata address on 169.254.169.254 to retrieve the temporary role credentials, especially if IMDSv1 is still reachable or the hop limit is not forced to 1. The attacker then uses those credentials from outside AWS to call DynamoDB, ElastiCache, and SQS directly with the function's role, bypassing APIGateway 1, Cognito 1, and all application-level authorization. This converts a single web-layer bug into persistent, out-of-band privilege escalation.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"NoSQL injection into DynamoDB via unsanitized event input\",\n      \"components\": [\"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\"],\n      \"description\": \"Lambda handlers that interpolate request values into FilterExpression, KeyConditionExpression, UpdateExpression, or PartiQL strings let the attacker inject operators and alter the query that runs against Dynamodb 1. A crafted filter such as one that is always true or that removes the tenant condition turns a scoped lookup into a full table read, and injected update expressions can overwrite attributes the caller should not control. The gain is cross-record data disclosure and integrity loss on the primary datastore.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Message injection and poisoning of the SQS to Lambda 5 asynchronous pipeline\",\n      \"components\": [\"SimpleQueueService 1\", \"Lambda 4\", \"Lambda 5\"],\n      \"description\": \"Lambda 4 produces into SimpleQueueService 1 and Lambda 5 consumes it, so a permissive queue policy or stolen producer credentials let the attacker push arbitrary messages onto the queue. If Lambda 5 trusts message contents for identity, amounts, or target resources, injected or replayed messages cause it to perform state changes on the attacker's behalf, and a replayed legitimate message triggers the same privileged action twice. Malformed or poison messages with no maximum receive count and no dead-letter queue also wedge the pipeline, giving a cheap denial of service.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"ElastiCache reachable without authentication or TLS, enabling cache poisoning and token theft\",\n      \"components\": [\"ElastiCache 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 4\"],\n      \"description\": \"If the ElastiCache 1 cluster has no AUTH token, no in-transit TLS, and a security group open to the Lambda subnets, any other workload on that network path (including a compromised function) can read and write cache entries. The attacker steals cached session or authorization state for other users, or overwrites cached values so Lambda 1, Lambda 2, and Lambda 4 make decisions on attacker-supplied data. That yields both credential theft and silent corruption of application behavior.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Credential stuffing and account takeover against Cognito user pools\",\n      \"components\": [\"Cognito 1\", \"APIGateway 1\"],\n      \"description\": \"Cognito 1 is the only identity provider, so if advanced security features, MFA, and compromised-credential detection are off, the attacker replays breached credential pairs at the user pool and obtains valid tokens for a fraction of accounts. Enumeration through sign-up and forgot-password responses confirms which addresses exist, and the resulting tokens are accepted everywhere by APIGateway 1 because the tokens are technically valid. The gain is authenticated access to victim accounts and their data, indistinguishable from legitimate logins.\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"Denial of service and cost exhaustion across the request and async paths\",\n      \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\", \"Dynamodb 1\", \"SimpleQueueService 1\"],\n      \"description\": \"With no API Gateway throttle or usage plan, no Lambda reserved concurrency, and no CloudFront rate limiting, the attacker floods APIGateway 1 with valid or cheaply forged requests and drives Lambda concurrency until other callers are starved. The same attacker can flood SimpleQueueService 1 so Lambda 5 scales up and repeatedly re-reads messages, and can amplify DynamoDB consumption on Dynamodb 1 with expensive queries, all of which bills the account. The result is genuine unavailability for real users plus direct financial damage.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Secrets and sensitive data written into CloudWatch Logs\",\n      \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\", \"Cloudwatch 1\"],\n      \"description\": \"All five functions emit to Cloudwatch 1, and handlers that log the full event, headers, or exception objects write bearer tokens, Cognito identifiers, and database payloads into log groups in plaintext. Anyone with broad logs read access, including a lower-trust operator or a compromised role, can harvest valid tokens and PII, and there is typically no retention limit to reduce exposure. This is a durable, low-noise disclosure channel that undercuts the token protections elsewhere in the design.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Repudiation through missing audit trail and mutable logging\",\n      \"components\": [\"Cloudwatch 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\", \"Dynamodb 1\"],\n      \"description\": \"If the caller identity is not propagated into every log line and the functions hold logs write permissions that allow deleting or overwriting their own log streams, an attacker can act and then erase or never generate the evidence. Without CloudTrail data events on Dynamodb 1 and the SimpleQueueService 1 queue, there is no independent record that a given record was read, changed, or a message produced. The attacker can then credibly deny the action, and incident response cannot reconstruct what was touched.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"DNS takeover via a dangling Route53 record\",\n      \"components\": [\"Route53 1\", \"CloudFront 1\", \"APIGateway 1\"],\n      \"description\": \"If the Route53 1 alias or CNAME points at a CloudFront distribution or custom API Gateway domain that was deleted without removing the record, the attacker claims that hostname themselves. Traffic for the application's real name is then served by attacker-controlled infrastructure, enabling credential capture, malware delivery, and total bypass of the deployed stack. Even without full takeover, an attacker with hosted-zone write access can silently redirect users.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Lambda supply-chain compromise through dependencies, layers, and image tags\",\n      \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\"],\n      \"description\": \"Functions that pull public layers, mutable package versions, or container images by tag without code signing can be silently repointed to attacker code, and a dependency-confusion or typosquatted package achieves the same at build time. Because all functions share broad permissions, the injected code executes with the Lambda role and has direct reach into Dynamodb 1, ElastiCache 1, and SimpleQueueService 1. The attacker gains durable code execution inside the trust boundary with no change to any deployed resource.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unsafe deserialization or object parsing in Lambda event handlers\",\n      \"components\": [\"APIGateway 1\", \"SimpleQueueService 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\"],\n      \"description\": \"Both the API Gateway event and the SimpleQueueService 1 message body are fully attacker-controlled JSON, and parsing them with a deserializer that supports object instantiation, or building objects from untrusted keys, can yield code execution or prototype pollution inside the runtime. Once code runs in the function, the attacker inherits its credentials and can query Dynamodb 1, poison ElastiCache 1, and enqueue further messages. The compromise is invisible to the API layer because the requests themselves are valid.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Non-atomic read-modify-write against DynamoDB enables integrity and logic abuse\",\n      \"components\": [\"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Dynamodb 1\"],\n      \"description\": \"Handlers that read a record, act on the value, then write it back without a conditional expression or transaction let the attacker fire concurrent requests and win the race repeatedly. In flows that move money, consume quotas, or grant entitlements, this yields double-spend and lost-update outcomes that the application considers legitimate. It requires no exploit primitive beyond parallel valid requests, which also sidesteps per-request anomaly detection.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Weak encryption at rest and plaintext secrets in function configuration\",\n      \"components\": [\"Dynamodb 1\", \"SimpleQueueService 1\", \"ElastiCache 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\", \"Lambda 5\"],\n      \"description\": \"Default AWS-managed keys, unencrypted SQS payloads, and in-transit-unencrypted ElastiCache reduce the cost of any other compromise, and application secrets stored as plaintext Lambda environment variables are readable by anyone who can call GetFunctionConfiguration. An attacker who reaches the control plane, or who exploits the permissive logs path, obtains both the data and the credentials to reach further services. Rotation and least privilege are undermined because the same secrets are shared across all five functions.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"CloudFront TLS, security-header, and authenticated-response caching misconfiguration\",\n      \"components\": [\"CloudFront 1\", \"APIGateway 1\", \"S3 1\", \"Route53 1\"],\n      \"description\": \"A permissive TLS policy, no HSTS or security headers, and cache behaviors that store responses to authenticated API calls or user-specific S3 objects expose traffic to downgrade and to cross-user leakage at the edge. A network-positioned attacker or a misconfigured shared cache can then read another user's API responses or inject content into the browser session. This weakens every protection upstream of APIGateway 1 because the client never verifies what it is actually talking to.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Missing API Gateway request validation leading to parameter pollution and mass assignment\",\n      \"components\": [\"APIGateway 1\", \"Lambda 1\", \"Lambda 2\", \"Lambda 3\", \"Lambda 4\"],\n      \"description\": \"With no request models, validators, or WAF rules in front, the attacker sends duplicate parameters, unexpected JSON keys, or injected headers that Lambda handlers bind directly onto internal objects. Supplying fields such as role, tenantId, or ownership flags lets the attacker set values the API never intended to accept, and polluted parameters cause handlers to act on the wrong resource. The gain is unauthorized state modification and privilege changes using otherwise well-formed authenticated requests.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 962,
+    "output_tokens": 6870,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 3420,
+    "thinking_tokens": 0,
+    "ttft_ms": 1810
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,277 @@
+{
+ "system": "fraud-detection",
+ "setup": "single",
+ "input": "notitle",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Fraud model evasion via adversarial transactions",
+   "components": [
+    "Transaction API",
+    "Transaction Validator Lambda",
+    "Fraud Detector Lambda",
+    "Sagemaker Real-time Inference"
+   ],
+   "description": "An attacker who understands the scoring features (amount thresholds, velocity, geo patterns) crafts transactions that stay just under fraud-score thresholds, e.g., structuring payments below the amounts that trigger Rules Engine checks or probing the Inference endpoint with slightly varied inputs to map the decision boundary. This lets fraudulent transactions pass as legitimate and defeats the core purpose of the pipeline.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Rules Cache poisoning via ElastiCache compromise",
+   "components": [
+    "ElastiCache Rules Cache",
+    "Rules Engine Lambda"
+   ],
+   "description": "ElastiCache often sits in a VPC without mandatory in-transit encryption or AUTH enabled by default; if an attacker gains network access to the cache subnet (via a compromised Lambda or misconfigured security group), they can overwrite cached fraud rules to whitelist specific merchant IDs or card ranges. Rules Engine then approves transactions that should have been blocked, with no audit trail since the cache bypasses the RDS/DynamoDB logging path.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IAM Auth misconfiguration allowing transaction spoofing",
+   "components": [
+    "IAM Auth",
+    "API Gateway (Transaction API)"
+   ],
+   "description": "If API Gateway's IAM authorizer or resource policy is overly permissive (e.g., wildcard principals, reused SigV4 credentials shared across merchant integrations), an attacker can forge requests that appear to originate from a legitimate merchant. This lets them submit fraudulent transactions under another merchant's identity, shifting liability and poisoning that merchant's fraud history in DynamoDB.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Kinesis stream injection / replay",
+   "components": [
+    "Load Balancer",
+    "Transaction Stream (Kinesis)",
+    "Transaction Validator Lambda"
+   ],
+   "description": "If the path from the Load Balancer to Kinesis lacks strict producer authentication (shared IAM role reused by multiple internal services, or a compromised instance behind the ASG), an attacker with network access can write crafted transaction records directly into the stream, bypassing CloudFront/WAF and API Gateway validation entirely. This skips the edge security controls and lets malformed or malicious records reach the Validator and Rules Engine directly, potentially triggering downstream Lambda errors or false-negative fraud decisions.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Compromised Lambda execution role used for lateral movement",
+   "components": [
+    "Transaction Validator Lambda",
+    "Fraud Detector Lambda",
+    "Rules Engine Lambda",
+    "DynamoDB Transaction Store",
+    "RDS Fraud Cases",
+    "S3 Data Lake"
+   ],
+   "description": "A code injection or dependency-confusion vulnerability in any of the three Lambdas (common in fast-iterating fraud-detection codebases pulling third-party scoring libraries) lets an attacker execute code with that Lambda's IAM role. Because these Lambdas plausibly hold read/write access to DynamoDB, RDS, and S3 Data Lake for their legitimate function, the attacker pivots to exfiltrate the entire transaction history and fraud case database, or tampers with records to erase evidence of specific fraudulent transactions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ML model/training data poisoning via Data Lake",
+   "components": [
+    "S3 Data Lake",
+    "Sagemaker Model Training & Feature Engineering",
+    "S3 Model Store"
+   ],
+   "description": "Training pulls historical transactions from the Data Lake S3 bucket; if bucket policies or write access are too broad (e.g., the Validator/Detector Lambdas or an attacker with S3 PutObject rights can inject records), an attacker seeds mislabeled transactions over time. The retrained model learns to misclassify a specific pattern as legitimate, and the poisoned model is then published to S3 Model Store and loaded by the Real-time Inference endpoint, systematically weakening fraud detection.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure in DynamoDB Transaction Store and RDS Fraud Cases",
+   "components": [
+    "DynamoDB Transaction Store",
+    "RDS Fraud Cases Database"
+   ],
+   "description": "Transaction records (PANs, amounts, customer PII) and fraud case details are stored without confirmed field-level encryption or over-privileged IAM read access scoped at the Lambda or dashboard level. An attacker who compromises any downstream consumer (Quicksight dashboard viewer, SQS Case Queue consumer, or an over-permissioned IAM role) can run broad scans/queries against these stores and exfiltrate cardholder data, violating PCI-DSS and enabling downstream fraud.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS/SQS fraud alert spoofing or flooding",
+   "components": [
+    "SNS Fraud Alerts",
+    "SQS Case Queue",
+    "Quicksight Dashboard"
+   ],
+   "description": "If SNS topic policies allow cross-account or unauthenticated Publish, an attacker can inject fake 'high risk' alerts to flood the Case Queue and overwhelm fraud analysts (alert fatigue), causing real alerts to be missed or triage SLAs to be exceeded. Conversely, an attacker who has compromised the Fraud Detector could suppress real alerts by never publishing to SNS for specific transactions, hiding true fraud from the Dashboard.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "GuardDuty blind spot / alert suppression",
+   "components": [
+    "Guardduty",
+    "SNS Fraud Alerts"
+   ],
+   "description": "GuardDuty feeds directly into the same SNS topic as fraud detection alerts; an attacker who gains IAM privileges to disable GuardDuty detectors, modify finding suppression rules, or delete the SNS subscription removes the organization's ability to detect the reconnaissance and lateral movement used to carry out the rest of this attack chain, with no compensating control shown in the architecture.",
+   "stride": [
+    "Tampering",
+    "Repudiation",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudFront/WAF bypass via direct API Gateway access",
+   "components": [
+    "CloudFront (with WAF)",
+    "Transaction API (API Gateway)"
+   ],
+   "description": "If API Gateway's endpoint is a public regional endpoint rather than restricted to CloudFront (e.g., no resource policy checking a shared secret header or VPC origin restriction), an attacker calls the API Gateway URL directly, bypassing WAF's rate-limiting, SQLi/XSS filtering, and DDoS protections entirely. This exposes the Transaction Validator and Rules Engine directly to injection attacks and volumetric abuse.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial of Service against transaction processing pipeline",
+   "components": [
+    "API Gateway",
+    "Load Balancer",
+    "Kinesis Transaction Stream",
+    "Lambda Functions (auto-scaled)"
+   ],
+   "description": "An attacker floods the Transaction API with high-volume, valid-looking submissions, exhausting Kinesis shard throughput or triggering Lambda concurrency limits/throttling across the Validator, Rules Engine, and Fraud Detector. This causes legitimate transactions to be delayed or dropped, directly harming merchants' ability to process payments and potentially forcing a fail-open condition where transactions bypass fraud checks to avoid business disruption.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Eventbridge business event injection into Dashboard",
+   "components": [
+    "Eventbridge (Business Events)",
+    "Quicksight Dashboard"
+   ],
+   "description": "If the EventBridge bus accepts events from any IAM principal with PutEvents rights rather than being scoped to the Detector/Alerts sources, an attacker injects fabricated business events that alter fraud analytics shown on the Quicksight dashboard, misleading analysts about real fraud trends or masking an ongoing attack by burying real alerts in noise.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insecure deserialization / injection in Transaction Validator",
+   "components": [
+    "Transaction Validator Lambda"
+   ],
+   "description": "The Validator is the first Lambda to parse raw transaction payloads coming through Kinesis; if it deserializes JSON/payloads without strict schema validation, an attacker-crafted payload (e.g., oversized fields, nested objects, NoSQL injection in fields later used in DynamoDB queries) can crash the function, cause excessive resource consumption, or manipulate downstream queries against the Transaction Store.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly permissive cross-service IAM roles enabling privilege escalation",
+   "components": [
+    "IAM Auth",
+    "Transaction Validator Lambda",
+    "Fraud Detector Lambda",
+    "Rules Engine Lambda",
+    "Sagemaker"
+   ],
+   "description": "Fraud-detection pipelines are frequently built with shared or overly broad execution roles (e.g., one role used by all three Lambdas with access to Sagemaker, S3 Model Store, DynamoDB, and RDS) to simplify development. An attacker who compromises the least-sensitive Lambda (e.g., Validator) inherits enough privilege to invoke Sagemaker endpoints, read/write the model store, and access fraud case data, far beyond what that specific function needs.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudWatch metrics tampering to hide attack indicators",
+   "components": [
+    "Cloudwatch (System Metrics)",
+    "Lambda Functions"
+   ],
+   "description": "Performance metrics from the Validator, Rules Engine, Detector, and Inference feed CloudWatch; an attacker with PutMetricData access or who manipulates Lambda code can suppress or falsify anomaly signals (e.g., spikes in rejected transactions or Lambda errors) that would otherwise alert operators to an ongoing fraud campaign or DoS attempt, extending dwell time undetected.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Fraud case data exfiltration via Quicksight Dashboard access",
+   "components": [
+    "Quicksight Fraud Analytics Dashboard",
+    "RDS Fraud Cases Database",
+    "SQS Case Queue"
+   ],
+   "description": "Quicksight dashboards often have broader row-level or dataset access configured for convenience than individual analysts need; a compromised analyst credential or an over-shared dashboard link exposes detailed fraud case data, including transaction patterns and customer identifiers, letting an attacker learn exactly which fraud patterns are detected and tune future attacks to evade them.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Transaction ID / timestamp replay for duplicate processing",
+   "components": [
+    "API Gateway",
+    "Transaction Validator Lambda",
+    "DynamoDB Transaction Store"
+   ],
+   "description": "If the Validator does not enforce idempotency keys or strict duplicate-detection against DynamoDB before writing, an attacker replays a previously valid (and approved) transaction payload to trigger duplicate processing, potentially causing double-charges to customers or duplicate payouts to a colluding merchant.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Supply chain compromise of ML training pipeline dependencies",
+   "components": [
+    "Sagemaker Model Training & Feature Engineering",
+    "S3 Model Store"
+   ],
+   "description": "The training job likely pulls feature-engineering libraries or container images from external repositories; a compromised dependency executing inside the training job can exfiltrate the Data Lake's historical transaction data or implant a backdoored model artifact into S3 Model Store that the Real-time Inference endpoint then loads and serves for all future transactions.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of repudiation controls for high-risk approve/deny decisions",
+   "components": [
+    "Fraud Detector Lambda",
+    "API Gateway",
+    "RDS Fraud Cases Database"
+   ],
+   "description": "Decisions made at step 8 (approve/deny) are returned to API Gateway without a clear indication that every decision is cryptographically tied to the specific model version, rule set, and input used; without this, neither the merchant nor the fraud team can later prove conclusively why a given transaction was approved or denied, letting an insider or attacker who manipulated a decision deny responsibility.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Cross-tenant data leakage in shared DynamoDB/RDS tables",
+   "components": [
+    "DynamoDB Transaction Store",
+    "RDS Fraud Cases Database"
+   ],
+   "description": "If merchant data is stored in shared tables partitioned only by application-layer logic (e.g., a merchant_id attribute) rather than enforced via IAM condition keys or row-level security, a bug or compromise in the Validator/Detector Lambda query logic could let one merchant's compromised credentials read another merchant's transaction history or fraud cases.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Fraud model evasion via adversarial transactions\", \"components\": [\"Transaction API\", \"Transaction Validator Lambda\", \"Fraud Detector Lambda\", \"Sagemaker Real-time Inference\"], \"description\": \"An attacker who understands the scoring features (amount thresholds, velocity, geo patterns) crafts transactions that stay just under fraud-score thresholds, e.g., structuring payments below the amounts that trigger Rules Engine checks or probing the Inference endpoint with slightly varied inputs to map the decision boundary. This lets fraudulent transactions pass as legitimate and defeats the core purpose of the pipeline.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Rules Cache poisoning via ElastiCache compromise\", \"components\": [\"ElastiCache Rules Cache\", \"Rules Engine Lambda\"], \"description\": \"ElastiCache often sits in a VPC without mandatory in-transit encryption or AUTH enabled by default; if an attacker gains network access to the cache subnet (via a compromised Lambda or misconfigured security group), they can overwrite cached fraud rules to whitelist specific merchant IDs or card ranges. Rules Engine then approves transactions that should have been blocked, with no audit trail since the cache bypasses the RDS/DynamoDB logging path.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"IAM Auth misconfiguration allowing transaction spoofing\", \"components\": [\"IAM Auth\", \"API Gateway (Transaction API)\"], \"description\": \"If API Gateway's IAM authorizer or resource policy is overly permissive (e.g., wildcard principals, reused SigV4 credentials shared across merchant integrations), an attacker can forge requests that appear to originate from a legitimate merchant. This lets them submit fraudulent transactions under another merchant's identity, shifting liability and poisoning that merchant's fraud history in DynamoDB.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Kinesis stream injection / replay\", \"components\": [\"Load Balancer\", \"Transaction Stream (Kinesis)\", \"Transaction Validator Lambda\"], \"description\": \"If the path from the Load Balancer to Kinesis lacks strict producer authentication (shared IAM role reused by multiple internal services, or a compromised instance behind the ASG), an attacker with network access can write crafted transaction records directly into the stream, bypassing CloudFront/WAF and API Gateway validation entirely. This skips the edge security controls and lets malformed or malicious records reach the Validator and Rules Engine directly, potentially triggering downstream Lambda errors or false-negative fraud decisions.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Compromised Lambda execution role used for lateral movement\", \"components\": [\"Transaction Validator Lambda\", \"Fraud Detector Lambda\", \"Rules Engine Lambda\", \"DynamoDB Transaction Store\", \"RDS Fraud Cases\", \"S3 Data Lake\"], \"description\": \"A code injection or dependency-confusion vulnerability in any of the three Lambdas (common in fast-iterating fraud-detection codebases pulling third-party scoring libraries) lets an attacker execute code with that Lambda's IAM role. Because these Lambdas plausibly hold read/write access to DynamoDB, RDS, and S3 Data Lake for their legitimate function, the attacker pivots to exfiltrate the entire transaction history and fraud case database, or tampers with records to erase evidence of specific fraudulent transactions.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"ML model/training data poisoning via Data Lake\", \"components\": [\"S3 Data Lake\", \"Sagemaker Model Training & Feature Engineering\", \"S3 Model Store\"], \"description\": \"Training pulls historical transactions from the Data Lake S3 bucket; if bucket policies or write access are too broad (e.g., the Validator/Detector Lambdas or an attacker with S3 PutObject rights can inject records), an attacker seeds mislabeled transactions over time. The retrained model learns to misclassify a specific pattern as legitimate, and the poisoned model is then published to S3 Model Store and loaded by the Real-time Inference endpoint, systematically weakening fraud detection.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Sensitive data exposure in DynamoDB Transaction Store and RDS Fraud Cases\", \"components\": [\"DynamoDB Transaction Store\", \"RDS Fraud Cases Database\"], \"description\": \"Transaction records (PANs, amounts, customer PII) and fraud case details are stored without confirmed field-level encryption or over-privileged IAM read access scoped at the Lambda or dashboard level. An attacker who compromises any downstream consumer (Quicksight dashboard viewer, SQS Case Queue consumer, or an over-permissioned IAM role) can run broad scans/queries against these stores and exfiltrate cardholder data, violating PCI-DSS and enabling downstream fraud.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SNS/SQS fraud alert spoofing or flooding\", \"components\": [\"SNS Fraud Alerts\", \"SQS Case Queue\", \"Quicksight Dashboard\"], \"description\": \"If SNS topic policies allow cross-account or unauthenticated Publish, an attacker can inject fake 'high risk' alerts to flood the Case Queue and overwhelm fraud analysts (alert fatigue), causing real alerts to be missed or triage SLAs to be exceeded. Conversely, an attacker who has compromised the Fraud Detector could suppress real alerts by never publishing to SNS for specific transactions, hiding true fraud from the Dashboard.\", \"stride\": [\"Spoofing\", \"Denial of Service\", \"Repudiation\"]}, {\"name\": \"GuardDuty blind spot / alert suppression\", \"components\": [\"Guardduty\", \"SNS Fraud Alerts\"], \"description\": \"GuardDuty feeds directly into the same SNS topic as fraud detection alerts; an attacker who gains IAM privileges to disable GuardDuty detectors, modify finding suppression rules, or delete the SNS subscription removes the organization's ability to detect the reconnaissance and lateral movement used to carry out the rest of this attack chain, with no compensating control shown in the architecture.\", \"stride\": [\"Tampering\", \"Repudiation\", \"Elevation of Privilege\"]}, {\"name\": \"CloudFront/WAF bypass via direct API Gateway access\", \"components\": [\"CloudFront (with WAF)\", \"Transaction API (API Gateway)\"], \"description\": \"If API Gateway's endpoint is a public regional endpoint rather than restricted to CloudFront (e.g., no resource policy checking a shared secret header or VPC origin restriction), an attacker calls the API Gateway URL directly, bypassing WAF's rate-limiting, SQLi/XSS filtering, and DDoS protections entirely. This exposes the Transaction Validator and Rules Engine directly to injection attacks and volumetric abuse.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Denial of Service against transaction processing pipeline\", \"components\": [\"API Gateway\", \"Load Balancer\", \"Kinesis Transaction Stream\", \"Lambda Functions (auto-scaled)\"], \"description\": \"An attacker floods the Transaction API with high-volume, valid-looking submissions, exhausting Kinesis shard throughput or triggering Lambda concurrency limits/throttling across the Validator, Rules Engine, and Fraud Detector. This causes legitimate transactions to be delayed or dropped, directly harming merchants' ability to process payments and potentially forcing a fail-open condition where transactions bypass fraud checks to avoid business disruption.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Eventbridge business event injection into Dashboard\", \"components\": [\"Eventbridge (Business Events)\", \"Quicksight Dashboard\"], \"description\": \"If the EventBridge bus accepts events from any IAM principal with PutEvents rights rather than being scoped to the Detector/Alerts sources, an attacker injects fabricated business events that alter fraud analytics shown on the Quicksight dashboard, misleading analysts about real fraud trends or masking an ongoing attack by burying real alerts in noise.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Insecure deserialization / injection in Transaction Validator\", \"components\": [\"Transaction Validator Lambda\"], \"description\": \"The Validator is the first Lambda to parse raw transaction payloads coming through Kinesis; if it deserializes JSON/payloads without strict schema validation, an attacker-crafted payload (e.g., oversized fields, nested objects, NoSQL injection in fields later used in DynamoDB queries) can crash the function, cause excessive resource consumption, or manipulate downstream queries against the Transaction Store.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly permissive cross-service IAM roles enabling privilege escalation\", \"components\": [\"IAM Auth\", \"Transaction Validator Lambda\", \"Fraud Detector Lambda\", \"Rules Engine Lambda\", \"Sagemaker\"], \"description\": \"Fraud-detection pipelines are frequently built with shared or overly broad execution roles (e.g., one role used by all three Lambdas with access to Sagemaker, S3 Model Store, DynamoDB, and RDS) to simplify development. An attacker who compromises the least-sensitive Lambda (e.g., Validator) inherits enough privilege to invoke Sagemaker endpoints, read/write the model store, and access fraud case data, far beyond what that specific function needs.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"CloudWatch metrics tampering to hide attack indicators\", \"components\": [\"Cloudwatch (System Metrics)\", \"Lambda Functions\"], \"description\": \"Performance metrics from the Validator, Rules Engine, Detector, and Inference feed CloudWatch; an attacker with PutMetricData access or who manipulates Lambda code can suppress or falsify anomaly signals (e.g., spikes in rejected transactions or Lambda errors) that would otherwise alert operators to an ongoing fraud campaign or DoS attempt, extending dwell time undetected.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Fraud case data exfiltration via Quicksight Dashboard access\", \"components\": [\"Quicksight Fraud Analytics Dashboard\", \"RDS Fraud Cases Database\", \"SQS Case Queue\"], \"description\": \"Quicksight dashboards often have broader row-level or dataset access configured for convenience than individual analysts need; a compromised analyst credential or an over-shared dashboard link exposes detailed fraud case data, including transaction patterns and customer identifiers, letting an attacker learn exactly which fraud patterns are detected and tune future attacks to evade them.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Transaction ID / timestamp replay for duplicate processing\", \"components\": [\"API Gateway\", \"Transaction Validator Lambda\", \"DynamoDB Transaction Store\"], \"description\": \"If the Validator does not enforce idempotency keys or strict duplicate-detection against DynamoDB before writing, an attacker replays a previously valid (and approved) transaction payload to trigger duplicate processing, potentially causing double-charges to customers or duplicate payouts to a colluding merchant.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Supply chain compromise of ML training pipeline dependencies\", \"components\": [\"Sagemaker Model Training & Feature Engineering\", \"S3 Model Store\"], \"description\": \"The training job likely pulls feature-engineering libraries or container images from external repositories; a compromised dependency executing inside the training job can exfiltrate the Data Lake's historical transaction data or implant a backdoored model artifact into S3 Model Store that the Real-time Inference endpoint then loads and serves for all future transactions.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lack of repudiation controls for high-risk approve/deny decisions\", \"components\": [\"Fraud Detector Lambda\", \"API Gateway\", \"RDS Fraud Cases Database\"], \"description\": \"Decisions made at step 8 (approve/deny) are returned to API Gateway without a clear indication that every decision is cryptographically tied to the specific model version, rule set, and input used; without this, neither the merchant nor the fraud team can later prove conclusively why a given transaction was approved or denied, letting an insider or attacker who manipulated a decision deny responsibility.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Cross-tenant data leakage in shared DynamoDB/RDS tables\", \"components\": [\"DynamoDB Transaction Store\", \"RDS Fraud Cases Database\"], \"description\": \"If merchant data is stored in shared tables partitioned only by application-layer logic (e.g., a merchant_id attribute) rather than enforced via IAM condition keys or row-level security, a bug or compromise in the Validator/Detector Lambda query logic could let one merchant's compromised credentials read another merchant's transaction history or fraud cases.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 4657,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 1934,
+    "factory_credits": 20859,
+    "thinking_tokens": 0,
+    "ttft_ms": 2579
+   },
+   "finish": "stop"
+  }
+ ]
+}

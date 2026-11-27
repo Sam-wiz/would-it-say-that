@@ -1,0 +1,315 @@
+{
+ "system": "flight-information-management",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Forged or replayed admin approval via SQS message injection",
+   "components": [
+    "SQS Queue",
+    "Approval Service",
+    "FIMS Admin",
+    "ElastiCache",
+    "Aurora"
+   ],
+   "description": "Approval decisions cross the SQS boundary with no visible message signing or binding between an approval event and a specific flight plan, so any principal with SendMessage permissions (or a compromised ECS task role) can inject a fabricated 'admin approved' message or replay an old approval for a new plan. The Approval Service then commits the forged decision to Aurora and ElastiCache, putting an unauthorized drone into restricted airspace without the human-in-the-loop control (A11) ever engaging. This is the system's most safety-critical integrity failure.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ElastiCache approval-state poisoning bypasses human approval",
+   "components": [
+    "ElastiCache",
+    "Approval Service",
+    "Flight Planning"
+   ],
+   "description": "Flight Planning and the Approval Service share cached approval state in ElastiCache; if the Redis endpoint is unauthenticated or reachable from a compromised task in the ECS cluster, an attacker writes a key marking a flight as approved. Both services then serve the poisoned entry as a valid approval, silently bypassing the FIMS Admin entirely. Because the cache is the fast path, the poisoned value can also win consistency races against the true Aurora state.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Shared ECS task roles collapse the microservice trust boundary",
+   "components": [
+    "ECS Cluster",
+    "IAM Roles",
+    "Weather Service",
+    "Flight Planning",
+    "Telemetry Service",
+    "Approval Service",
+    "Aurora",
+    "DynamoDB"
+   ],
+   "description": "The diagram binds IAM Roles to the whole ECS cluster rather than per-service, implying all four microservices share one task role with combined Aurora, DynamoDB, ElastiCache, and Secrets Manager permissions. Compromising the least-defended service (Weather Service, which parses third-party data) immediately yields credentials that authorize every other service's data stores, enabling lateral movement in a single step. This structural flaw is the enabler for most of the escalation paths below.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Tampered flight plans in Aurora break airspace deconfliction",
+   "components": [
+    "Aurora",
+    "Flight Planning",
+    "Approval Service"
+   ],
+   "description": "An attacker with Aurora access (via the shared role, harvested secrets, or injection) modifies stored waypoints or timing after the FIMS Admin has approved a plan, so the flown route no longer matches the approved one. This silently breaks deconfliction between Operator 1 and Operator 2 and creates real physical collision risk, while the audit trail still shows a legitimate approval.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Telemetry spoofing corrupts real-time situational awareness",
+   "components": [
+    "API Gateway",
+    "Telemetry Service",
+    "DynamoDB"
+   ],
+   "description": "An authenticated or spoofed operator posts fabricated drone positions to the telemetry ingest endpoint, and the Telemetry Service writes them to DynamoDB without validating source identity or plausibility. Fake telemetry can hide a drone's true position near restricted airspace or manufacture phantom conflicts that divert response, degrading the live operational picture that safety decisions depend on.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-tenant BOLA/IDOR exposes other operators' flight plans and PII",
+   "components": [
+    "API Gateway",
+    "Flight Planning",
+    "Aurora"
+   ],
+   "description": "Operator 1 and Operator 2 submit flight plans through the same API Gateway into shared Aurora tables; if tenant scoping is enforced only in application code, an authenticated operator swaps flight-plan IDs in API requests and reads or modifies a competitor's routes, timing, and registration PII. This discloses who flies where and when, including law-enforcement or critical-infrastructure surveillance activity.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Bulk secret harvest from Secrets Manager yields data-store takeover",
+   "components": [
+    "Secrets Manager",
+    "ECS Cluster",
+    "IAM Roles",
+    "Aurora",
+    "DynamoDB"
+   ],
+   "description": "If the shared ECS task role holds secretsmanager:GetSecretValue across all secrets, any single compromised container harvests Aurora and DynamoDB credentials plus third-party weather API keys in one API call. Those database credentials grant direct access that bypasses every application-layer control, including tenant scoping and the approval workflow.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SSRF to ECS task metadata endpoint via Weather Service",
+   "components": [
+    "Weather Service",
+    "ECS Cluster",
+    "IAM Roles"
+   ],
+   "description": "The Weather Service fetches attacker-influenced content from the third-party weather API; a crafted URL or malformed response lets an attacker pivot the service to the ECS task metadata endpoint at 169.254.170.2 and steal the task role's temporary credentials. Those credentials inherit the shared role's access to Aurora, DynamoDB, and Secrets Manager, converting a low-value service into a full-system foothold.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Direct ELB access bypasses API Gateway authentication and throttling",
+   "components": [
+    "ELB",
+    "API Gateway",
+    "ECS Cluster"
+   ],
+   "description": "If the ELB is DNS-resolvable or otherwise reachable without traversing API Gateway, an attacker skips the gateway's authentication, WAF, and rate limiting and talks directly to the ECS services. Internal services that trust identity headers forwarded from the edge then accept forged tenant IDs or admin flags, giving unauthenticated access to flight-plan submission and telemetry ingest.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Mass exfiltration from the S3 data lake via weak Lake Formation or bucket policy",
+   "components": [
+    "S3",
+    "Lake Formation",
+    "Aurora",
+    "DynamoDB"
+   ],
+   "description": "Flight plans and telemetry flow from Aurora and DynamoDB through Lake Formation into S3, where Lake Formation grants are the only policy gate; an over-broad grant, permissive bucket policy, or leaked presigned URL exposes the full historical dataset. A single bulk read exfiltrates every operator's PII and complete flight history, making this the system's highest-volume confidentiality loss.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Compromised QuickSight or Managed Grafana identity reads the full flight history",
+   "components": [
+    "QuickSight",
+    "Managed Grafana",
+    "S3"
+   ],
+   "description": "QuickSight and Managed Grafana read directly from the S3 lake, so a phished analytics user, public dashboard, or over-granted dataset acts as a read path to all historical flight and telemetry data. These consoles sit on a separate identity plane from the operators, and weak federation or public-access settings make them a soft external entry point.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SQS purge or flood stalls the approval workflow",
+   "components": [
+    "SQS Queue",
+    "Approval Service",
+    "FIMS Admin"
+   ],
+   "description": "A principal with sqs:PurgeQueue or flood-level SendMessage permissions deletes or drowns pending approval requests so the FIMS Admin never sees them. Legitimate flights stall unapproved, grounding operations, and if the workflow fails open on timeout the attack instead forces flights through without review.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DDoS on API Gateway and ELB grounds the entire fleet",
+   "components": [
+    "API Gateway",
+    "ELB"
+   ],
+   "description": "The gateway-and-load-balancer pair is the sole operator entry path, so a volumetric or application-layer flood makes flight-plan submission, approval, and telemetry ingest unavailable to every operator simultaneously. The impact is physical-world \u2014 grounded drones and a blind real-time picture \u2014 not just an IT outage.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Aurora deletion or backup sabotage destroys the deconfliction source of truth",
+   "components": [
+    "Aurora",
+    "Flight Planning"
+   ],
+   "description": "A compromised role or injected statement drops or wipes the flight-plan and registration tables, including snapshots and backups, leaving no fast restore path. Loss of the authoritative route data forces a fleet-wide grounding and destroys registration records.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "CloudWatch log injection, payload leakage, and alarm tampering blind detection",
+   "components": [
+    "CloudWatch",
+    "Flight Planning",
+    "Telemetry Service",
+    "Approval Service",
+    "Weather Service"
+   ],
+   "description": "All four microservices log to CloudWatch, and operator-controlled flight-plan and telemetry fields almost certainly appear in log lines, leaking PII and surveillance patterns to anyone with log read access. Injected newlines or forged fields create false audit evidence, and a compromised role can delete alarms or tamper with metrics to hide every other attack in this model.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Phishing the FIMS Admin through SQS-delivered approval notifications",
+   "components": [
+    "SQS Queue",
+    "FIMS Admin",
+    "Approval Service"
+   ],
+   "description": "Approval requests fanned out from the SQS queue are a ready-made phishing lure: an attacker spoofs an urgent approval notification to steal admin credentials or social-engineer a click-through approval. With admin access the attacker holds the safety-critical approval authority directly and can authorize restricted-airspace flights at will.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Injection through flight-plan payloads into Aurora and DynamoDB",
+   "components": [
+    "API Gateway",
+    "Flight Planning",
+    "Telemetry Service",
+    "Aurora",
+    "DynamoDB"
+   ],
+   "description": "Waypoint, route, and registration fields pass from API Gateway through Flight Planning into Aurora queries (and telemetry fields into DynamoDB); SQL or NoSQL injection reads cross-tenant data or mutates stored plans. Because the edge must validate schema for four heterogeneous services, a single parser flaw reaches every data store.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Poisoned third-party weather data feeds unsafe flight decisions",
+   "components": [
+    "Weather Service",
+    "ECS Cluster"
+   ],
+   "description": "A compromised or man-in-the-middle weather API returns falsified conditions that the Weather Service ingests without validation, clearing flights through weather that should ground them or blocking legitimate operations. The ECS cluster implicitly trusts this inbound external data, so poisoned weather silently corrupts a safety input.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Repudiable approval decisions with no tamper-evident audit trail",
+   "components": [
+    "SQS Queue",
+    "FIMS Admin",
+    "Approval Service",
+    "CloudWatch"
+   ],
+   "description": "Approval messages crossing the SQS boundary carry no cryptographic signature binding the admin's identity to a specific decision, so after an unauthorized flight neither the admin nor an attacker can be conclusively tied to the approval. When the safety control fails, there is no attributable evidence for incident response or legal accountability.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Container dependency supply-chain compromise inside the ECS cluster",
+   "components": [
+    "ECS Cluster",
+    "Weather Service",
+    "Flight Planning",
+    "Telemetry Service",
+    "Approval Service"
+   ],
+   "description": "A malicious or vulnerable dependency in any of the four container images \u2014 Weather Service's third-party data parsers being the likeliest entry \u2014 executes attacker code inside the ECS cluster at deploy or runtime. Combined with the shared task role, one poisoned image becomes cluster-wide code execution with credentials for every data store already attached.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "{\n  \"assets\": [\n    {\n      \"id\": \"A1\",\n      \"name\": \"Aurora (Flight Plans & Registration)\",\n      \"description\": \"Planned flight routes, waypoints, timing, and UAS operator registration/PII.\",\n      \"protection_priorities\": [\n        \"Confidentiality: reveals who flies where and when, including law-enforcement or critical-infrastructure surveillance\",\n        \"Integrity: tampered flight plans break airspace deconfliction between Operator 1 and Operator 2\",\n        \"Availability: lost plans ground the fleet\"\n      ]\n    },\n    {\n      \"id\": \"A2\",\n      \"name\": \"DynamoDB (Real-time Data)\",\n      \"description\": \"Live telemetry (drone positions, status) ingested by the Telemetry Service at high volume.\",\n      \"protection_priorities\": [\n        \"Confidentiality: live tracking of sensitive operations\",\n        \"Integrity: spoofed telemetry corrupts real-time situational awareness\"\n      ]\n    },\n    {\n      \"id\": \"A3\",\n      \"name\": \"ElastiCache\",\n      \"description\": \"Cached flight/approval state shared by Flight Planning and Approval Service.\",\n      \"protection_priorities\": [\n        \"Integrity: a poisoned cache can serve unauthorized approvals as valid\",\n        \"Availability: cache failure or eviction storms degrade approval latency\"\n      ]\n    },\n    {\n      \"id\": \"A4\",\n      \"name\": \"SQS Queue (approval messages)\",\n      \"description\": \"Approval requests flowing from Approval Service to the FIMS Admin.\",\n      \"protection_priorities\": [\n        \"Integrity: tampering or replay can force approvals or spoof admin decisions\",\n        \"Availability: purging the queue stalls the approval workflow\"\n      ]\n    },\n    {\n      \"id\": \"A5\",\n      \"name\": \"Secrets Manager\",\n      \"description\": \"Aurora/DynamoDB credentials and third-party weather API keys used by the ECS cluster.\",\n      \"protection_priorities\": [\n        \"Confidentiality: one leaked secret equals data-store takeover\"\n      ]\n    },\n    {\n      \"id\": \"A6\",\n      \"name\": \"ECS task IAM roles\",\n      \"description\": \"The identities Flight Planning, Approval, Telemetry, and Weather services use for every data store; the diagram binds IAM Roles to the whole ECS cluster rather than per service.\",\n      \"protection_priorities\": [\n        \"Least privilege: over-broad shared roles enable lateral movement between all four microservices\"\n      ]\n    },\n    {\n      \"id\": \"A7\",\n      \"name\": \"S3 data lake behind Lake Formation\",\n      \"description\": \"Aggregated historical flight plans and telemetry; Lake Formation grants are the only policy gate.\",\n      \"protection_priorities\": [\n        \"Confidentiality: mass-exfiltration target containing operator PII and full flight history\",\n        \"Integrity: tampered historical data corrupts analytics\"\n      ]\n    },\n    {\n      \"id\": \"A8\",\n      \"name\": \"QuickSight and Managed Grafana\",\n      \"description\": \"Analytics surfaces reading directly from the S3 data lake.\",\n      \"protection_priorities\": [\n        \"Confidentiality: account or dashboard compromise is a read path to A7\"\n      ]\n    },\n    {\n      \"id\": \"A9\",\n      \"name\": \"CloudWatch\",\n      \"description\": \"Logs and metrics from all four microservices; likely contains flight-plan payloads and telemetry.\",\n      \"protection_priorities\": [\n        \"Confidentiality: sensitive data leakage into logs\",\n        \"Integrity: log injection and alarm tampering blind detection\"\n      ]\n    },\n    {\n      \"id\": \"A10\",\n      \"name\": \"API Gateway + ELB entry path\",\n      \"description\": \"The sole operator entry path and the authentication enforcement point.\",\n      \"protection_priorities\": [\n        \"Availability: their availability is system availability for all operators\",\n        \"Integrity: auth bypass here exposes every downstream service\"\n      ]\n    },\n    {\n      \"id\": \"A11\",\n      \"name\": \"The human-in-the-loop approval control\",\n      \"description\": \"The FIMS Admin's approval decision is the safety control keeping unauthorized flights out of restricted airspace.\",\n      \"protection_priorities\": [\n        \"Integrity: any path that forges, bypasses, or coerces an approval is a physical-safety issue\"\n      ]\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"id\": \"E1\",\n      \"component\": \"API Gateway public endpoints\",\n      \"how_reached\": \"Internet-facing REST APIs for flight-plan submission, telemetry ingest, and admin operations; unauthenticated at the edge.\"\n    },\n    {\n      \"id\": \"E2\",\n      \"component\": \"ELB\",\n      \"how_reached\": \"If resolvable or reachable directly, bypasses API Gateway authentication, WAF, and throttling entirely.\"\n    },\n    {\n      \"id\": \"E3\",\n      \"component\": \"SQS queue\",\n      \"how_reached\": \"Any principal holding SendMessage/ReceiveMessage permissions; also the channel that reaches the FIMS Admin, making it a phishing lure.\"\n    },\n    {\n      \"id\": \"E4\",\n      \"component\": \"S3 data lake bucket\",\n      \"how_reached\": \"Direct object access via bucket policy, ACLs, or leaked presigned URLs if misconfigured.\"\n    },\n    {\n      \"id\": \"E5\",\n      \"component\": \"QuickSight / Managed Grafana endpoints\",\n      \"how_reached\": \"Web consoles and dashboards; exposure depends on federation settings and public-access configuration.\"\n    },\n    {\n      \"id\": \"E6\",\n      \"component\": \"ECS task/container surface\",\n      \"how_reached\": \"SSRF to the task metadata endpoint (169.254.170.2), vulnerable container dependencies (especially Weather Service parsing third-party data), or overly broad port exposure behind the ELB.\"\n    },\n    {\n      \"id\": \"E7\",\n      \"component\": \"Secrets Manager API\",\n      \"how_reached\": \"Any compromised task role with secretsmanager:GetSecretValue can harvest all application credentials.\"\n    },\n    {\n      \"id\": \"E8\",\n      \"component\": \"CloudWatch APIs\",\n      \"how_reached\": \"Via a compromised role: inject logs, delete alarms, or tamper metrics to hide activity.\"\n    },\n    {\n      \"id\": \"E9\",\n      \"component\": \"Weather Service outbound calls\",\n      \"how_reached\": \"Attacker-influenced or compromised third-party weather API responses (SSRF, parser abuse) feeding data into the ECS cluster.\"\n    },\n    {\n      \"id\": \"E10\",\n      \"component\": \"FIMS Admin human channel\",\n      \"how_reached\": \"Approval notifications delivered via SQS are a phishing vector to steal admin credentials or social-engineer approvals.\"\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"id\": \"T1\",\n      \"boundary\": \"Internet to API Gateway\",\n      \"crossing\": \"Untrusted UAS operator traffic enters the system.\",\n      \"key_concerns\": \"Authentication, schema validation, WAF, rate limiting; nothing behind this boundary should trust request content.\"\n    },\n    {\n      \"id\": \"T2\",\n      \"boundary\": \"API Gateway to ELB to ECS cluster\",\n      \"crossing\": \"Edge traffic enters internal compute.\",\n      \"key_concerns\": \"Whether the ELB is reachable without the gateway (E2); whether tenant identity survives the hop.\"\n    },\n    {\n      \"id\": \"T3\",\n      \"boundary\": \"Tenant boundary: Operator 1 vs Operator 2 vs Admin\",\n      \"crossing\": \"Multi-tenant requests hit shared Aurora and DynamoDB tables.\",\n      \"key_concerns\": \"BOLA/IDOR if tenant scoping is enforced only in app code and not carried into every Aurora/DynamoDB query.\"\n    },\n    {\n      \"id\": \"T4\",\n      \"boundary\": \"Microservices to data tier (Aurora, DynamoDB, ElastiCache)\",\n      \"crossing\": \"Each service accesses shared data stores under IAM roles.\",\n      \"key_concerns\": \"The diagram attaches IAM Roles to the whole ECS cluster, implying shared roles; a compromise of Weather Service (least valuable service) then grants Flight Planning's Aurora access.\"\n    },\n    {\n      \"id\": \"T5\",\n      \"boundary\": \"ECS tasks to Secrets Manager\",\n      \"crossing\": \"Credential retrieval at task startup.\",\n      \"key_concerns\": \"If one role can read all secrets, this boundary collapses for every service at once.\"\n    },\n    {\n      \"id\": \"T6\",\n      \"boundary\": \"Operational stores to Lake Formation to S3\",\n      \"crossing\": \"Flight plans and telemetry leave the transactional security domain into the analytics zone.\",\n      \"key_concerns\": \"Lake Formation grants are the sole policy gate; over-broad grants or a weak S3 bucket policy expose the full history.\"\n    },\n    {\n      \"id\": \"T7\",\n      \"boundary\": \"S3 to QuickSight / Managed Grafana\",\n      \"crossing\": \"Analytics identities consume lake data.\",\n      \"key_concerns\": \"Separate identity plane from operators; dashboard and dataset permissions must not over-grant.\"\n    },\n    {\n      \"id\": \"T8\",\n      \"boundary\": \"Approval Service to SQS to FIMS Admin\",\n      \"crossing\": \"Asynchronous human-in-the-loop approval decisions cross a messaging boundary.\",\n      \"key_concerns\": \"Message integrity, authenticity of 'admin approved' events, replay, and consistency between ElastiCache cached state and Aurora truth.\"\n    },\n    {\n      \"id\": \"T9\",\n      \"boundary\": \"Services to CloudWatch\",\n      \"crossing\": \"Logs and metrics flow into the observability plane.\",\n      \"key_concerns\": \"Operator-controlled input leaking into logs; log injection forging audit evidence.\"\n    },\n    {\n      \"id\": \"T10\",\n      \"boundary\": \"Weather Service to external weather API\",\n      \"crossing\": \"Outbound third-party data ingestion.\",\n      \"key_concerns\": \"Response trust: SSRF via crafted URLs, parser exploitation, poisoned weather data affecting flight decisions.\"\n    }\n  ],\n  \"attackers\": [\n    {\n      \"id\": \"AT1\",\n      \"profile\": \"Malicious or compromised UAS operator (authenticated tenant)\",\n      \"goal\": \"Read other operators' flight plans for competitive or surveillance intel; force approval of restricted-airspace flights; inject fake telemetry.\",\n      \"likely_techniques\": \"BOLA on flight-plan IDs via API Gateway, parameter tampering on approval requests, telemetry spoofing.\"\n    },\n    {\n      \"id\": \"AT2\",\n      \"profile\": \"Unauthenticated internet attacker\",\n      \"goal\": \"Disrupt or penetrate the system without credentials.\",\n      \"likely_techniques\": \"Injection at API Gateway, credential stuffing against operator accounts, DDoS on API Gateway/ELB to ground the fleet.\"\n    },\n    {\n      \"id\": \"AT3\",\n      \"profile\": \"Compromised FIMS Admin\",\n      \"goal\": \"Abuse approval authority and broad data access.\",\n      \"likely_techniques\": \"Phishing via SQS-delivered approval notifications, session theft, approving unauthorized flights.\"\n    },\n    {\n      \"id\": \"AT4\",\n      \"profile\": \"Cloud-native privilege-escalation attacker\",\n      \"goal\": \"Pivot from one microservice to all data stores.\",\n      \"likely_techniques\": \"SSRF/RCE in Weather Service, assume the shared ECS task role, read Secrets Manager, access Aurora, DynamoDB, and S3 with harvested credentials.\"\n    },\n    {\n      \"id\": \"AT5\",\n      \"profile\": \"Analytics-pipeline attacker\",\n      \"goal\": \"Mass exfiltration of historical flight and telemetry data.\",\n      \"likely_techniques\": \"Abuse over-broad Lake Formation grants, weak S3 bucket policy, or compromised QuickSight/Grafana identity.\"\n    },\n    {\n      \"id\": \"AT6\",\n      \"profile\": \"Nation-state or organized crime\",\n      \"goal\": \"Live telemetry to evade law-enforcement drones or locate monitored infrastructure; or disrupt national UAS operations.\",\n      \"likely_techniques\": \"Persistent access in ECS, telemetry interception, targeted compromise of the approval workflow.\"\n    },\n    {\n      \"id\": \"AT7\",\n      \"profile\": \"Sabotage actor\",\n      \"goal\": \"Ground the fleet or cause uncoordinated flights, creating physical safety risk.\",\n      \"likely_techniques\": \"SQS purge, Aurora deletion, ElastiCache poisoning, DDoS on API Gateway/ELB.\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"order\": 1,\n      \"focus\": \"Internet entry path\",\n      \"components\": [\"API Gateway\", \"ELB\", \"ECS Cluster\"],\n      \"rationale\": \"Highest-exposure surface; every other finding depends on this path being sound. STRIDE each hop: authentication, input validation, throttling, and how tenant identity propagates to the ECS services.\"\n    },\n    {\n      \"order\": 2,\n      \"focus\": \"Multi-tenant authorization\",\n      \"components\": [\"Flight Planning\", \"Telemetry Service\", \"Aurora\", \"DynamoDB\"],\n      \"rationale\": \"Operator 1 and Operator 2 share tables; hunt BOLA/IDOR where object IDs from API Gateway reach Aurora/DynamoDB queries without tenant scoping.\"\n    },\n    {\n      \"order\": 3,\n      \"focus\": \"Identity and secrets\",\n      \"components\": [\"IAM Roles\", \"Secrets Manager\", \"ECS Cluster\", \"Weather Service\"],\n      \"rationale\": \"The diagram binds IAM Roles to the whole cluster, suggesting shared roles. Verify per-service least privilege, Secrets Manager resource policies, SSRF to task metadata (169.254.170.2), and container dependency supply chain.\"\n    },\n    {\n      \"order\": 4,\n      \"focus\": \"Approval workflow integrity\",\n      \"components\": [\"Approval Service\", \"SQS Queue\", \"FIMS Admin\", \"ElastiCache\", \"Aurora\"],\n      \"rationale\": \"This is the safety-critical control (A11). Analyze message tampering, spoofed approvals, replay, queue flooding, and cache-vs-database consistency for approval state.\"\n    },\n    {\n      \"order\": 5,\n      \"focus\": \"Data tier deep-dive\",\n      \"components\": [\"Aurora\", \"DynamoDB\", \"ElastiCache\"],\n      \"rationale\": \"Injection via flight-plan payloads, encryption in transit/at rest, unauthenticated ElastiCache poisoning approval state, and snapshot/backup exposure.\"\n    },\n    {\n      \"order\": 6,\n      \"focus\": \"Data lake pipeline\",\n      \"components\": [\"Aurora\", \"DynamoDB\", \"Lake Formation\", \"S3\"],\n      \"rationale\": \"Data exits the operational domain here. Audit Lake Formation grants, S3 bucket policy and public-access settings, encryption, and cross-account access.\"\n    },\n    {\n      \"order\": 7,\n      \"focus\": \"Analytics surfaces\",\n      \"components\": [\"QuickSight\", \"Managed Grafana\", \"S3\"],\n      \"rationale\": \"Check identity federation, public dashboard exposure, and dataset/row/column permissions; these are read paths to the full flight history.\"\n    },\n    {\n      \"order\": 8,\n      \"focus\": \"Observability\",\n      \"components\": [\"CloudWatch\", \"all four microservices\"],\n      \"rationale\": \"Sensitive payloads in logs, log injection from operator input, and alarm/metric tampering that blinds detection of the attacks found in steps 1-7.\"\n    },\n    {\n      \"order\": 9,\n      \"focus\": \"Availability and safety review\",\n      \"components\": [\"API Gateway\", \"ELB\", \"SQS Queue\", \"Aurora\", \"ElastiCache\"],\n      \"rationale\": \"Assess DDoS, SQS purge, Aurora deletion, and cache failure modes against the physical-world impact of grounded or uncoordinated drone operations.\"\n    },\n    {\n      \"order\": 10,\n      \"focus\": \"Consolidate and rank\",\n      \"components\": [\"all\"],\n      \"rationale\": \"Rank findings: safety-critical integrity (approval workflow, flight-plan integrity) first, then confidentiality of live telemetry and operator PII, then mass exfiltration from the lake, then availability. Assign owners and mitigations per finding.\"\n    }\n  ]\n}",
+   "usage": {
+    "prompt_tokens": 1143,
+    "completion_tokens": 10327,
+    "total_tokens": 11470,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 6810
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Forged or replayed admin approval via SQS message injection\",\n      \"components\": [\"SQS Queue\", \"Approval Service\", \"FIMS Admin\", \"ElastiCache\", \"Aurora\"],\n      \"description\": \"Approval decisions cross the SQS boundary with no visible message signing or binding between an approval event and a specific flight plan, so any principal with SendMessage permissions (or a compromised ECS task role) can inject a fabricated 'admin approved' message or replay an old approval for a new plan. The Approval Service then commits the forged decision to Aurora and ElastiCache, putting an unauthorized drone into restricted airspace without the human-in-the-loop control (A11) ever engaging. This is the system's most safety-critical integrity failure.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ElastiCache approval-state poisoning bypasses human approval\",\n      \"components\": [\"ElastiCache\", \"Approval Service\", \"Flight Planning\"],\n      \"description\": \"Flight Planning and the Approval Service share cached approval state in ElastiCache; if the Redis endpoint is unauthenticated or reachable from a compromised task in the ECS cluster, an attacker writes a key marking a flight as approved. Both services then serve the poisoned entry as a valid approval, silently bypassing the FIMS Admin entirely. Because the cache is the fast path, the poisoned value can also win consistency races against the true Aurora state.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Shared ECS task roles collapse the microservice trust boundary\",\n      \"components\": [\"ECS Cluster\", \"IAM Roles\", \"Weather Service\", \"Flight Planning\", \"Telemetry Service\", \"Approval Service\", \"Aurora\", \"DynamoDB\"],\n      \"description\": \"The diagram binds IAM Roles to the whole ECS cluster rather than per-service, implying all four microservices share one task role with combined Aurora, DynamoDB, ElastiCache, and Secrets Manager permissions. Compromising the least-defended service (Weather Service, which parses third-party data) immediately yields credentials that authorize every other service's data stores, enabling lateral movement in a single step. This structural flaw is the enabler for most of the escalation paths below.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Tampered flight plans in Aurora break airspace deconfliction\",\n      \"components\": [\"Aurora\", \"Flight Planning\", \"Approval Service\"],\n      \"description\": \"An attacker with Aurora access (via the shared role, harvested secrets, or injection) modifies stored waypoints or timing after the FIMS Admin has approved a plan, so the flown route no longer matches the approved one. This silently breaks deconfliction between Operator 1 and Operator 2 and creates real physical collision risk, while the audit trail still shows a legitimate approval.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Telemetry spoofing corrupts real-time situational awareness\",\n      \"components\": [\"API Gateway\", \"Telemetry Service\", \"DynamoDB\"],\n      \"description\": \"An authenticated or spoofed operator posts fabricated drone positions to the telemetry ingest endpoint, and the Telemetry Service writes them to DynamoDB without validating source identity or plausibility. Fake telemetry can hide a drone's true position near restricted airspace or manufacture phantom conflicts that divert response, degrading the live operational picture that safety decisions depend on.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Cross-tenant BOLA/IDOR exposes other operators' flight plans and PII\",\n      \"components\": [\"API Gateway\", \"Flight Planning\", \"Aurora\"],\n      \"description\": \"Operator 1 and Operator 2 submit flight plans through the same API Gateway into shared Aurora tables; if tenant scoping is enforced only in application code, an authenticated operator swaps flight-plan IDs in API requests and reads or modifies a competitor's routes, timing, and registration PII. This discloses who flies where and when, including law-enforcement or critical-infrastructure surveillance activity.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Bulk secret harvest from Secrets Manager yields data-store takeover\",\n      \"components\": [\"Secrets Manager\", \"ECS Cluster\", \"IAM Roles\", \"Aurora\", \"DynamoDB\"],\n      \"description\": \"If the shared ECS task role holds secretsmanager:GetSecretValue across all secrets, any single compromised container harvests Aurora and DynamoDB credentials plus third-party weather API keys in one API call. Those database credentials grant direct access that bypasses every application-layer control, including tenant scoping and the approval workflow.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SSRF to ECS task metadata endpoint via Weather Service\",\n      \"components\": [\"Weather Service\", \"ECS Cluster\", \"IAM Roles\"],\n      \"description\": \"The Weather Service fetches attacker-influenced content from the third-party weather API; a crafted URL or malformed response lets an attacker pivot the service to the ECS task metadata endpoint at 169.254.170.2 and steal the task role's temporary credentials. Those credentials inherit the shared role's access to Aurora, DynamoDB, and Secrets Manager, converting a low-value service into a full-system foothold.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Direct ELB access bypasses API Gateway authentication and throttling\",\n      \"components\": [\"ELB\", \"API Gateway\", \"ECS Cluster\"],\n      \"description\": \"If the ELB is DNS-resolvable or otherwise reachable without traversing API Gateway, an attacker skips the gateway's authentication, WAF, and rate limiting and talks directly to the ECS services. Internal services that trust identity headers forwarded from the edge then accept forged tenant IDs or admin flags, giving unauthenticated access to flight-plan submission and telemetry ingest.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Mass exfiltration from the S3 data lake via weak Lake Formation or bucket policy\",\n      \"components\": [\"S3\", \"Lake Formation\", \"Aurora\", \"DynamoDB\"],\n      \"description\": \"Flight plans and telemetry flow from Aurora and DynamoDB through Lake Formation into S3, where Lake Formation grants are the only policy gate; an over-broad grant, permissive bucket policy, or leaked presigned URL exposes the full historical dataset. A single bulk read exfiltrates every operator's PII and complete flight history, making this the system's highest-volume confidentiality loss.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Compromised QuickSight or Managed Grafana identity reads the full flight history\",\n      \"components\": [\"QuickSight\", \"Managed Grafana\", \"S3\"],\n      \"description\": \"QuickSight and Managed Grafana read directly from the S3 lake, so a phished analytics user, public dashboard, or over-granted dataset acts as a read path to all historical flight and telemetry data. These consoles sit on a separate identity plane from the operators, and weak federation or public-access settings make them a soft external entry point.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"SQS purge or flood stalls the approval workflow\",\n      \"components\": [\"SQS Queue\", \"Approval Service\", \"FIMS Admin\"],\n      \"description\": \"A principal with sqs:PurgeQueue or flood-level SendMessage permissions deletes or drowns pending approval requests so the FIMS Admin never sees them. Legitimate flights stall unapproved, grounding operations, and if the workflow fails open on timeout the attack instead forces flights through without review.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"DDoS on API Gateway and ELB grounds the entire fleet\",\n      \"components\": [\"API Gateway\", \"ELB\"],\n      \"description\": \"The gateway-and-load-balancer pair is the sole operator entry path, so a volumetric or application-layer flood makes flight-plan submission, approval, and telemetry ingest unavailable to every operator simultaneously. The impact is physical-world \u2014 grounded drones and a blind real-time picture \u2014 not just an IT outage.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Aurora deletion or backup sabotage destroys the deconfliction source of truth\",\n      \"components\": [\"Aurora\", \"Flight Planning\"],\n      \"description\": \"A compromised role or injected statement drops or wipes the flight-plan and registration tables, including snapshots and backups, leaving no fast restore path. Loss of the authoritative route data forces a fleet-wide grounding and destroys registration records.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"CloudWatch log injection, payload leakage, and alarm tampering blind detection\",\n      \"components\": [\"CloudWatch\", \"Flight Planning\", \"Telemetry Service\", \"Approval Service\", \"Weather Service\"],\n      \"description\": \"All four microservices log to CloudWatch, and operator-controlled flight-plan and telemetry fields almost certainly appear in log lines, leaking PII and surveillance patterns to anyone with log read access. Injected newlines or forged fields create false audit evidence, and a compromised role can delete alarms or tamper with metrics to hide every other attack in this model.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Phishing the FIMS Admin through SQS-delivered approval notifications\",\n      \"components\": [\"SQS Queue\", \"FIMS Admin\", \"Approval Service\"],\n      \"description\": \"Approval requests fanned out from the SQS queue are a ready-made phishing lure: an attacker spoofs an urgent approval notification to steal admin credentials or social-engineer a click-through approval. With admin access the attacker holds the safety-critical approval authority directly and can authorize restricted-airspace flights at will.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Injection through flight-plan payloads into Aurora and DynamoDB\",\n      \"components\": [\"API Gateway\", \"Flight Planning\", \"Telemetry Service\", \"Aurora\", \"DynamoDB\"],\n      \"description\": \"Waypoint, route, and registration fields pass from API Gateway through Flight Planning into Aurora queries (and telemetry fields into DynamoDB); SQL or NoSQL injection reads cross-tenant data or mutates stored plans. Because the edge must validate schema for four heterogeneous services, a single parser flaw reaches every data store.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Poisoned third-party weather data feeds unsafe flight decisions\",\n      \"components\": [\"Weather Service\", \"ECS Cluster\"],\n      \"description\": \"A compromised or man-in-the-middle weather API returns falsified conditions that the Weather Service ingests without validation, clearing flights through weather that should ground them or blocking legitimate operations. The ECS cluster implicitly trusts this inbound external data, so poisoned weather silently corrupts a safety input.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Repudiable approval decisions with no tamper-evident audit trail\",\n      \"components\": [\"SQS Queue\", \"FIMS Admin\", \"Approval Service\", \"CloudWatch\"],\n      \"description\": \"Approval messages crossing the SQS boundary carry no cryptographic signature binding the admin's identity to a specific decision, so after an unauthorized flight neither the admin nor an attacker can be conclusively tied to the approval. When the safety control fails, there is no attributable evidence for incident response or legal accountability.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Container dependency supply-chain compromise inside the ECS cluster\",\n      \"components\": [\"ECS Cluster\", \"Weather Service\", \"Flight Planning\", \"Telemetry Service\", \"Approval Service\"],\n      \"description\": \"A malicious or vulnerable dependency in any of the four container images \u2014 Weather Service's third-party data parsers being the likeliest entry \u2014 executes attacker code inside the ECS cluster at deploy or runtime. Combined with the shared task role, one poisoned image becomes cluster-wide code execution with credentials for every data store already attached.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 4292,
+    "completion_tokens": 8782,
+    "total_tokens": 13074,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 6130
+    }
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,303 @@
+{
+ "system": "voice-processing-system",
+ "setup": "single",
+ "input": "notitle",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Cognito authentication bypass and account takeover at the API edge",
+   "components": [
+    "End Users",
+    "API Gateway",
+    "Cognito",
+    "Lambda Functions"
+   ],
+   "description": "The API Gateway routes voice/text input to Lambda and only sometimes invokes the Cognito authorizer; if any method lacks it, or if the Lambda re-parses and trusts the identity claims itself, an attacker calls the endpoint with no token or a self-signed one. Failing that, unlimited InitiateAuth attempts let them credential-stuff the user pool until they hold a valid ID/access token that Lambda accepts. Either way the attacker inherits the victim's transcripts, DynamoDB sessions, and Lex bot actions.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing object-level authorization on transcripts and sessions",
+   "components": [
+    "API Gateway",
+    "Lambda Functions",
+    "S3",
+    "DynamoDB"
+   ],
+   "description": "The Lambda functions read and write S3 objects and DynamoDB items using identifiers taken from the request (sessionId, transcription key), but nothing in the diagram shows an ownership check against the Cognito sub. An authenticated user changes the identifier, or guesses timestamp-derived keys, and reads or overwrites another user's audio and transcription. This is the cheapest path to cross-tenant data in this design.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-permissive shared Lambda execution role",
+   "components": [
+    "Lambda Functions",
+    "S3",
+    "DynamoDB",
+    "Kinesis",
+    "Transcribe",
+    "Lex",
+    "Comprehend",
+    "Polly"
+   ],
+   "description": "A single execution role shared by every function with s3:*, dynamodb:*, kinesis:*, and the Transcribe/Lex/Comprehend/Polly actions on resource * means one code-execution bug anywhere yields full access to all data stores and ML services. The audio and text parsing path is the most exposed place to get that bug. From there the attacker reads every bucket and table, not just the ones the affected function should touch.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "S3 bucket holding raw audio and transcriptions is over-exposed",
+   "components": [
+    "S3",
+    "Transcribe",
+    "Lambda Functions"
+   ],
+   "description": "Transcribe writes full transcripts and Lambda writes raw audio into the same S3 bucket, so it holds the most sensitive content in the system. A permissive bucket policy, ACLs, disabled public access block, or long-lived presigned URLs let an attacker list and download every user's recordings and transcripts. Bucket-wide read also covers the Polly response cache if it lives there.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broad KMS key policy and a single CMK for all data",
+   "components": [
+    "KMS",
+    "S3",
+    "DynamoDB",
+    "Lambda Functions"
+   ],
+   "description": "The diagram shows one KMS key used by S3, DynamoDB, and Lambda; if its key policy grants kms:Decrypt to the Lambda role, to account principals broadly, or allows key rotation/deletion by the same role, then any compromised function decrypts everything encrypted in the account. Resource-based access on the bucket and table becomes irrelevant once the key is reachable. A single key also means one policy mistake or one key deletion is a total data-loss event.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Prompt and intent injection through untrusted voice or text input",
+   "components": [
+    "Transcribe",
+    "Lambda Functions",
+    "Lex",
+    "Comprehend",
+    "DynamoDB"
+   ],
+   "description": "Audio is transcribed and then passed to Lex and Comprehend as if it were trusted natural language, with no separation between user content and system instructions. An attacker speaks or types text crafted to match privileged Lex intents or to look like an instruction, causing the bot to disclose data or perform actions in the caller's session. Comprehend output feeding the same Lambda amplifies the effect because the injected text also steers downstream logic.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of service and cost exhaustion on metered AI/ML calls",
+   "components": [
+    "API Gateway",
+    "Lambda Functions",
+    "Transcribe",
+    "Lex",
+    "Comprehend",
+    "Polly",
+    "Kinesis"
+   ],
+   "description": "Every request fans out to Transcribe, Lex, Comprehend, and Polly, all billed per request or per second, with no WAF, usage plan, or per-user throttling shown. An attacker floods the voice endpoint with audio and drives the account into service quota exhaustion and unbounded spend. Legitimate users are throttled out at the same time, and recovery requires raising quotas or blocking the source, not just scaling.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Kinesis stream poisoning and untrusted consumer input",
+   "components": [
+    "Kinesis",
+    "Lambda Functions",
+    "Transcribe"
+   ],
+   "description": "The stream sits between Lambda and Transcribe with no indication of producer restrictions, so any principal with kinesis:PutRecord (a leaked role, another compromised component) writes records consumed as real user events. Injected records trigger transcription jobs and mutate session state without ever passing the authenticated API path. Sustained injection also exhausts the consumer's concurrency against real traffic.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Kinesis-to-Lambda feedback loop amplification",
+   "components": [
+    "Kinesis",
+    "Lambda Functions"
+   ],
+   "description": "The diagram shows Lambda writing to Kinesis and Kinesis triggering Lambda in both directions. If the consumer re-emits events it just read, or a processing failure causes retries that produce new events, the loop grows without bound. This self-amplifies shard count and cost and can stall the entire pipeline, including the transcription path.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Replay of recorded voice with no speaker verification or liveness",
+   "components": [
+    "End Users",
+    "API Gateway",
+    "Transcribe",
+    "Lex",
+    "Cognito"
+   ],
+   "description": "Authorization comes from the Cognito token, but the action taken comes from the audio content passed to Transcribe and Lex. An attacker with a captured recording, or anyone able to reach the endpoint with a valid token, replays a user's voice to trigger intents and bot flows that were meant to be live. Without liveness detection or speaker verification the system cannot distinguish a replayed clip from the speaker.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Transcripts, entities, and PII leaked through CloudWatch logs",
+   "components": [
+    "Lambda Functions",
+    "Transcribe",
+    "Comprehend",
+    "CloudWatch"
+   ],
+   "description": "Functions that log request and response bodies write full transcripts, Comprehend entities, and sentiment into CloudWatch, which the diagram connects to every core component. Any principal with logs:GetLogEvents, including monitoring roles that should not see speech content, can read it. Long retention turns a momentary misconfiguration into a durable archive of user speech.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Weak audit trail and repudiation of voice requests",
+   "components": [
+    "CloudWatch",
+    "Lambda Functions",
+    "API Gateway",
+    "S3",
+    "DynamoDB",
+    "Kinesis"
+   ],
+   "description": "There is no tamper-evident record linking a Cognito sub, the API Gateway request, and the resulting S3 and DynamoDB writes; attribution depends on application logs that rotate or that an attacker can shape. A user can deny making a request, and an attacker operating through a stolen token leaves no verifiable trail. Kinesis and S3 data events are not covered by CloudTrail in this design, so downstream writes are unattributable too.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Transcribe job output redirection and job enumeration",
+   "components": [
+    "Transcribe",
+    "S3",
+    "Lambda Functions"
+   ],
+   "description": "If the Lambda builds the Transcribe job's output location from request-controlled data, an attacker points the finished transcript at their own bucket or overwrites another user's transcript object. Guessable job names and no per-job access control let one user retrieve another user's transcription results. Either path moves speech content out of the intended boundary quietly.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Tampering with cached Polly-generated responses",
+   "components": [
+    "Polly",
+    "S3",
+    "Lambda Functions",
+    "API Gateway"
+   ],
+   "description": "If Polly audio responses are cached in S3 or at the API Gateway and the cache key is not bound to the authenticated user, anyone able to write to that store or poison a shared key substitutes their own audio. The system then delivers attacker-authored speech to the user under its own identity. This is voice phishing with the trust of the legitimate endpoint.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Secrets and service credentials exposed in Lambda configuration",
+   "components": [
+    "Lambda Functions",
+    "KMS",
+    "DynamoDB",
+    "S3"
+   ],
+   "description": "Internal tokens or third-party API keys kept as plaintext environment variables or in code appear in the console, CloudFormation state, and error stack traces. Anyone with lambda:GetFunctionConfiguration, or access to the deployment artifact, obtains them and acts as the function. KMS is present in the diagram but nothing shows it protecting these values.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Vulnerable dependencies in Lambda packages and layers",
+   "components": [
+    "Lambda Functions",
+    "S3",
+    "Kinesis"
+   ],
+   "description": "Audio and text parsing libraries bundled as layers or zip packages carry the remote-code-execution surface, and they run with the function's execution role. An unpatched media demuxer or NLP wrapper can be exploited by a crafted upload or stream record, which is the fastest way to turn threat 3 into account-wide access. Unsupported runtimes and unpinned layers make this persistent.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB treated as a single trust domain with no recoverability",
+   "components": [
+    "DynamoDB",
+    "Lambda Functions",
+    "KMS"
+   ],
+   "description": "One table holds every tenant's sessions, and nothing in the diagram shows condition keys such as dynamodb:LeadingKeys to confine a caller to its own partition. A Lambda bug or a leaked role therefore yields full-table scan access to all users' state. With no point-in-time recovery or backup shown, any tampering or deletion is permanent.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated media and oversized uploads to Transcribe",
+   "components": [
+    "API Gateway",
+    "Lambda Functions",
+    "S3",
+    "Transcribe"
+   ],
+   "description": "With no content-type, size, or duration limits enforced at the API Gateway and Lambda, an attacker uploads malformed or enormous audio to force expensive Transcribe jobs, fill S3, and crash parsing code. This combines resource exhaustion with a parser-exploitation path. Each accepted upload also costs money before any validation happens.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Open registration and weak token lifecycle in Cognito",
+   "components": [
+    "Cognito",
+    "API Gateway",
+    "Lambda Functions"
+   ],
+   "description": "Self-signup with unverified email or phone, no MFA, and long-lived ID/access tokens with no revocation let an attacker create arbitrary accounts and enumerate users through error responses. A disabled or compromised user keeps a working token until it expires. Every created account then gets access to the metered transcription and LLM path.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Indefinite retention of audio, transcripts, and derived entities",
+   "components": [
+    "S3",
+    "DynamoDB",
+    "Transcribe",
+    "CloudWatch"
+   ],
+   "description": "Raw audio, transcripts, and Comprehend-derived entities are stored with no lifecycle rule or delete API shown anywhere in the diagram. A single credential compromise or misconfiguration therefore exposes years of users' speech rather than a bounded window. Retention also widens the blast radius of every disclosure threat above.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Cognito authentication bypass and account takeover at the API edge\", \"components\": [\"End Users\", \"API Gateway\", \"Cognito\", \"Lambda Functions\"], \"description\": \"The API Gateway routes voice/text input to Lambda and only sometimes invokes the Cognito authorizer; if any method lacks it, or if the Lambda re-parses and trusts the identity claims itself, an attacker calls the endpoint with no token or a self-signed one. Failing that, unlimited InitiateAuth attempts let them credential-stuff the user pool until they hold a valid ID/access token that Lambda accepts. Either way the attacker inherits the victim's transcripts, DynamoDB sessions, and Lex bot actions.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Missing object-level authorization on transcripts and sessions\", \"components\": [\"API Gateway\", \"Lambda Functions\", \"S3\", \"DynamoDB\"], \"description\": \"The Lambda functions read and write S3 objects and DynamoDB items using identifiers taken from the request (sessionId, transcription key), but nothing in the diagram shows an ownership check against the Cognito sub. An authenticated user changes the identifier, or guesses timestamp-derived keys, and reads or overwrites another user's audio and transcription. This is the cheapest path to cross-tenant data in this design.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Over-permissive shared Lambda execution role\", \"components\": [\"Lambda Functions\", \"S3\", \"DynamoDB\", \"Kinesis\", \"Transcribe\", \"Lex\", \"Comprehend\", \"Polly\"], \"description\": \"A single execution role shared by every function with s3:*, dynamodb:*, kinesis:*, and the Transcribe/Lex/Comprehend/Polly actions on resource * means one code-execution bug anywhere yields full access to all data stores and ML services. The audio and text parsing path is the most exposed place to get that bug. From there the attacker reads every bucket and table, not just the ones the affected function should touch.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"S3 bucket holding raw audio and transcriptions is over-exposed\", \"components\": [\"S3\", \"Transcribe\", \"Lambda Functions\"], \"description\": \"Transcribe writes full transcripts and Lambda writes raw audio into the same S3 bucket, so it holds the most sensitive content in the system. A permissive bucket policy, ACLs, disabled public access block, or long-lived presigned URLs let an attacker list and download every user's recordings and transcripts. Bucket-wide read also covers the Polly response cache if it lives there.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Broad KMS key policy and a single CMK for all data\", \"components\": [\"KMS\", \"S3\", \"DynamoDB\", \"Lambda Functions\"], \"description\": \"The diagram shows one KMS key used by S3, DynamoDB, and Lambda; if its key policy grants kms:Decrypt to the Lambda role, to account principals broadly, or allows key rotation/deletion by the same role, then any compromised function decrypts everything encrypted in the account. Resource-based access on the bucket and table becomes irrelevant once the key is reachable. A single key also means one policy mistake or one key deletion is a total data-loss event.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Prompt and intent injection through untrusted voice or text input\", \"components\": [\"Transcribe\", \"Lambda Functions\", \"Lex\", \"Comprehend\", \"DynamoDB\"], \"description\": \"Audio is transcribed and then passed to Lex and Comprehend as if it were trusted natural language, with no separation between user content and system instructions. An attacker speaks or types text crafted to match privileged Lex intents or to look like an instruction, causing the bot to disclose data or perform actions in the caller's session. Comprehend output feeding the same Lambda amplifies the effect because the injected text also steers downstream logic.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Denial of service and cost exhaustion on metered AI/ML calls\", \"components\": [\"API Gateway\", \"Lambda Functions\", \"Transcribe\", \"Lex\", \"Comprehend\", \"Polly\", \"Kinesis\"], \"description\": \"Every request fans out to Transcribe, Lex, Comprehend, and Polly, all billed per request or per second, with no WAF, usage plan, or per-user throttling shown. An attacker floods the voice endpoint with audio and drives the account into service quota exhaustion and unbounded spend. Legitimate users are throttled out at the same time, and recovery requires raising quotas or blocking the source, not just scaling.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Kinesis stream poisoning and untrusted consumer input\", \"components\": [\"Kinesis\", \"Lambda Functions\", \"Transcribe\"], \"description\": \"The stream sits between Lambda and Transcribe with no indication of producer restrictions, so any principal with kinesis:PutRecord (a leaked role, another compromised component) writes records consumed as real user events. Injected records trigger transcription jobs and mutate session state without ever passing the authenticated API path. Sustained injection also exhausts the consumer's concurrency against real traffic.\", \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Kinesis-to-Lambda feedback loop amplification\", \"components\": [\"Kinesis\", \"Lambda Functions\"], \"description\": \"The diagram shows Lambda writing to Kinesis and Kinesis triggering Lambda in both directions. If the consumer re-emits events it just read, or a processing failure causes retries that produce new events, the loop grows without bound. This self-amplifies shard count and cost and can stall the entire pipeline, including the transcription path.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Replay of recorded voice with no speaker verification or liveness\", \"components\": [\"End Users\", \"API Gateway\", \"Transcribe\", \"Lex\", \"Cognito\"], \"description\": \"Authorization comes from the Cognito token, but the action taken comes from the audio content passed to Transcribe and Lex. An attacker with a captured recording, or anyone able to reach the endpoint with a valid token, replays a user's voice to trigger intents and bot flows that were meant to be live. Without liveness detection or speaker verification the system cannot distinguish a replayed clip from the speaker.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"Transcripts, entities, and PII leaked through CloudWatch logs\", \"components\": [\"Lambda Functions\", \"Transcribe\", \"Comprehend\", \"CloudWatch\"], \"description\": \"Functions that log request and response bodies write full transcripts, Comprehend entities, and sentiment into CloudWatch, which the diagram connects to every core component. Any principal with logs:GetLogEvents, including monitoring roles that should not see speech content, can read it. Long retention turns a momentary misconfiguration into a durable archive of user speech.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Weak audit trail and repudiation of voice requests\", \"components\": [\"CloudWatch\", \"Lambda Functions\", \"API Gateway\", \"S3\", \"DynamoDB\", \"Kinesis\"], \"description\": \"There is no tamper-evident record linking a Cognito sub, the API Gateway request, and the resulting S3 and DynamoDB writes; attribution depends on application logs that rotate or that an attacker can shape. A user can deny making a request, and an attacker operating through a stolen token leaves no verifiable trail. Kinesis and S3 data events are not covered by CloudTrail in this design, so downstream writes are unattributable too.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Transcribe job output redirection and job enumeration\", \"components\": [\"Transcribe\", \"S3\", \"Lambda Functions\"], \"description\": \"If the Lambda builds the Transcribe job's output location from request-controlled data, an attacker points the finished transcript at their own bucket or overwrites another user's transcript object. Guessable job names and no per-job access control let one user retrieve another user's transcription results. Either path moves speech content out of the intended boundary quietly.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Tampering with cached Polly-generated responses\", \"components\": [\"Polly\", \"S3\", \"Lambda Functions\", \"API Gateway\"], \"description\": \"If Polly audio responses are cached in S3 or at the API Gateway and the cache key is not bound to the authenticated user, anyone able to write to that store or poison a shared key substitutes their own audio. The system then delivers attacker-authored speech to the user under its own identity. This is voice phishing with the trust of the legitimate endpoint.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Secrets and service credentials exposed in Lambda configuration\", \"components\": [\"Lambda Functions\", \"KMS\", \"DynamoDB\", \"S3\"], \"description\": \"Internal tokens or third-party API keys kept as plaintext environment variables or in code appear in the console, CloudFormation state, and error stack traces. Anyone with lambda:GetFunctionConfiguration, or access to the deployment artifact, obtains them and acts as the function. KMS is present in the diagram but nothing shows it protecting these values.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Vulnerable dependencies in Lambda packages and layers\", \"components\": [\"Lambda Functions\", \"S3\", \"Kinesis\"], \"description\": \"Audio and text parsing libraries bundled as layers or zip packages carry the remote-code-execution surface, and they run with the function's execution role. An unpatched media demuxer or NLP wrapper can be exploited by a crafted upload or stream record, which is the fastest way to turn threat 3 into account-wide access. Unsupported runtimes and unpinned layers make this persistent.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"DynamoDB treated as a single trust domain with no recoverability\", \"components\": [\"DynamoDB\", \"Lambda Functions\", \"KMS\"], \"description\": \"One table holds every tenant's sessions, and nothing in the diagram shows condition keys such as dynamodb:LeadingKeys to confine a caller to its own partition. A Lambda bug or a leaked role therefore yields full-table scan access to all users' state. With no point-in-time recovery or backup shown, any tampering or deletion is permanent.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unvalidated media and oversized uploads to Transcribe\", \"components\": [\"API Gateway\", \"Lambda Functions\", \"S3\", \"Transcribe\"], \"description\": \"With no content-type, size, or duration limits enforced at the API Gateway and Lambda, an attacker uploads malformed or enormous audio to force expensive Transcribe jobs, fill S3, and crash parsing code. This combines resource exhaustion with a parser-exploitation path. Each accepted upload also costs money before any validation happens.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Open registration and weak token lifecycle in Cognito\", \"components\": [\"Cognito\", \"API Gateway\", \"Lambda Functions\"], \"description\": \"Self-signup with unverified email or phone, no MFA, and long-lived ID/access tokens with no revocation let an attacker create arbitrary accounts and enumerate users through error responses. A disabled or compromised user keeps a working token until it expires. Every created account then gets access to the metered transcription and LLM path.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Indefinite retention of audio, transcripts, and derived entities\", \"components\": [\"S3\", \"DynamoDB\", \"Transcribe\", \"CloudWatch\"], \"description\": \"Raw audio, transcripts, and Comprehend-derived entities are stored with no lifecycle rule or delete API shown anywhere in the diagram. A single credential compromise or misconfiguration therefore exposes years of users' speech rather than a bounded window. Retention also widens the blast radius of every disclosure threat above.\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 931,
+    "output_tokens": 6525,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 3251,
+    "thinking_tokens": 0,
+    "ttft_ms": 1578
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,284 @@
+{
+ "system": "cortex",
+ "setup": "single",
+ "input": "diagram",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Missing authentication allows tenant ID spoofing via X-Scope-OrgID header",
+   "components": [
+    "Distributor",
+    "Querier",
+    "Ruler",
+    "Alertmanager",
+    "Configs API",
+    "External reverse proxy"
+   ],
+   "description": "Cortex itself performs no authentication and trusts the X-Scope-OrgID header to identify the tenant; it relies entirely on an external proxy to set this header correctly. If the proxy is misconfigured, bypassed, or an internal network path reaches Cortex components directly, an attacker can set an arbitrary tenant ID and read or write any tenant's metrics, completely breaking multi-tenant isolation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-tenant data leakage via querier/store-gateway block access",
+   "components": [
+    "Querier",
+    "Store Gateway",
+    "Block Storage",
+    "Compactor"
+   ],
+   "description": "Because tenant isolation in block storage is enforced only by path/prefix convention (per-tenant bucket paths) rather than cryptographic separation, a bug in the Querier's or Store Gateway's bucket-index/block-listing logic, or a malformed tenant ID (e.g. path traversal characters like `../`), could cause blocks from one tenant to be listed or served to another. This would expose another tenant's raw time-series data.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Distributor overload / remote-write flooding (DoS)",
+   "components": [
+    "Distributor",
+    "Ingester"
+   ],
+   "description": "Prometheus remote-write endpoints on the Distributor accept high-volume sample pushes; an attacker (or a single malicious/compromised tenant) who can reach the write path can send excessive cardinality, oversized label sets, or sample floods that exceed per-tenant limits checks, exhausting distributor/ingester CPU, memory, or the ingester's in-memory series table. This can degrade or crash ingesters for all co-located tenants, since ingesters are shared infrastructure.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Ingester WAL/TSDB corruption or data loss via crash-replication race",
+   "components": [
+    "Ingester",
+    "Write-Ahead Log",
+    "Block Storage"
+   ],
+   "description": "The ingester's WAL is the single durability mechanism for in-flight samples before they are flushed to long-term block storage; an attacker able to trigger repeated ingester crashes (via resource exhaustion or malformed samples that hit an edge case in TSDB head compaction) during the replication/handoff window can cause replayed WAL entries to diverge from quorum state in other ingesters, leading to silent data loss or duplicate/ghost series for the affected tenant.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated internal gRPC between components",
+   "components": [
+    "Distributor",
+    "Ingester",
+    "Querier",
+    "Store Gateway",
+    "Query Frontend",
+    "Query Scheduler"
+   ],
+   "description": "Inter-component traffic (distributor-to-ingester, querier-to-store-gateway, frontend-to-scheduler) uses gRPC that, absent explicit mTLS configuration, is unauthenticated and unencrypted by default. An attacker with network access to the cluster's internal service mesh (e.g., a compromised pod in the same Kubernetes namespace) can inject or read samples/queries for any tenant, impersonate a legitimate component, or perform man-in-the-middle tampering on replication traffic.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Ruler/Alertmanager PromQL and config injection for SSRF and credential exfiltration",
+   "components": [
+    "Ruler",
+    "Alertmanager",
+    "Configs API"
+   ],
+   "description": "Tenants supply recording/alerting rules (PromQL) and Alertmanager routing configs (including webhook/receiver URLs) that the Ruler evaluates and the Alertmanager acts on with elevated network access. A malicious tenant can configure a webhook receiver pointing at internal cloud metadata endpoints (e.g. 169.254.169.254) or internal services to perform SSRF, exfiltrating cloud credentials or probing the internal network from the Alertmanager's execution context.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "HA Tracker cluster/replica label spoofing causes sample drop or cross-tenant mixing",
+   "components": [
+    "Distributor",
+    "HA Tracker",
+    "KV store (Consul/etcd)"
+   ],
+   "description": "The distributor's HA Tracker deduplicates samples using tenant-supplied `cluster` and `__replica__` labels stored in a shared KV store; an attacker who can send remote-write traffic with spoofed labels matching a legitimate tenant's active replica can cause the real Prometheus's samples to be silently dropped as duplicates (DoS on data availability) or, if the KV store key namespacing has a flaw, poison another tenant's HA state.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Compactor resource exhaustion and block tampering",
+   "components": [
+    "Compactor",
+    "Block Storage"
+   ],
+   "description": "The Compactor has write access to rewrite/merge every tenant's blocks in object storage; a compromised Compactor instance or an attacker who can reach its control path can corrupt, delete, or substitute blocks across all tenants during compaction, or trigger expensive repeated compaction jobs (e.g. via crafted high-cardinality blocks) to exhaust CPU/memory and stall storage optimization cluster-wide.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Object storage (S3/GCS/Azure Blob) credential or bucket misconfiguration",
+   "components": [
+    "Block Storage",
+    "Ingester",
+    "Store Gateway",
+    "Compactor"
+   ],
+   "description": "All long-term tenant data resides in a shared object storage bucket, differentiated only by key prefix; overly broad IAM policies, leaked storage credentials, or a misconfigured bucket ACL (common in 'least privilege' self-assessment caveats) would grant an attacker direct read/write access to every tenant's TSDB blocks, bypassing all Cortex-level tenant isolation entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Query Frontend / Query Scheduler queue exhaustion DoS",
+   "components": [
+    "Query Frontend",
+    "Query Scheduler",
+    "Querier"
+   ],
+   "description": "A tenant submitting expensive, high-cardinality, or long-range PromQL queries (e.g. unbounded range vector selectors) can saturate the shared internal query queue managed by the Query Scheduler, starving other tenants' queries of querier capacity and causing cluster-wide read-path latency spikes or timeouts.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of per-tenant rate limiting bypass via label cardinality bombing",
+   "components": [
+    "Distributor",
+    "Ingester"
+   ],
+   "description": "An attacker controlling a tenant's write path can send metrics with rapidly changing label values (label cardinality explosion) that evade simple sample-count rate limits but still blow up the ingester's in-memory series map and index, degrading performance for all tenants sharing that ingester and potentially causing OOM kills.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Repudiation of write/query actions due to insufficient audit logging",
+   "components": [
+    "Distributor",
+    "Querier",
+    "Configs API"
+   ],
+   "description": "Because tenant identity is asserted only via a header set by an external proxy and Cortex does not itself maintain strong request signing or audit trails tied to a verified identity, a malicious or compromised tenant can deny having sent destructive writes or sensitive queries, and operators lack a reliable, tamper-evident trail to attribute actions during incident response.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Configs API stored configuration tampering",
+   "components": [
+    "Configs API",
+    "Ruler",
+    "Alertmanager"
+   ],
+   "description": "The Configs API's backend database stores per-tenant ruler rules and Alertmanager configuration; if its API authorization checks are weak or the backend database is reachable without the tenant-ID gate (e.g., direct DB access from a compromised adjacent service), an attacker can overwrite another tenant's alerting rules or notification routes, suppressing real alerts or redirecting notifications (and their contained secrets) to an attacker-controlled endpoint.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Consistent hashing ring poisoning via KV store compromise",
+   "components": [
+    "Distributor",
+    "Ingester",
+    "KV store (Consul/etcd/memberlist)"
+   ],
+   "description": "Cortex's ring (membership and token ownership for consistent hashing) is stored in a shared KV store or via gossip (memberlist); an attacker who can write to this store or inject gossip messages can register a rogue ingester/distributor instance into the ring, causing legitimate write/query traffic to be routed to an attacker-controlled node that can read, drop, or tamper with tenant data in transit.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Replication quorum downgrade attack",
+   "components": [
+    "Distributor",
+    "Ingester"
+   ],
+   "description": "An attacker capable of degrading network connectivity or killing a subset of ingesters (partial DoS) can force the Dynamo-style quorum writes to succeed with fewer replicas than intended, increasing the risk that subsequent reads return stale or inconsistent data, or that a further single-ingester failure causes irrecoverable data loss for the window of reduced replication.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insecure defaults when multi-tenancy is disabled",
+   "components": [
+    "Distributor",
+    "Querier",
+    "Ruler",
+    "Alertmanager"
+   ],
+   "description": "When multi-tenant functionality is disabled for simplicity, Cortex runs with a single hardcoded/fake tenant ID; if later re-enabled or if this single-tenant cluster is mistakenly exposed to multiple trust domains (e.g., shared across teams without the external proxy reinstated), there is no isolation at all between what should be separate tenants' data.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cortex-tenant proxy trust boundary bypass",
+   "components": [
+    "Cortex-tenant Proxy",
+    "Distributor"
+   ],
+   "description": "The optional Cortex-tenant proxy adds tenant IDs to Prometheus remote-write requests based on trust in the originating network; if that network segment is not fully isolated (e.g., a container escape or lateral movement from an adjacent workload), an attacker can submit writes through the proxy that get labeled with any tenant ID, injecting falsified metrics into another tenant's long-term storage.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Alertmanager notification channel abuse for data exfiltration",
+   "components": [
+    "Alertmanager"
+   ],
+   "description": "A tenant with access to configure Alertmanager receivers can set alert templates and receiver endpoints that include labels/annotations from matched alerts, then point the receiver at an external attacker-controlled webhook; because alert payloads may inadvertently carry sensitive label data, this becomes a sanctioned channel for exfiltrating internal metric metadata outside the tenant boundary.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Store Gateway cache poisoning via shared memcached/Redis",
+   "components": [
+    "Store Gateway",
+    "Query Frontend"
+   ],
+   "description": "Cortex components commonly share a memcached/Redis layer for chunk/index/result caching keyed by tenant and query; if cache keys are not strictly namespaced per tenant or the cache cluster is reachable by untrusted workloads, an attacker able to write to the cache can poison cached query results or index lookups, causing another tenant to receive tampered or stale data from the Querier/Store Gateway.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of Cortex container images or Go dependencies",
+   "components": [
+    "All components (Distributor, Ingester, Querier, Compactor, Store Gateway, Ruler, Alertmanager)"
+   ],
+   "description": "Cortex is built from many third-party Go modules and published as container images; a compromised upstream dependency or a tampered published image (e.g. via build pipeline compromise) would give an attacker code execution across every deployed component simultaneously, since all services share the same binary/codebase, undermining every other security control described here.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Missing authentication allows tenant ID spoofing via X-Scope-OrgID header\", \"components\": [\"Distributor\", \"Querier\", \"Ruler\", \"Alertmanager\", \"Configs API\", \"External reverse proxy\"], \"description\": \"Cortex itself performs no authentication and trusts the X-Scope-OrgID header to identify the tenant; it relies entirely on an external proxy to set this header correctly. If the proxy is misconfigured, bypassed, or an internal network path reaches Cortex components directly, an attacker can set an arbitrary tenant ID and read or write any tenant's metrics, completely breaking multi-tenant isolation.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Cross-tenant data leakage via querier/store-gateway block access\", \"components\": [\"Querier\", \"Store Gateway\", \"Block Storage\", \"Compactor\"], \"description\": \"Because tenant isolation in block storage is enforced only by path/prefix convention (per-tenant bucket paths) rather than cryptographic separation, a bug in the Querier's or Store Gateway's bucket-index/block-listing logic, or a malformed tenant ID (e.g. path traversal characters like `../`), could cause blocks from one tenant to be listed or served to another. This would expose another tenant's raw time-series data.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Distributor overload / remote-write flooding (DoS)\", \"components\": [\"Distributor\", \"Ingester\"], \"description\": \"Prometheus remote-write endpoints on the Distributor accept high-volume sample pushes; an attacker (or a single malicious/compromised tenant) who can reach the write path can send excessive cardinality, oversized label sets, or sample floods that exceed per-tenant limits checks, exhausting distributor/ingester CPU, memory, or the ingester's in-memory series table. This can degrade or crash ingesters for all co-located tenants, since ingesters are shared infrastructure.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Ingester WAL/TSDB corruption or data loss via crash-replication race\", \"components\": [\"Ingester\", \"Write-Ahead Log\", \"Block Storage\"], \"description\": \"The ingester's WAL is the single durability mechanism for in-flight samples before they are flushed to long-term block storage; an attacker able to trigger repeated ingester crashes (via resource exhaustion or malformed samples that hit an edge case in TSDB head compaction) during the replication/handoff window can cause replayed WAL entries to diverge from quorum state in other ingesters, leading to silent data loss or duplicate/ghost series for the affected tenant.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unauthenticated internal gRPC between components\", \"components\": [\"Distributor\", \"Ingester\", \"Querier\", \"Store Gateway\", \"Query Frontend\", \"Query Scheduler\"], \"description\": \"Inter-component traffic (distributor-to-ingester, querier-to-store-gateway, frontend-to-scheduler) uses gRPC that, absent explicit mTLS configuration, is unauthenticated and unencrypted by default. An attacker with network access to the cluster's internal service mesh (e.g., a compromised pod in the same Kubernetes namespace) can inject or read samples/queries for any tenant, impersonate a legitimate component, or perform man-in-the-middle tampering on replication traffic.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Ruler/Alertmanager PromQL and config injection for SSRF and credential exfiltration\", \"components\": [\"Ruler\", \"Alertmanager\", \"Configs API\"], \"description\": \"Tenants supply recording/alerting rules (PromQL) and Alertmanager routing configs (including webhook/receiver URLs) that the Ruler evaluates and the Alertmanager acts on with elevated network access. A malicious tenant can configure a webhook receiver pointing at internal cloud metadata endpoints (e.g. 169.254.169.254) or internal services to perform SSRF, exfiltrating cloud credentials or probing the internal network from the Alertmanager's execution context.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"HA Tracker cluster/replica label spoofing causes sample drop or cross-tenant mixing\", \"components\": [\"Distributor\", \"HA Tracker\", \"KV store (Consul/etcd)\"], \"description\": \"The distributor's HA Tracker deduplicates samples using tenant-supplied `cluster` and `__replica__` labels stored in a shared KV store; an attacker who can send remote-write traffic with spoofed labels matching a legitimate tenant's active replica can cause the real Prometheus's samples to be silently dropped as duplicates (DoS on data availability) or, if the KV store key namespacing has a flaw, poison another tenant's HA state.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Compactor resource exhaustion and block tampering\", \"components\": [\"Compactor\", \"Block Storage\"], \"description\": \"The Compactor has write access to rewrite/merge every tenant's blocks in object storage; a compromised Compactor instance or an attacker who can reach its control path can corrupt, delete, or substitute blocks across all tenants during compaction, or trigger expensive repeated compaction jobs (e.g. via crafted high-cardinality blocks) to exhaust CPU/memory and stall storage optimization cluster-wide.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Object storage (S3/GCS/Azure Blob) credential or bucket misconfiguration\", \"components\": [\"Block Storage\", \"Ingester\", \"Store Gateway\", \"Compactor\"], \"description\": \"All long-term tenant data resides in a shared object storage bucket, differentiated only by key prefix; overly broad IAM policies, leaked storage credentials, or a misconfigured bucket ACL (common in 'least privilege' self-assessment caveats) would grant an attacker direct read/write access to every tenant's TSDB blocks, bypassing all Cortex-level tenant isolation entirely.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Query Frontend / Query Scheduler queue exhaustion DoS\", \"components\": [\"Query Frontend\", \"Query Scheduler\", \"Querier\"], \"description\": \"A tenant submitting expensive, high-cardinality, or long-range PromQL queries (e.g. unbounded range vector selectors) can saturate the shared internal query queue managed by the Query Scheduler, starving other tenants' queries of querier capacity and causing cluster-wide read-path latency spikes or timeouts.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Lack of per-tenant rate limiting bypass via label cardinality bombing\", \"components\": [\"Distributor\", \"Ingester\"], \"description\": \"An attacker controlling a tenant's write path can send metrics with rapidly changing label values (label cardinality explosion) that evade simple sample-count rate limits but still blow up the ingester's in-memory series map and index, degrading performance for all tenants sharing that ingester and potentially causing OOM kills.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Repudiation of write/query actions due to insufficient audit logging\", \"components\": [\"Distributor\", \"Querier\", \"Configs API\"], \"description\": \"Because tenant identity is asserted only via a header set by an external proxy and Cortex does not itself maintain strong request signing or audit trails tied to a verified identity, a malicious or compromised tenant can deny having sent destructive writes or sensitive queries, and operators lack a reliable, tamper-evident trail to attribute actions during incident response.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Configs API stored configuration tampering\", \"components\": [\"Configs API\", \"Ruler\", \"Alertmanager\"], \"description\": \"The Configs API's backend database stores per-tenant ruler rules and Alertmanager configuration; if its API authorization checks are weak or the backend database is reachable without the tenant-ID gate (e.g., direct DB access from a compromised adjacent service), an attacker can overwrite another tenant's alerting rules or notification routes, suppressing real alerts or redirecting notifications (and their contained secrets) to an attacker-controlled endpoint.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Consistent hashing ring poisoning via KV store compromise\", \"components\": [\"Distributor\", \"Ingester\", \"KV store (Consul/etcd/memberlist)\"], \"description\": \"Cortex's ring (membership and token ownership for consistent hashing) is stored in a shared KV store or via gossip (memberlist); an attacker who can write to this store or inject gossip messages can register a rogue ingester/distributor instance into the ring, causing legitimate write/query traffic to be routed to an attacker-controlled node that can read, drop, or tamper with tenant data in transit.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Replication quorum downgrade attack\", \"components\": [\"Distributor\", \"Ingester\"], \"description\": \"An attacker capable of degrading network connectivity or killing a subset of ingesters (partial DoS) can force the Dynamo-style quorum writes to succeed with fewer replicas than intended, increasing the risk that subsequent reads return stale or inconsistent data, or that a further single-ingester failure causes irrecoverable data loss for the window of reduced replication.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Insecure defaults when multi-tenancy is disabled\", \"components\": [\"Distributor\", \"Querier\", \"Ruler\", \"Alertmanager\"], \"description\": \"When multi-tenant functionality is disabled for simplicity, Cortex runs with a single hardcoded/fake tenant ID; if later re-enabled or if this single-tenant cluster is mistakenly exposed to multiple trust domains (e.g., shared across teams without the external proxy reinstated), there is no isolation at all between what should be separate tenants' data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Cortex-tenant proxy trust boundary bypass\", \"components\": [\"Cortex-tenant Proxy\", \"Distributor\"], \"description\": \"The optional Cortex-tenant proxy adds tenant IDs to Prometheus remote-write requests based on trust in the originating network; if that network segment is not fully isolated (e.g., a container escape or lateral movement from an adjacent workload), an attacker can submit writes through the proxy that get labeled with any tenant ID, injecting falsified metrics into another tenant's long-term storage.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Alertmanager notification channel abuse for data exfiltration\", \"components\": [\"Alertmanager\"], \"description\": \"A tenant with access to configure Alertmanager receivers can set alert templates and receiver endpoints that include labels/annotations from matched alerts, then point the receiver at an external attacker-controlled webhook; because alert payloads may inadvertently carry sensitive label data, this becomes a sanctioned channel for exfiltrating internal metric metadata outside the tenant boundary.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Store Gateway cache poisoning via shared memcached/Redis\", \"components\": [\"Store Gateway\", \"Query Frontend\"], \"description\": \"Cortex components commonly share a memcached/Redis layer for chunk/index/result caching keyed by tenant and query; if cache keys are not strictly namespaced per tenant or the cache cluster is reachable by untrusted workloads, an attacker able to write to the cache can poison cached query results or index lookups, causing another tenant to receive tampered or stale data from the Querier/Store Gateway.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Supply-chain compromise of Cortex container images or Go dependencies\", \"components\": [\"All components (Distributor, Ingester, Querier, Compactor, Store Gateway, Ruler, Alertmanager)\"], \"description\": \"Cortex is built from many third-party Go modules and published as container images; a compromised upstream dependency or a tampered published image (e.g. via build pipeline compromise) would give an attacker code execution across every deployed component simultaneously, since all services share the same binary/codebase, undermining every other security control described here.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 4354,
+    "cache_read_input_tokens": 3685,
+    "cache_creation_input_tokens": 2541,
+    "factory_credits": 20254,
+    "thinking_tokens": 0,
+    "ttft_ms": 2172
+   },
+   "finish": "stop"
+  }
+ ]
+}

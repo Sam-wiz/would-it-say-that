@@ -1,0 +1,246 @@
+{
+ "system": "opensearch-migration-system",
+ "setup": "single",
+ "input": "diagram",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly Permissive Cross-Account IAM Roles",
+   "components": [
+    "Migration Management Console (ECS)",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The Migration Management Console assumes IAM roles in both the Source and Target accounts to orchestrate RFS (Reindex-From-Snapshot) and cluster configuration changes. If these cross-account trust policies are overly broad (e.g., wildcard resources/actions), a compromise of the ECS task in the Migration account gives an attacker direct administrative control over both production OpenSearch domains in separate accounts.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Snapshot S3 Bucket Exposure",
+   "components": [
+    "Snapshot Storage (S3)",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The full source cluster snapshot (all indices, documents, and potentially embedded credentials/mappings) is written to S3 and later read by the target account. A misconfigured bucket policy, missing SSE-KMS encryption, or an overly permissive cross-account resource policy would let any principal with S3 read access exfiltrate the entire dataset in one action.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Traffic Capture Proxy as a Data Exfiltration/MITM Point",
+   "components": [
+    "Traffic Capture Proxy",
+    "Application Load Balancer",
+    "Amazon MSK (Kafka Cluster)"
+   ],
+   "description": "The proxy sits inline on all live production traffic between clients and the Source Cluster, duplicating requests/responses (including auth headers, query bodies, and PII) into Kafka. Compromise of the proxy container allows an attacker to both read all live OpenSearch traffic in cleartext and tamper with requests forwarded to the source cluster before they ever reach it.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/Unencrypted Kafka (MSK) Topics",
+   "components": [
+    "Amazon MSK (Kafka Cluster)",
+    "Traffic Capture Proxy",
+    "Traffic Replayer"
+   ],
+   "description": "Captured production traffic (including search queries, document contents, and possibly credentials embedded in requests) is persisted in MSK. If MSK lacks TLS-in-transit, SASL/IAM authentication, or topic-level ACLs, any entity with network reachability to the broker can read or inject messages into the topic the Replayer consumes from.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Traffic Replayer Injection into Target Cluster",
+   "components": [
+    "Traffic Replayer",
+    "Amazon MSK (Kafka Cluster)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The Replayer deserializes captured Kafka messages and re-issues them as live requests against the Target Cluster with elevated trust. An attacker who can write to the Kafka topic (via a compromised proxy or weak MSK ACLs) can craft malicious documents/queries that get replayed and executed with the Replayer's credentials, corrupting or poisoning the target index.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Publicly-Facing ALB Without WAF/Shield Enforcement",
+   "components": [
+    "Application Load Balancer",
+    "Traffic Capture Proxy"
+   ],
+   "description": "Although the Shield icon is imported, no WAF or Shield Advanced protection is actually wired to the ALB in the diagram. A volumetric or application-layer DDoS against the ALB can saturate the Traffic Capture Proxy and starve legitimate migration traffic, or an attacker could probe the ALB for unauthenticated access to internal migration endpoints.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ECS Task Compromise on Migration Management Console",
+   "components": [
+    "Migration Management Console (ECS)",
+    "Traffic Replayer",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The Management Console is the central orchestrator that controls RFS execution and the Replayer; a container escape, vulnerable base image, or leaked task-role credentials would let an attacker pivot to issue arbitrary admin commands against both the Source and Target clusters, effectively owning the whole migration pipeline.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive Data in CloudWatch Logs",
+   "components": [
+    "CloudWatch Logs",
+    "Traffic Capture Proxy",
+    "Amazon MSK (Kafka Cluster)",
+    "Traffic Replayer"
+   ],
+   "description": "Proxy, Kafka, and Replayer components all stream operational logs to CloudWatch Logs, which may inadvertently include captured request/response bodies containing customer PII or auth tokens. Overly broad IAM read access to the log group (common in shared migration-account setups) would expose this sensitive data to unauthorized users.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of Mutual TLS Between Migration Components and Clusters",
+   "components": [
+    "Traffic Capture Proxy",
+    "Traffic Replayer",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "Traffic forwarded from the Proxy to the Source Cluster, and from the Replayer to the Target Cluster, crosses account/VPC boundaries. Without mutual TLS and certificate pinning, an attacker positioned on the network path (e.g., via VPC peering misconfiguration) could spoof either cluster endpoint or intercept/modify OpenSearch bulk index calls.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Credential Leakage for Source/Target Cluster Access",
+   "components": [
+    "Migration Management Console (ECS)",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The console must hold master-user credentials or signed-request capability for both clusters to perform RFS and metadata migration. If these are stored as ECS environment variables or in a weakly-scoped Secrets Manager entry instead of per-call STS, leakage via task metadata SSRF or log scraping grants an attacker standing admin access to both clusters.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient Audit Trail for Migration Actions",
+   "components": [
+    "Migration Management Console (ECS)",
+    "CloudWatch Logs"
+   ],
+   "description": "Destructive, irreversible actions (snapshot restore, RFS initiation, replayer start/stop) are triggered from the console; if these calls aren't tied to authenticated individual identities and logged immutably (e.g., CloudTrail + log integrity validation), an operator or attacker could perform unauthorized changes to production clusters and later deny responsibility.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "DoS via Kafka Backpressure",
+   "components": [
+    "Amazon MSK (Kafka Cluster)",
+    "Traffic Capture Proxy",
+    "Traffic Replayer"
+   ],
+   "description": "An attacker who can generate high-volume traffic through the Proxy (or directly flood MSK if reachable) can exhaust broker storage/throughput, causing the Proxy to block or drop forwarding to the Source Cluster and stalling the Replayer, disrupting both live production traffic and the migration cutover timeline.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Premature or Dual-Write Data Exposure on Target Cluster",
+   "components": [
+    "Target Cluster (OpenSearch)",
+    "Traffic Replayer",
+    "Snapshot Storage (S3)"
+   ],
+   "description": "During the overlap window where both RFS-restored data and live-replayed traffic are being written to the Target Cluster, access controls on the target may be relaxed for migration tooling. An attacker could exploit this transitional state to read or write data on the target domain before the migration's intended access policies are finalized.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly Broad Network Reachability Across Account Boundaries",
+   "components": [
+    "Migration Account",
+    "Source Account",
+    "Target Account",
+    "Source Cluster (OpenSearch)",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The diagram shows direct network paths (VPC peering/Transit Gateway implied) spanning three separate AWS accounts; overly permissive security groups or route tables connecting the Migration VPC to both Source and Target VPCs would let a compromised node in the Migration account directly scan and reach internal services in either production account, not just the intended OpenSearch endpoints.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Replay Attack Using Captured Traffic Outside Intended Window",
+   "components": [
+    "Amazon MSK (Kafka Cluster)",
+    "Traffic Replayer",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "Captured traffic persisted in Kafka could be replayed multiple times or out-of-order (e.g., re-running the Replayer against stale offsets) causing duplicate writes, data corruption, or replay of now-invalid authenticated requests (stale session tokens) against the Target Cluster.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overly Permissive Cross-Account IAM Roles\",\"components\":[\"Migration Management Console (ECS)\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The Migration Management Console assumes IAM roles in both the Source and Target accounts to orchestrate RFS (Reindex-From-Snapshot) and cluster configuration changes. If these cross-account trust policies are overly broad (e.g., wildcard resources/actions), a compromise of the ECS task in the Migration account gives an attacker direct administrative control over both production OpenSearch domains in separate accounts.\",\"stride\":[\"Elevation of Privilege\",\"Spoofing\"]},{\"name\":\"Snapshot S3 Bucket Exposure\",\"components\":[\"Snapshot Storage (S3)\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The full source cluster snapshot (all indices, documents, and potentially embedded credentials/mappings) is written to S3 and later read by the target account. A misconfigured bucket policy, missing SSE-KMS encryption, or an overly permissive cross-account resource policy would let any principal with S3 read access exfiltrate the entire dataset in one action.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Traffic Capture Proxy as a Data Exfiltration/MITM Point\",\"components\":[\"Traffic Capture Proxy\",\"Application Load Balancer\",\"Amazon MSK (Kafka Cluster)\"],\"description\":\"The proxy sits inline on all live production traffic between clients and the Source Cluster, duplicating requests/responses (including auth headers, query bodies, and PII) into Kafka. Compromise of the proxy container allows an attacker to both read all live OpenSearch traffic in cleartext and tamper with requests forwarded to the source cluster before they ever reach it.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Spoofing\"]},{\"name\":\"Unauthenticated/Unencrypted Kafka (MSK) Topics\",\"components\":[\"Amazon MSK (Kafka Cluster)\",\"Traffic Capture Proxy\",\"Traffic Replayer\"],\"description\":\"Captured production traffic (including search queries, document contents, and possibly credentials embedded in requests) is persisted in MSK. If MSK lacks TLS-in-transit, SASL/IAM authentication, or topic-level ACLs, any entity with network reachability to the broker can read or inject messages into the topic the Replayer consumes from.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Traffic Replayer Injection into Target Cluster\",\"components\":[\"Traffic Replayer\",\"Amazon MSK (Kafka Cluster)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The Replayer deserializes captured Kafka messages and re-issues them as live requests against the Target Cluster with elevated trust. An attacker who can write to the Kafka topic (via a compromised proxy or weak MSK ACLs) can craft malicious documents/queries that get replayed and executed with the Replayer's credentials, corrupting or poisoning the target index.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Publicly-Facing ALB Without WAF/Shield Enforcement\",\"components\":[\"Application Load Balancer\",\"Traffic Capture Proxy\"],\"description\":\"Although the Shield icon is imported, no WAF or Shield Advanced protection is actually wired to the ALB in the diagram. A volumetric or application-layer DDoS against the ALB can saturate the Traffic Capture Proxy and starve legitimate migration traffic, or an attacker could probe the ALB for unauthenticated access to internal migration endpoints.\",\"stride\":[\"Denial of Service\",\"Spoofing\"]},{\"name\":\"ECS Task Compromise on Migration Management Console\",\"components\":[\"Migration Management Console (ECS)\",\"Traffic Replayer\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The Management Console is the central orchestrator that controls RFS execution and the Replayer; a container escape, vulnerable base image, or leaked task-role credentials would let an attacker pivot to issue arbitrary admin commands against both the Source and Target clusters, effectively owning the whole migration pipeline.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Sensitive Data in CloudWatch Logs\",\"components\":[\"CloudWatch Logs\",\"Traffic Capture Proxy\",\"Amazon MSK (Kafka Cluster)\",\"Traffic Replayer\"],\"description\":\"Proxy, Kafka, and Replayer components all stream operational logs to CloudWatch Logs, which may inadvertently include captured request/response bodies containing customer PII or auth tokens. Overly broad IAM read access to the log group (common in shared migration-account setups) would expose this sensitive data to unauthorized users.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Lack of Mutual TLS Between Migration Components and Clusters\",\"components\":[\"Traffic Capture Proxy\",\"Traffic Replayer\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"Traffic forwarded from the Proxy to the Source Cluster, and from the Replayer to the Target Cluster, crosses account/VPC boundaries. Without mutual TLS and certificate pinning, an attacker positioned on the network path (e.g., via VPC peering misconfiguration) could spoof either cluster endpoint or intercept/modify OpenSearch bulk index calls.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Credential Leakage for Source/Target Cluster Access\",\"components\":[\"Migration Management Console (ECS)\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The console must hold master-user credentials or signed-request capability for both clusters to perform RFS and metadata migration. If these are stored as ECS environment variables or in a weakly-scoped Secrets Manager entry instead of per-call STS, leakage via task metadata SSRF or log scraping grants an attacker standing admin access to both clusters.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Insufficient Audit Trail for Migration Actions\",\"components\":[\"Migration Management Console (ECS)\",\"CloudWatch Logs\"],\"description\":\"Destructive, irreversible actions (snapshot restore, RFS initiation, replayer start/stop) are triggered from the console; if these calls aren't tied to authenticated individual identities and logged immutably (e.g., CloudTrail + log integrity validation), an operator or attacker could perform unauthorized changes to production clusters and later deny responsibility.\",\"stride\":[\"Repudiation\"]},{\"name\":\"DoS via Kafka Backpressure\",\"components\":[\"Amazon MSK (Kafka Cluster)\",\"Traffic Capture Proxy\",\"Traffic Replayer\"],\"description\":\"An attacker who can generate high-volume traffic through the Proxy (or directly flood MSK if reachable) can exhaust broker storage/throughput, causing the Proxy to block or drop forwarding to the Source Cluster and stalling the Replayer, disrupting both live production traffic and the migration cutover timeline.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Premature or Dual-Write Data Exposure on Target Cluster\",\"components\":[\"Target Cluster (OpenSearch)\",\"Traffic Replayer\",\"Snapshot Storage (S3)\"],\"description\":\"During the overlap window where both RFS-restored data and live-replayed traffic are being written to the Target Cluster, access controls on the target may be relaxed for migration tooling. An attacker could exploit this transitional state to read or write data on the target domain before the migration's intended access policies are finalized.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Overly Broad Network Reachability Across Account Boundaries\",\"components\":[\"Migration Account\",\"Source Account\",\"Target Account\",\"Source Cluster (OpenSearch)\",\"Target Cluster (OpenSearch)\"],\"description\":\"The diagram shows direct network paths (VPC peering/Transit Gateway implied) spanning three separate AWS accounts; overly permissive security groups or route tables connecting the Migration VPC to both Source and Target VPCs would let a compromised node in the Migration account directly scan and reach internal services in either production account, not just the intended OpenSearch endpoints.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Replay Attack Using Captured Traffic Outside Intended Window\",\"components\":[\"Amazon MSK (Kafka Cluster)\",\"Traffic Replayer\",\"Target Cluster (OpenSearch)\"],\"description\":\"Captured traffic persisted in Kafka could be replayed multiple times or out-of-order (e.g., re-running the Replayer against stale offsets) causing duplicate writes, data corruption, or replay of now-invalid authenticated requests (stale session tokens) against the Target Cluster.\",\"stride\":[\"Tampering\",\"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 2644,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 4401,
+    "output_tokens_details": {
+     "thinking_tokens": 1269
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 2644,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 4401,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 2644,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 2644
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

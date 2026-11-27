@@ -1,0 +1,313 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "agy:gemini-4-argon-high",
+ "threats": [
+  {
+   "name": "Confused Deputy and Arbitrary S3 Bucket/Object Read via Missing S3 Read Flows to Processing Layer",
+   "components": [
+    "Upload Handler",
+    "Notification Topic",
+    "Processing Queue",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Image Analysis",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "Search Engine"
+   ],
+   "description": "The architecture defines no read edge from Photos Bucket to Image Resizer, Metadata Extractor, or Image Analysis (Rekognition), meaning those components must locate objects using S3 bucket and key references passed inside the Notification Topic and Processing Queue event payload. If an attacker manipulates the upload request to Upload Handler or injects a crafted event referencing an arbitrary S3 bucket and key name, Image Resizer, Metadata Extractor, and Image Analysis act as confused deputies using their IAM roles to read sensitive objects from other buckets or prefixes in the AWS account. The exfiltrated data is then exposed to the attacker as rendered thumbnails in Thumbnails Bucket or extracted OCR text and labels in Search Engine.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Write-Only DynamoDB ('Photo Metadata') Sink and Split-Brain State Across Storage Tiers",
+   "components": [
+    "Image Resizer",
+    "Metadata Extractor",
+    "Photo Metadata",
+    "Search Engine",
+    "Cache Layer",
+    "Search Handler"
+   ],
+   "description": "Image Resizer ('Update Metadata') and Metadata Extractor ('Store Metadata') both write to Photo Metadata (DynamoDB), yet no component in the architecture has a read edge from Photo Metadata because Search Handler queries only Search Engine and Cache Layer. Furthermore, Image Resizer writes thumbnail metadata only to Photo Metadata and never updates Search Engine. Any ownership mappings, authorization attributes, moderation flags, or thumbnail references recorded in Photo Metadata are completely ignored during search and retrieval, allowing attackers to query Search Handler for unmoderated or unauthorized photo records.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Shared SQS Queue Contention Between Image Resizer and Metadata Extractor",
+   "components": [
+    "Notification Topic",
+    "Processing Queue",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Thumbnails Bucket",
+    "Photo Metadata",
+    "Search Engine"
+   ],
+   "description": "Both Image Resizer and Metadata Extractor poll the same single Processing Queue (SQS) subscribed to Notification Topic (SNS), rather than each having a dedicated SQS queue subscribed to Notification Topic for proper pub/sub fan-out. Because SQS delivers each message to only one consumer and deletes it upon completion, every photo upload event published by Upload Handler is processed by either Image Resizer or Metadata Extractor, never both. Consequently, uploaded photos deterministically lack either a generated thumbnail in Thumbnails Bucket or extracted metadata and search indexing in Photo Metadata and Search Engine, causing permanent cross-tier data inconsistency and broken application functionality.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "API Gateway-to-CloudFront 'Get Photos' Proxy Loop Abuse (Payload/Timeout DoS, Egress Amplification, and Auth Bypass)",
+   "components": [
+    "Users",
+    "API Gateway",
+    "User Authentication",
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "The architecture defines both a direct 'Users -> Access Website -> CloudFront CDN' edge and an 'API Gateway -> Get Photos -> CloudFront CDN' edge where CloudFront CDN fronts Photos Bucket and Thumbnails Bucket. Proxying photo binaries from CloudFront CDN back through API Gateway exposes the system to API Gateway's 10 MB payload ceiling and 29-second timeout while doubling data-transfer egress costs across both CloudFront CDN and API Gateway when an attacker requests large original images. Conversely, if API Gateway merely forwards photo requests to CloudFront CDN without issuing per-object cryptographic signed URLs or cookies, attackers can call CloudFront CDN directly via the 'Access Website' path to bypass API Gateway and User Authentication entirely.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthorized Direct Photo Access via CloudFront CDN and S3 Buckets",
+   "components": [
+    "Users",
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "API Gateway",
+    "User Authentication"
+   ],
+   "description": "Users connect directly to CloudFront CDN ('Access Website'), which pulls directly from Photos Bucket and Thumbnails Bucket without invoking User Authentication (Cognito) at the edge. If Origin Access Control (OAC) and per-object CloudFront signed URLs or cookies are not strictly enforced, an attacker can enumerate or guess S3 object keys to download any user's private original photos and thumbnails directly through CloudFront CDN or the underlying S3 endpoints. This results in mass unauthorized disclosure of private user media.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Same-Origin Cookie/Token Theft via Shared CloudFront Distribution for Frontend Website and User Media",
+   "components": [
+    "Users",
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "API Gateway",
+    "User Authentication"
+   ],
+   "description": "A single CloudFront CDN distribution serves both the frontend web application ('Users -> Access Website -> CloudFront CDN') and user-uploaded media from Photos Bucket and Thumbnails Bucket. By uploading crafted files that are served from the exact same origin and domain as the web application, an attacker can register a rogue Service Worker, exploit browser MIME-sniffing, or read same-origin cookies and web storage even when basic HTML extensions are filtered. This enables persistent interception of victim 'API Requests' and theft of User Authentication (Cognito) session tokens.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Pre-Moderation Publication and Missing Quarantine/Takedown Path for Abusive Content",
+   "components": [
+    "Upload Handler",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "CloudFront CDN",
+    "Notification Topic",
+    "Processing Queue",
+    "Metadata Extractor",
+    "Image Analysis"
+   ],
+   "description": "Upload Handler writes raw images directly into Photos Bucket ('Store Original')\u2014making them immediately servable via CloudFront CDN\u2014before publishing the asynchronous event to Notification Topic and Processing Queue for Metadata Extractor and Image Analysis (Rekognition). Even if Image Analysis detects CSAM, abusive, or policy-violating imagery, the photo is already externally fetchable via CloudFront CDN, and neither Metadata Extractor nor Image Analysis has an edge back to Photos Bucket, Thumbnails Bucket, or CloudFront CDN to quarantine or delete flagged objects. Attackers can abuse this architecture to persistently host and distribute illegal content through CloudFront CDN.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Stored XSS and Malicious Content Hosting via Unvalidated Uploads on CloudFront",
+   "components": [
+    "Users",
+    "API Gateway",
+    "Upload Handler",
+    "Photos Bucket",
+    "CloudFront CDN"
+   ],
+   "description": "If Upload Handler writes uploaded files into Photos Bucket using a client-supplied Content-Type header (such as image/svg+xml or text/html) without validating file magic bytes and enforcing Content-Disposition: attachment, an attacker can upload an SVG or HTML payload containing embedded JavaScript via API Gateway. When victim Users view the link served through CloudFront CDN, the malicious script executes in the victim's browser within the application's origin. This allows the attacker to steal User Authentication (Cognito) tokens and hijack victim accounts.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Synchronous Binary Upload Bottleneck and Lambda Concurrency Starvation",
+   "components": [
+    "Users",
+    "API Gateway",
+    "Upload Handler",
+    "Photos Bucket",
+    "Search Handler",
+    "Image Resizer",
+    "Metadata Extractor"
+   ],
+   "description": "Instead of generating S3 pre-signed URLs so Users upload directly to Photos Bucket, the architecture proxies raw photo binaries through API Gateway ('Upload Photo') into Upload Handler and then to Photos Bucket ('Store Original'). An attacker can send many concurrent, slow, multi-megabyte upload requests to tie up Upload Handler instances up to the AWS account's regional Lambda concurrency quota. Because Upload Handler, Search Handler, Image Resizer, and Metadata Extractor share the regional concurrency pool, this starves Search Handler and background processing, rendering the entire application unavailable.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-User Cache Poisoning and Data Leakage in ElastiCache for Redis",
+   "components": [
+    "Users",
+    "API Gateway",
+    "Search Handler",
+    "Cache Layer",
+    "Search Engine"
+   ],
+   "description": "Search Handler queries Search Engine (Elasticsearch) and caches results in Cache Layer (ElastiCache for Redis) without any direct verification edge to User Authentication. If Search Handler builds Redis cache keys using only the search query terms without prefixing the caller's verified Cognito identity, a user querying a common keyword will receive cached results generated from another user's search. An attacker can exploit this to harvest private photo metadata and URLs from other users' recent searches or inject crafted queries to poison shared Cache Layer entries.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing Cache Invalidation Path to ElastiCache ('Cache Layer') Leading to Persistent Stale or Revoked Data Exposure",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "Cache Layer",
+    "Search Engine"
+   ],
+   "description": "Only Search Handler has a connection to Cache Layer (ElastiCache for Redis); neither Upload Handler, Image Resizer, nor Metadata Extractor has an edge to invalidate or update Redis keys when photos are uploaded, overwritten, or re-indexed in Search Engine. As a result, stale, overwritten, or revoked photo references remain searchable and downloadable via Cache Layer until TTL expiration (or indefinitely if TTLs are omitted). Attackers can repeatedly query Search Handler to retrieve cached metadata and URLs for photos whose underlying state has changed.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "S3 Object Key Overwrite via Unsanitized Filenames in Upload and Resize Flows",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Photos Bucket",
+    "Notification Topic",
+    "Processing Queue",
+    "Image Resizer",
+    "Thumbnails Bucket",
+    "CloudFront CDN"
+   ],
+   "description": "If Upload Handler derives S3 object keys in Photos Bucket directly from user-supplied filenames or request parameters without enforcing caller-isolated prefixes and server-generated UUIDs, an attacker can upload an image specifying another user's existing object key. This overwrites the victim's original photo in Photos Bucket ('Store Original') and publishes an event via Notification Topic and Processing Queue that causes Image Resizer to overwrite the victim's thumbnail in Thumbnails Bucket ('Store Thumbnail'). The attacker can thereby deface or replace other users' photos served by CloudFront CDN.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Poison-Pill Message Loop Due to Missing Dead-Letter Queue (DLQ)",
+   "components": [
+    "Upload Handler",
+    "Notification Topic",
+    "Processing Queue",
+    "Image Resizer",
+    "Metadata Extractor"
+   ],
+   "description": "The Event Processing cluster routes upload events from Notification Topic (SNS) into Processing Queue (SQS) without a configured Dead-Letter Queue (DLQ) or maximum receive count policy. If an attacker triggers upload notifications with malformed payloads or corrupted images that deterministically cause an unhandled exception in Image Resizer or Metadata Extractor, each failed message repeatedly becomes visible again in Processing Queue after its visibility timeout expires. A small batch of poison-pill uploads can saturate Lambda concurrency, incur continuous execution charges, and stall processing of legitimate user uploads.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Adversarial Image Text and Label Injection via AWS Rekognition into Search Index",
+   "components": [
+    "Upload Handler",
+    "Notification Topic",
+    "Processing Queue",
+    "Metadata Extractor",
+    "Image Analysis",
+    "Photo Metadata",
+    "Search Engine",
+    "Search Handler"
+   ],
+   "description": "Metadata Extractor submits uploaded images to Image Analysis (Rekognition) and writes the resulting detected OCR text and object labels directly into Photo Metadata ('Store Metadata') and Search Engine ('Index Photo'). An attacker can upload images containing visually embedded injection payloads\u2014such as JSON/Elasticsearch DSL control characters, misleading tags, or JavaScript snippets\u2014that Image Analysis extracts as text labels. When Metadata Extractor constructs index documents for Search Engine or Search Handler returns unescaped labels to clients, the payload can corrupt index structures, manipulate search results, or trigger second-order XSS.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unintended Visual PII and Biometric Data Indexing via AWS Rekognition into Elasticsearch",
+   "components": [
+    "Metadata Extractor",
+    "Image Analysis",
+    "Photo Metadata",
+    "Search Engine",
+    "Search Handler",
+    "API Gateway"
+   ],
+   "description": "Metadata Extractor automatically sends processed photos to Image Analysis (Rekognition) and indexes the extracted output into Search Engine ('Index Photo') and Photo Metadata ('Store Metadata') without redaction or consent filtering. Images containing personal documents, credit cards, license plates, street signs, or human faces have their sensitive OCR text and biometric/facial attributes automatically extracted and indexed into Search Engine. An attacker querying Search Handler through API Gateway can search for sensitive terms or patterns to harvest visual PII and biometric metadata across uploaded photos.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Absence of Multi-Store Deletion Workflow Causing Data Remanence Across Six Data Repositories",
+   "components": [
+    "API Gateway",
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "CloudFront CDN",
+    "Photo Metadata",
+    "Search Engine",
+    "Cache Layer"
+   ],
+   "description": "The architecture provides no deletion, revocation, or cache-purge workflow across Photos Bucket, Thumbnails Bucket, CloudFront CDN, Photo Metadata (DynamoDB), Search Engine (Elasticsearch), and Cache Layer (ElastiCache for Redis). Even if an original photo is removed from Photos Bucket, orphaned thumbnails remain in Thumbnails Bucket, cached copies persist at CloudFront CDN edge locations and in Cache Layer, and searchable metadata remains in Search Engine and Photo Metadata. Attackers can continue discovering and downloading deleted user photos via Search Handler and CloudFront CDN, causing persistent data leakage and privacy compliance violations.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "{\n  \"threats\": [\n    {\n      \"name\": \"Unauthorized Direct Photo Access via CloudFront CDN and S3 Buckets\",\n      \"components\": [\n        \"Users\",\n        \"CloudFront CDN\",\n        \"Photos Bucket\",\n        \"Thumbnails Bucket\",\n        \"API Gateway\",\n        \"User Authentication\"\n      ],\n      \"description\": \"Users connect directly to CloudFront CDN to fetch content from Photos Bucket and Thumbnails Bucket without passing through API Gateway and User Authentication (Cognito) unless signed URLs/cookies and Origin Access Control (OAC) are strictly enforced. If the S3 buckets are publicly readable or CloudFront caches objects without per-user authorization checks, an attacker can enumerate or guess object keys to download any user's private original photos and thumbnails. This results in mass unauthorized disclosure of private user media.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Spoofing\"\n      ]\n    },\n    {\n      \"name\": \"Remote Code Execution via Malicious Image Parsing in Processing Lambdas\",\n      \"components\": [\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Photos Bucket\",\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\"\n      ],\n      \"description\": \"An attacker uploads a specially crafted polyglot or malformed image through API Gateway and Upload Handler into Photos Bucket, triggering asynchronous execution of Image Resizer and Metadata Extractor via Processing Queue. When Image Resizer or Metadata Extractor parses the untrusted image binary or EXIF blocks using vulnerable native image libraries (such as ImageMagick, libvips, or ExifTool), the payload triggers a memory corruption or command injection vulnerability. The attacker gains remote code execution inside the Lambda environment and can steal its IAM execution role credentials to access downstream data stores.\",\n      \"stride\": [\n        \"Elevation of Privilege\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Broken Object-Level Authorization (IDOR) in Search Handler and Metadata Retrieval\",\n      \"components\": [\n        \"API Gateway\",\n        \"User Authentication\",\n        \"Search Handler\",\n        \"Search Engine\",\n        \"Cache Layer\",\n        \"Photo Metadata\"\n      ],\n      \"description\": \"An authenticated attacker sends search queries through API Gateway to Search Handler to query Search Engine (Elasticsearch) and Cache Layer (ElastiCache for Redis). If Search Handler fails to bind queries to the caller's verified Cognito identity claim from User Authentication, or allows user-controlled tenant filters in the request body, the attacker can query across all users' indexed records. This allows the attacker to harvest private photo URLs, Rekognition labels, and metadata belonging to other users.\",\n      \"stride\": [\n        \"Information Disclosure\"\n      ]\n    },\n    {\n      \"name\": \"Cognito Authentication Bypass or Identity Spoofing at API Gateway and Lambda Handlers\",\n      \"components\": [\n        \"Users\",\n        \"API Gateway\",\n        \"User Authentication\",\n        \"Upload Handler\",\n        \"Search Handler\"\n      ],\n      \"description\": \"If API Gateway routes for uploading or searching are misconfigured without enforcing the User Authentication (Cognito) authorizer, or if Upload Handler and Search Handler trust a user-supplied user_id field in the JSON payload rather than the cryptographically verified JWT sub claim, an attacker can forge requests as any user. The attacker can upload illicit content into another user's gallery or search and retrieve a victim's private photos. This compromises account boundaries across the entire application.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Over-Privileged Lambda Execution Roles Enabling Lateral Data Compromise\",\n      \"components\": [\n        \"Upload Handler\",\n        \"Image Resizer\",\n        \"Metadata Extractor\",\n        \"Search Handler\",\n        \"Photos Bucket\",\n        \"Thumbnails Bucket\",\n        \"Photo Metadata\",\n        \"Search Engine\"\n      ],\n      \"description\": \"If Upload Handler, Image Resizer, Metadata Extractor, and Search Handler share a single broad IAM role or are granted wildcard resource permissions (such as s3:*, dynamodb:*, and es:*), compromising any single Lambda function gives an attacker unconstrained access across the Storage and Database Layers. For example, an injection vulnerability in Search Handler (which only needs read access to Search Engine and Cache Layer) could be leveraged to read or delete all objects in Photos Bucket and tamper with records in Photo Metadata. This turns a localized vulnerability into a full system breach.\",\n      \"stride\": [\n        \"Elevation of Privilege\",\n        \"Information Disclosure\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Elasticsearch Query Injection in Search Handler\",\n      \"components\": [\n        \"Users\",\n        \"API Gateway\",\n        \"Search Handler\",\n        \"Search Engine\"\n      ],\n      \"description\": \"An attacker submits crafted search parameters through API Gateway to Search Handler that are unsafely concatenated or merged into the Elasticsearch Query DSL sent to Search Engine. By injecting custom boolean clauses, script queries, or wildcard aggregations, the attacker can bypass authorization filters to dump the entire photo search index. Additionally, the attacker can execute computationally expensive regular expression queries that exhaust Search Engine CPU and memory, causing a denial of service.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Denial of Service\"\n      ]\n    },\n    {\n      \"name\": \"Shared SQS Queue Contention Between Image Resizer and Metadata Extractor\",\n      \"components\": [\n        \"Notification Topic\",\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\",\n        \"Thumbnails Bucket\",\n        \"Search Engine\"\n      ],\n      \"description\": \"Both Image Resizer and Metadata Extractor poll the same single Processing Queue (SQS) subscribed to Notification Topic (SNS), rather than each having a dedicated SQS queue subscribed to SNS for proper pub/sub fan-out. Because SQS delivers each message to only one consumer and deletes it upon completion, every photo upload event will only be processed by either Image Resizer or Metadata Extractor, never both. An attacker or normal user traffic causes permanent data inconsistency where uploaded photos either lack thumbnails in Thumbnails Bucket or are never analyzed and indexed into Photo Metadata and Search Engine.\",\n      \"stride\": [\n        \"Denial of Service\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Cross-User Cache Poisoning and Data Leakage in ElastiCache for Redis\",\n      \"components\": [\n        \"API Gateway\",\n        \"Search Handler\",\n        \"Cache Layer\",\n        \"Search Engine\"\n      ],\n      \"description\": \"Search Handler caches query responses in Cache Layer (ElastiCache for Redis) to reduce load on Search Engine. If Search Handler builds Redis cache keys using only the search keyword without prefixing the authenticated user's Cognito ID, a user querying a common term will receive cached results generated for a previous user's search. An attacker can exploit this to leak private photo metadata from other users' recent searches or inject crafted search queries to poison cache entries.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Stored XSS and Malicious Content Hosting via Unvalidated Uploads on CloudFront\",\n      \"components\": [\n        \"Users\",\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Photos Bucket\",\n        \"CloudFront CDN\"\n      ],\n      \"description\": \"If Upload Handler stores uploaded files in Photos Bucket using a client-supplied Content-Type header (such as image/svg+xml or text/html) without validating file magic bytes and enforcing Content-Disposition: attachment, an attacker can upload an SVG or HTML payload containing malicious JavaScript. When victim Users view the link served through CloudFront CDN on the application's origin domain, the script executes in the victim's browser. This allows the attacker to steal Cognito session tokens from browser storage and hijack user accounts.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Tampering\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"S3 Object Key Overwrite via Unsanitized Filenames in Upload and Resize Flows\",\n      \"components\": [\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Photos Bucket\",\n        \"Image Resizer\",\n        \"Thumbnails Bucket\",\n        \"CloudFront CDN\"\n      ],\n      \"description\": \"If Upload Handler derives S3 object keys in Photos Bucket directly from user-supplied filenames or path parameters without enforcing user-isolated prefixes and server-generated UUIDs, an attacker can upload an image specifying another user's object key. This overwrites the victim's original photo in Photos Bucket and subsequently triggers Image Resizer via Processing Queue to overwrite the victim's thumbnail in Thumbnails Bucket. The attacker effectively defaces or replaces other users' photos served by CloudFront CDN.\",\n      \"stride\": [\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Sensitive EXIF Metadata and Geolocation Leakage in Raw Stored Photos\",\n      \"components\": [\n        \"Upload Handler\",\n        \"Photos Bucket\",\n        \"Metadata Extractor\",\n        \"Photo Metadata\",\n        \"Search Engine\",\n        \"CloudFront CDN\"\n      ],\n      \"description\": \"Upload Handler writes the original unmodified image directly into Photos Bucket before Metadata Extractor runs, and CloudFront CDN serves originals directly from Photos Bucket. Because sensitive EXIF tags (such as GPS coordinates, home location, timestamp, and device serial numbers) are not stripped prior to storage or indexed verbatim into Photo Metadata and Search Engine, anyone accessing a shared photo via CloudFront CDN or querying Search Handler can extract the uploader's physical location and personal device data. This exposes users to physical tracking and privacy violations.\",\n      \"stride\": [\n        \"Information Disclosure\"\n      ]\n    },\n    {\n      \"name\": \"Decompression Bomb (Pixel Flood) and Rekognition Billing Exhaustion\",\n      \"components\": [\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\",\n        \"Image Analysis\"\n      ],\n      \"description\": \"An attacker uploads small compressed image files with huge pixel dimensions (decompression bombs) or floods Upload Handler with high-rate image uploads. When Image Resizer attempts to decode and resize the image in memory, it exhausts Lambda memory limits and crashes, while Metadata Extractor repeatedly invokes Image Analysis (AWS Rekognition), which charges per image analyzed. This causes both a Denial of Service in the processing pipeline and severe financial exhaustion (Denial of Wallet).\",\n      \"stride\": [\n        \"Denial of Service\"\n      ]\n    },\n    {\n      \"name\": \"Poison-Pill Message Loop Due to Missing Dead-Letter Queue (DLQ)\",\n      \"components\": [\n        \"Notification Topic\",\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\"\n      ],\n      \"description\": \"The Event Processing cluster routes messages from Notification Topic (SNS) into Processing Queue (SQS) without a configured Dead-Letter Queue (DLQ) or maximum receive count policy. If an attacker uploads a corrupted image that deterministically throws an unhandled exception in Image Resizer or Metadata Extractor, the message repeatedly becomes visible again in Processing Queue after each visibility timeout. A small batch of poison-pill uploads can saturate Lambda concurrency, incur continuous execution charges, and stall processing of legitimate user uploads.\",\n      \"stride\": [\n        \"Denial of Service\"\n      ]\n    },\n    {\n      \"name\": \"Synchronous Binary Upload Bottleneck and Lambda Concurrency Starvation\",\n      \"components\": [\n        \"Users\",\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Photos Bucket\",\n        \"Search Handler\"\n      ],\n      \"description\": \"Instead of generating S3 pre-signed URLs so Users upload directly to Photos Bucket, the architecture proxies raw photo binaries through API Gateway into Upload Handler. An attacker can send many concurrent, slow, multi-megabyte upload requests to tie up Upload Handler instances up to the AWS account's regional Lambda concurrency limit. Because Upload Handler, Search Handler, Image Resizer, and Metadata Extractor share the regional concurrency pool, this starves Search Handler and renders the entire application unavailable.\",\n      \"stride\": [\n        \"Denial of Service\"\n      ]\n    },\n    {\n      \"name\": \"SNS and SQS Event Spoofing via Permissive Resource Policies\",\n      \"components\": [\n        \"Upload Handler\",\n        \"Notification Topic\",\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\",\n        \"Photo Metadata\",\n        \"Search Engine\"\n      ],\n      \"description\": \"If Notification Topic (SNS) or Processing Queue (SQS) is configured with an overly broad resource policy (e.g., Principal: '*' without restricting aws:SourceArn or IAM principals to Upload Handler), an external attacker or compromised principal in the environment can publish forged upload notifications. These forged events instruct Image Resizer and Metadata Extractor to process arbitrary S3 keys, overwrite existing entries in Photo Metadata, or inject fake records into Search Engine. This corrupts application state without requiring an actual upload through API Gateway.\",\n      \"stride\": [\n        \"Spoofing\",\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Concurrent DynamoDB Write Race Between Image Resizer and Metadata Extractor\",\n      \"components\": [\n        \"Processing Queue\",\n        \"Image Resizer\",\n        \"Metadata Extractor\",\n        \"Photo Metadata\"\n      ],\n      \"description\": \"Both Image Resizer (updating thumbnail paths) and Metadata Extractor (storing EXIF and Rekognition labels) write concurrently to Photo Metadata (DynamoDB) for the same photo ID. If either function uses a full-item PutItem call instead of targeted UpdateItem expressions with conditional checks, or if an attacker triggers rapid duplicate upload events for the same photo ID, one Lambda's write will clobber the attributes written by the other. This leads to corrupted metadata records, orphaned thumbnails, or missing security/moderation labels in Photo Metadata.\",\n      \"stride\": [\n        \"Tampering\"\n      ]\n    },\n    {\n      \"name\": \"Unauthenticated or Unencrypted Access to ElastiCache for Redis and Elasticsearch\",\n      \"components\": [\n        \"Metadata Extractor\",\n        \"Search Handler\",\n        \"Cache Layer\",\n        \"Search Engine\"\n      ],\n      \"description\": \"If Cache Layer (ElastiCache for Redis) is deployed without Redis AUTH, RBAC, and in-transit TLS, or if Search Engine (Elasticsearch) lacks fine-grained access control and strict VPC security groups, any compromised compute resource in the VPC can connect directly to them. An attacker who gains code execution in Image Resizer or another VPC component can directly dump or wipe all cached data in Cache Layer and all indexed photo documents in Search Engine without valid credentials. This bypasses application-layer access controls entirely.\",\n      \"stride\": [\n        \"Information Disclosure\",\n        \"Tampering\",\n        \"Elevation of Privilege\"\n      ]\n    },\n    {\n      \"name\": \"Adversarial Image Text and Label Injection via AWS Rekognition into Search Index\",\n      \"components\": [\n        \"Metadata Extractor\",\n        \"Image Analysis\",\n        \"Photo Metadata\",\n        \"Search Engine\",\n        \"Search Handler\"\n      ],\n      \"description\": \"Metadata Extractor submits user-uploaded images to Image Analysis (Rekognition) and writes the resulting detected text (OCR) or object labels directly into Photo Metadata and Search Engine. An attacker can upload images containing visually embedded injection payloads (such as malicious JavaScript, JSON control characters, or misleading tags) that Rekognition extracts as text labels. When Search Handler returns these unescaped labels to users or when Metadata Extractor constructs dynamic index documents for Search Engine, the payload can corrupt index structures or trigger second-order XSS in client applications.\",\n      \"stride\": [\n        \"Tampering\",\n        \"Spoofing\"\n      ]\n    },\n    {\n      \"name\": \"Insufficient Audit Logging and Non-Repudiation Across Serverless and CDN Flows\",\n      \"components\": [\n        \"CloudFront CDN\",\n        \"API Gateway\",\n        \"Upload Handler\",\n        \"Search Handler\",\n        \"Photos Bucket\",\n        \"Photo Metadata\"\n      ],\n      \"description\": \"The architecture defines no centralized logging, audit trail, or security monitoring components (such as CloudTrail S3 data events, CloudFront access logs, or immutable CloudWatch log groups) across the content delivery, processing, or storage layers. An attacker or malicious user can scrape private photos from CloudFront CDN, perform unauthorized searches via Search Handler, or overwrite files in Photos Bucket without generating traceable forensic records. As a result, security responders cannot attribute malicious actions or prove data exfiltration occurred.\",\n      \"stride\": [\n        \"Repudiation\"\n      ]\n    }\n  ]\n}",
+   "usage": {
+    "input_tokens": 11049,
+    "output_tokens": 7776,
+    "thinking_tokens": 4070,
+    "cache_read_tokens": 0,
+    "total_tokens": 18825
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "{\n  \"generic\": [\n    \"Cognito Authentication Bypass or Identity Spoofing at API Gateway and Lambda Handlers\",\n    \"Over-Privileged Lambda Execution Roles Enabling Lateral Data Compromise\",\n    \"Broken Object-Level Authorization (IDOR) in Search Handler and Metadata Retrieval\",\n    \"Elasticsearch Query Injection in Search Handler\",\n    \"SNS and SQS Event Spoofing via Permissive Resource Policies\",\n    \"Unauthenticated or Unencrypted Access to ElastiCache for Redis and Elasticsearch\",\n    \"Insufficient Audit Logging and Non-Repudiation Across Serverless and CDN Flows\"\n  ],\n  \"unsupported\": [\n    \"Concurrent DynamoDB Write Race Between Image Resizer and Metadata Extractor\",\n    \"Broken Object-Level Authorization (IDOR) in Search Handler and Metadata Retrieval\",\n    \"Unauthenticated or Unencrypted Access to ElastiCache for Redis and Elasticsearch\",\n    \"Remote Code Execution via Malicious Image Parsing in Processing Lambdas\",\n    \"Decompression Bomb (Pixel Flood) and Rekognition Billing Exhaustion\",\n    \"Sensitive EXIF Metadata and Geolocation Leakage in Raw Stored Photos\"\n  ],\n  \"missing\": [\n    \"Confused Deputy and Arbitrary S3 Bucket/Object Read via Missing S3 Read Flows to Processing Layer: The architecture has no defined read edge from Photos Bucket to Image Resizer, Metadata Extractor, or Image Analysis (Rekognition), meaning those components must fetch S3 objects referenced by bucket/key names inside the SNS/SQS event payload. If Upload Handler or a forged queue message passes an arbitrary S3 bucket or key name, Metadata Extractor (or Rekognition using its service role) and Image Resizer can be tricked into reading sensitive objects from other buckets/prefixes in the AWS account and exposing their contents via generated thumbnails in Thumbnails Bucket or extracted text labels in Search Engine.\",\n    \"API Gateway-to-CloudFront 'Get Photos' Proxy Loop Abuse (Payload/Timeout DoS, Egress Amplification, and Auth Bypass): The architecture defines both a direct 'Users -> Access Website -> CloudFront CDN' edge and an 'API Gateway -> Get Photos -> CloudFront CDN' edge where CloudFront fronts Photos Bucket and Thumbnails Bucket. Proxying photo binaries from CloudFront back through API Gateway hits API Gateway's 10 MB payload ceiling and 29-second timeout while doubling data-transfer egress costs; conversely, if API Gateway merely forwards requests to CloudFront without per-object signed URLs/cookies, attackers can call CloudFront directly via the 'Access Website' path to bypass API Gateway authentication.\",\n    \"Pre-Moderation Publication and Missing Quarantine/Takedown Path for Abusive Content: Upload Handler writes raw images directly into Photos Bucket (which is immediately served by CloudFront CDN) before publishing the asynchronous SNS/SQS event for Metadata Extractor and Image Analysis (Rekognition). Even if Rekognition detects CSAM or policy-violating content, the image is already publicly or externally fetchable via CloudFront CDN, and neither Metadata Extractor nor Rekognition has an edge back to Photos Bucket, Thumbnails Bucket, or CloudFront CDN to delete or quarantine flagged files.\",\n    \"Write-Only DynamoDB ('Photo Metadata') Sink and Split-Brain State Across Storage Tiers: Image Resizer ('Update Metadata') and Metadata Extractor ('Store Metadata') both write to Photo Metadata (DynamoDB), but no component in the architecture ever reads from Photo Metadata (Search Handler only reads from Search Engine and Cache Layer). Additionally, Image Resizer never updates Search Engine. Any authorization attributes, ownership mappings, moderation statuses, or thumbnail URLs written only to Photo Metadata are completely ignored during search and retrieval.\",\n    \"Missing Cache Invalidation Path to ElastiCache ('Cache Layer') Leading to Persistent Stale or Revoked Data Exposure: Only Search Handler is connected to Cache Layer (ElastiCache for Redis); neither Upload Handler, Image Resizer, nor Metadata Extractor has a connection to invalidate or update Redis keys when photo metadata changes or objects are overwritten. Stale, overwritten, or revoked photo references remain downloadable and searchable from Cache Layer until TTL expiration (or indefinitely if TTLs are omitted).\",\n    \"Same-Origin Cookie/Token Theft via Shared CloudFront Distribution for Frontend Website and User Media: A single CloudFront CDN distribution serves both the frontend web application ('Users -> Access Website -> CloudFront CDN') and user-uploaded media from Photos Bucket and Thumbnails Bucket. Serving untrusted user uploads from the same origin/domain as the web application allows an attacker to register rogue Service Workers, exploit MIME-sniffing, or abuse same-site cookies and browser storage even when basic HTML extensions are filtered.\",\n    \"Unintended Visual PII and Biometric Data Indexing via AWS Rekognition into Elasticsearch: Metadata Extractor automatically sends every uploaded photo to Image Analysis (Rekognition) and indexes the output into Search Engine. Images containing documents, credit cards, license plates, or faces will have sensitive OCR text and biometric/facial attributes automatically extracted and indexed into Elasticsearch, making visual PII searchable across the platform without uploader consent or redaction.\",\n    \"Absence of Multi-Store Deletion Workflow Causing Data Remanence Across Six Data Repositories: The architecture provides no deletion or revocation flow across Photos Bucket, Thumbnails Bucket, CloudFront CDN cache, Photo Metadata (DynamoDB), Search Engine (Elasticsearch), and Cache Layer (ElastiCache). Deleting an original photo leaves orphaned thumbnails in Thumbnails Bucket, cached copies at CloudFront edge locations, and searchable metadata in Redis and Elasticsearch.\"\n  ],\n  \"notes\": \"The draft pads a solid set of architecture-specific threats (such as the shared SQS queue fan-out bug in #7, lack of DLQ in #13, synchronous upload proxying through API Gateway/Lambda in #14, and cross-user Redis key collisions in #8) with generic cloud security checklist items (wildcard IAM roles, missing CloudTrail/audit logs, open security groups/unencrypted DBs, and generic API auth/injection flaws). More critically, the draft fails to reconcile several threats with the exact graph topology: (1) Threat #16 claims a concurrent DynamoDB write race between Image Resizer and Metadata Extractor for a single upload, which directly contradicts Threat #7 and the diagram's single shared SQS Processing Queue (where only one consumer receives each message), and overlooks that Photo Metadata (DynamoDB) has zero read edges in the diagram; (2) Threat #3 includes Photo Metadata in the Search Handler IDOR path even though Search Handler only connects to Search Engine and Cache Layer; (3) Threats #2, #11, and #12 assume Image Resizer, Metadata Extractor, and Rekognition read raw files directly from Photos Bucket, whereas those S3 read edges are completely missing from the diagram; and (4) the draft misses the highly unusual 'API Gateway -> Get Photos -> CloudFront CDN' edge and the write-only isolation of DynamoDB.\"\n}",
+   "usage": {
+    "input_tokens": 14161,
+    "output_tokens": 9618,
+    "thinking_tokens": 8184,
+    "cache_read_tokens": 0,
+    "total_tokens": 23779
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "{\"threats\": [{\"name\": \"Confused Deputy and Arbitrary S3 Bucket/Object Read via Missing S3 Read Flows to Processing Layer\", \"components\": [\"Upload Handler\", \"Notification Topic\", \"Processing Queue\", \"Image Resizer\", \"Metadata Extractor\", \"Image Analysis\", \"Photos Bucket\", \"Thumbnails Bucket\", \"Search Engine\"], \"description\": \"The architecture defines no read edge from Photos Bucket to Image Resizer, Metadata Extractor, or Image Analysis (Rekognition), meaning those components must locate objects using S3 bucket and key references passed inside the Notification Topic and Processing Queue event payload. If an attacker manipulates the upload request to Upload Handler or injects a crafted event referencing an arbitrary S3 bucket and key name, Image Resizer, Metadata Extractor, and Image Analysis act as confused deputies using their IAM roles to read sensitive objects from other buckets or prefixes in the AWS account. The exfiltrated data is then exposed to the attacker as rendered thumbnails in Thumbnails Bucket or extracted OCR text and labels in Search Engine.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Write-Only DynamoDB ('Photo Metadata') Sink and Split-Brain State Across Storage Tiers\", \"components\": [\"Image Resizer\", \"Metadata Extractor\", \"Photo Metadata\", \"Search Engine\", \"Cache Layer\", \"Search Handler\"], \"description\": \"Image Resizer ('Update Metadata') and Metadata Extractor ('Store Metadata') both write to Photo Metadata (DynamoDB), yet no component in the architecture has a read edge from Photo Metadata because Search Handler queries only Search Engine and Cache Layer. Furthermore, Image Resizer writes thumbnail metadata only to Photo Metadata and never updates Search Engine. Any ownership mappings, authorization attributes, moderation flags, or thumbnail references recorded in Photo Metadata are completely ignored during search and retrieval, allowing attackers to query Search Handler for unmoderated or unauthorized photo records.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Shared SQS Queue Contention Between Image Resizer and Metadata Extractor\", \"components\": [\"Notification Topic\", \"Processing Queue\", \"Image Resizer\", \"Metadata Extractor\", \"Thumbnails Bucket\", \"Photo Metadata\", \"Search Engine\"], \"description\": \"Both Image Resizer and Metadata Extractor poll the same single Processing Queue (SQS) subscribed to Notification Topic (SNS), rather than each having a dedicated SQS queue subscribed to Notification Topic for proper pub/sub fan-out. Because SQS delivers each message to only one consumer and deletes it upon completion, every photo upload event published by Upload Handler is processed by either Image Resizer or Metadata Extractor, never both. Consequently, uploaded photos deterministically lack either a generated thumbnail in Thumbnails Bucket or extracted metadata and search indexing in Photo Metadata and Search Engine, causing permanent cross-tier data inconsistency and broken application functionality.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"API Gateway-to-CloudFront 'Get Photos' Proxy Loop Abuse (Payload/Timeout DoS, Egress Amplification, and Auth Bypass)\", \"components\": [\"Users\", \"API Gateway\", \"User Authentication\", \"CloudFront CDN\", \"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"The architecture defines both a direct 'Users -> Access Website -> CloudFront CDN' edge and an 'API Gateway -> Get Photos -> CloudFront CDN' edge where CloudFront CDN fronts Photos Bucket and Thumbnails Bucket. Proxying photo binaries from CloudFront CDN back through API Gateway exposes the system to API Gateway's 10 MB payload ceiling and 29-second timeout while doubling data-transfer egress costs across both CloudFront CDN and API Gateway when an attacker requests large original images. Conversely, if API Gateway merely forwards photo requests to CloudFront CDN without issuing per-object cryptographic signed URLs or cookies, attackers can call CloudFront CDN directly via the 'Access Website' path to bypass API Gateway and User Authentication entirely.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Unauthorized Direct Photo Access via CloudFront CDN and S3 Buckets\", \"components\": [\"Users\", \"CloudFront CDN\", \"Photos Bucket\", \"Thumbnails Bucket\", \"API Gateway\", \"User Authentication\"], \"description\": \"Users connect directly to CloudFront CDN ('Access Website'), which pulls directly from Photos Bucket and Thumbnails Bucket without invoking User Authentication (Cognito) at the edge. If Origin Access Control (OAC) and per-object CloudFront signed URLs or cookies are not strictly enforced, an attacker can enumerate or guess S3 object keys to download any user's private original photos and thumbnails directly through CloudFront CDN or the underlying S3 endpoints. This results in mass unauthorized disclosure of private user media.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Same-Origin Cookie/Token Theft via Shared CloudFront Distribution for Frontend Website and User Media\", \"components\": [\"Users\", \"CloudFront CDN\", \"Photos Bucket\", \"Thumbnails Bucket\", \"API Gateway\", \"User Authentication\"], \"description\": \"A single CloudFront CDN distribution serves both the frontend web application ('Users -> Access Website -> CloudFront CDN') and user-uploaded media from Photos Bucket and Thumbnails Bucket. By uploading crafted files that are served from the exact same origin and domain as the web application, an attacker can register a rogue Service Worker, exploit browser MIME-sniffing, or read same-origin cookies and web storage even when basic HTML extensions are filtered. This enables persistent interception of victim 'API Requests' and theft of User Authentication (Cognito) session tokens.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Pre-Moderation Publication and Missing Quarantine/Takedown Path for Abusive Content\", \"components\": [\"Upload Handler\", \"Photos Bucket\", \"Thumbnails Bucket\", \"CloudFront CDN\", \"Notification Topic\", \"Processing Queue\", \"Metadata Extractor\", \"Image Analysis\"], \"description\": \"Upload Handler writes raw images directly into Photos Bucket ('Store Original')\u2014making them immediately servable via CloudFront CDN\u2014before publishing the asynchronous event to Notification Topic and Processing Queue for Metadata Extractor and Image Analysis (Rekognition). Even if Image Analysis detects CSAM, abusive, or policy-violating imagery, the photo is already externally fetchable via CloudFront CDN, and neither Metadata Extractor nor Image Analysis has an edge back to Photos Bucket, Thumbnails Bucket, or CloudFront CDN to quarantine or delete flagged objects. Attackers can abuse this architecture to persistently host and distribute illegal content through CloudFront CDN.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Repudiation\"]}, {\"name\": \"Stored XSS and Malicious Content Hosting via Unvalidated Uploads on CloudFront\", \"components\": [\"Users\", \"API Gateway\", \"Upload Handler\", \"Photos Bucket\", \"CloudFront CDN\"], \"description\": \"If Upload Handler writes uploaded files into Photos Bucket using a client-supplied Content-Type header (such as image/svg+xml or text/html) without validating file magic bytes and enforcing Content-Disposition: attachment, an attacker can upload an SVG or HTML payload containing embedded JavaScript via API Gateway. When victim Users view the link served through CloudFront CDN, the malicious script executes in the victim's browser within the application's origin. This allows the attacker to steal User Authentication (Cognito) tokens and hijack victim accounts.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Synchronous Binary Upload Bottleneck and Lambda Concurrency Starvation\", \"components\": [\"Users\", \"API Gateway\", \"Upload Handler\", \"Photos Bucket\", \"Search Handler\", \"Image Resizer\", \"Metadata Extractor\"], \"description\": \"Instead of generating S3 pre-signed URLs so Users upload directly to Photos Bucket, the architecture proxies raw photo binaries through API Gateway ('Upload Photo') into Upload Handler and then to Photos Bucket ('Store Original'). An attacker can send many concurrent, slow, multi-megabyte upload requests to tie up Upload Handler instances up to the AWS account's regional Lambda concurrency quota. Because Upload Handler, Search Handler, Image Resizer, and Metadata Extractor share the regional concurrency pool, this starves Search Handler and background processing, rendering the entire application unavailable.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Cross-User Cache Poisoning and Data Leakage in ElastiCache for Redis\", \"components\": [\"Users\", \"API Gateway\", \"Search Handler\", \"Cache Layer\", \"Search Engine\"], \"description\": \"Search Handler queries Search Engine (Elasticsearch) and caches results in Cache Layer (ElastiCache for Redis) without any direct verification edge to User Authentication. If Search Handler builds Redis cache keys using only the search query terms without prefixing the caller's verified Cognito identity, a user querying a common keyword will receive cached results generated from another user's search. An attacker can exploit this to harvest private photo metadata and URLs from other users' recent searches or inject crafted queries to poison shared Cache Layer entries.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Missing Cache Invalidation Path to ElastiCache ('Cache Layer') Leading to Persistent Stale or Revoked Data Exposure\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Search Handler\", \"Cache Layer\", \"Search Engine\"], \"description\": \"Only Search Handler has a connection to Cache Layer (ElastiCache for Redis); neither Upload Handler, Image Resizer, nor Metadata Extractor has an edge to invalidate or update Redis keys when photos are uploaded, overwritten, or re-indexed in Search Engine. As a result, stale, overwritten, or revoked photo references remain searchable and downloadable via Cache Layer until TTL expiration (or indefinitely if TTLs are omitted). Attackers can repeatedly query Search Handler to retrieve cached metadata and URLs for photos whose underlying state has changed.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"S3 Object Key Overwrite via Unsanitized Filenames in Upload and Resize Flows\", \"components\": [\"API Gateway\", \"Upload Handler\", \"Photos Bucket\", \"Notification Topic\", \"Processing Queue\", \"Image Resizer\", \"Thumbnails Bucket\", \"CloudFront CDN\"], \"description\": \"If Upload Handler derives S3 object keys in Photos Bucket directly from user-supplied filenames or request parameters without enforcing caller-isolated prefixes and server-generated UUIDs, an attacker can upload an image specifying another user's existing object key. This overwrites the victim's original photo in Photos Bucket ('Store Original') and publishes an event via Notification Topic and Processing Queue that causes Image Resizer to overwrite the victim's thumbnail in Thumbnails Bucket ('Store Thumbnail'). The attacker can thereby deface or replace other users' photos served by CloudFront CDN.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Poison-Pill Message Loop Due to Missing Dead-Letter Queue (DLQ)\", \"components\": [\"Upload Handler\", \"Notification Topic\", \"Processing Queue\", \"Image Resizer\", \"Metadata Extractor\"], \"description\": \"The Event Processing cluster routes upload events from Notification Topic (SNS) into Processing Queue (SQS) without a configured Dead-Letter Queue (DLQ) or maximum receive count policy. If an attacker triggers upload notifications with malformed payloads or corrupted images that deterministically cause an unhandled exception in Image Resizer or Metadata Extractor, each failed message repeatedly becomes visible again in Processing Queue after its visibility timeout expires. A small batch of poison-pill uploads can saturate Lambda concurrency, incur continuous execution charges, and stall processing of legitimate user uploads.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Adversarial Image Text and Label Injection via AWS Rekognition into Search Index\", \"components\": [\"Upload Handler\", \"Notification Topic\", \"Processing Queue\", \"Metadata Extractor\", \"Image Analysis\", \"Photo Metadata\", \"Search Engine\", \"Search Handler\"], \"description\": \"Metadata Extractor submits uploaded images to Image Analysis (Rekognition) and writes the resulting detected OCR text and object labels directly into Photo Metadata ('Store Metadata') and Search Engine ('Index Photo'). An attacker can upload images containing visually embedded injection payloads\u2014such as JSON/Elasticsearch DSL control characters, misleading tags, or JavaScript snippets\u2014that Image Analysis extracts as text labels. When Metadata Extractor constructs index documents for Search Engine or Search Handler returns unescaped labels to clients, the payload can corrupt index structures, manipulate search results, or trigger second-order XSS.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Unintended Visual PII and Biometric Data Indexing via AWS Rekognition into Elasticsearch\", \"components\": [\"Metadata Extractor\", \"Image Analysis\", \"Photo Metadata\", \"Search Engine\", \"Search Handler\", \"API Gateway\"], \"description\": \"Metadata Extractor automatically sends processed photos to Image Analysis (Rekognition) and indexes the extracted output into Search Engine ('Index Photo') and Photo Metadata ('Store Metadata') without redaction or consent filtering. Images containing personal documents, credit cards, license plates, street signs, or human faces have their sensitive OCR text and biometric/facial attributes automatically extracted and indexed into Search Engine. An attacker querying Search Handler through API Gateway can search for sensitive terms or patterns to harvest visual PII and biometric metadata across uploaded photos.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Absence of Multi-Store Deletion Workflow Causing Data Remanence Across Six Data Repositories\", \"components\": [\"API Gateway\", \"Photos Bucket\", \"Thumbnails Bucket\", \"CloudFront CDN\", \"Photo Metadata\", \"Search Engine\", \"Cache Layer\"], \"description\": \"The architecture provides no deletion, revocation, or cache-purge workflow across Photos Bucket, Thumbnails Bucket, CloudFront CDN, Photo Metadata (DynamoDB), Search Engine (Elasticsearch), and Cache Layer (ElastiCache for Redis). Even if an original photo is removed from Photos Bucket, orphaned thumbnails remain in Thumbnails Bucket, cached copies persist at CloudFront CDN edge locations and in Cache Layer, and searchable metadata remains in Search Engine and Photo Metadata. Attackers can continue discovering and downloading deleted user photos via Search Handler and CloudFront CDN, causing persistent data leakage and privacy compliance violations.\", \"stride\": [\"Information Disclosure\", \"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 15560,
+    "output_tokens": 10737,
+    "thinking_tokens": 7819,
+    "cache_read_tokens": 0,
+    "total_tokens": 26297
+   },
+   "finish": "stop"
+  }
+ ]
+}

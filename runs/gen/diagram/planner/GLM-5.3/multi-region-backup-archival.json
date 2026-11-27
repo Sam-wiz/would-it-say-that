@@ -1,0 +1,305 @@
+{
+ "system": "multi-region-backup-archival",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Coordinated ransomware destruction of both S3 copies and the backup vault",
+   "components": [
+    "Primary S3 Bucket (us-west-2)",
+    "Secondary S3 Bucket (us-east-1)",
+    "AWS Backup vault and recovery points",
+    "AWS management plane (E9)"
+   ],
+   "description": "An operator with stolen admin credentials works through the management plane in both regions: deleting object versions in Primary S3, purging the us-east-1 replication target, and calling DeleteRecoveryPoint across the AWS Backup vault before encrypting Aurora, DynamoDB, and EC2. Because the Primary and Secondary S3 buckets are the only recovery sources for the entire estate, their joint destruction plus an emptied vault leaves production with no restore path. The kill chain is deliberately sequenced so each region's copy is verified dead before the encryption event.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "KMS key deletion cryptographically shreds vault and S3 backups",
+   "components": [
+    "KMS keys backing the backup vault and S3 buckets",
+    "AWS Backup vault",
+    "Primary and Secondary S3 Buckets"
+   ],
+   "description": "An attacker holding kms:ScheduleKeyDeletion schedules deletion of the CMK that encrypts vault recovery points and S3 objects. Even if every object and recovery point survives, they become permanently unreadable once the key is removed, converting a data-deletion problem into an unfixable availability loss. The S3 namespace and vault look intact the whole time, so this leaves no visible damage until restore is attempted.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "AWS Backup service role abused to delete recovery points and zero out retention",
+   "components": [
+    "AWS Backup service role",
+    "Backup vault",
+    "EC2 Cloud Resources",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table"
+   ],
+   "description": "Anyone who assumes or steals the AWS Backup service role \u2014 which spans EC2, Aurora, and DynamoDB \u2014 can call DeleteRecoveryPoint across the vault and UpdateBackupPlan to set retention to zero, destroying every vault copy in minutes. The single role crossing the AWS Backup-to-protected-resources boundary is also confused-deputy territory: a lesser-privileged principal can trick backup jobs into acting on its behalf. Vault access policy over-permissiveness makes this the fastest single-action loss of all AWS Backup copies.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lifecycle policy tampering turns retention into a slow-acting kill switch",
+   "components": [
+    "Primary S3 Bucket lifecycle policy",
+    "Secondary S3 Bucket"
+   ],
+   "description": "An attacker with s3:PutLifecycleConfiguration replaces the 30d IA / 90d Glacier / 1-year delete policy with immediate expiration on both buckets. Deletion then executes through the system's own retention mechanism and looks like normal lifecycle activity, evading alerts tuned for DeleteObject. This is the malicious insider's preferred move because the system appears healthy while its retention guarantee is drained.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Versioning suspension followed by mass object deletion",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket",
+    "S3 versioning state"
+   ],
+   "description": "An attacker with s3:PutBucketVersioning suspends versioning on both buckets, then issues DeleteObject across the namespace; without prior versions the deletes are permanent. If Object Lock and MFA delete are absent, nothing in the data plane stops this, and cross-region replication faithfully propagates the deletions to us-east-1. The window between suspension and deletion is the last chance for CloudTrail or GuardDuty detection.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "On-prem malware poisons backups through the Storage Gateway write path",
+   "components": [
+    "On-Prem Servers",
+    "Storage Gateway",
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket"
+   ],
+   "description": "A compromised on-prem host with write access to the gateway's SMB/NFS/tape interface overwrites recent backup objects with encrypted or garbage payloads. Cross-region replication then copies the poisoned objects to the us-east-1 bucket, corrupting both recovery sources while every dashboard shows replication healthy. Any later restore from these objects re-infects the estate, so the attack survives the recovery process itself.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "EC2 instance role credential theft via IMDS leads to backup object overwrite",
+   "components": [
+    "EC2 Cloud Resources",
+    "EC2 instance metadata service (IMDSv1)",
+    "EC2 instance role",
+    "Primary S3 Bucket"
+   ],
+   "description": "SSRF or a compromised application on the Cloud Resources instances queries the IMDSv1 endpoint to steal instance profile credentials. If that role holds s3:PutObject or DeleteObject on the backup bucket \u2014 plausible since EC2 writes its own backup data to Primary S3 \u2014 the workload can overwrite or delete backup objects directly, bypassing every network control. This is the most common real-world initial access pattern in AWS estates and it lands squarely on the primary recovery source.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DynamoDB global table replica poisoning flows back into the primary",
+   "components": [
+    "DynamoDB Replica Table (us-east-1)",
+    "DynamoDB Primary Table (us-west-2)",
+    "DynamoDB table API"
+   ],
+   "description": "Over-privileged application credentials with write access to the us-east-1 replica table insert corrupt or fabricated records; because Global Tables replicate bidirectionally, the poison propagates back into the us-west-2 primary. The DR copy is therefore a data-poisoning vector into production, not a read-only mirror. Corrupted items are then captured by AWS Backup, so even the vault's restore points contain the poison.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Tampered Aurora secondary promoted into production on failover",
+   "components": [
+    "Aurora Secondary Cluster (us-east-1)",
+    "Aurora Primary Cluster (us-west-2)",
+    "Global Database replication"
+   ],
+   "description": "An attacker with access to the secondary cluster's data path or its replication stream corrupts data in us-east-1, then triggers or waits for a failover that promotes the secondary. The corrupted state becomes the new production writer, and subsequent AWS Backup jobs capture it as the recovery baseline. This converts the DR asset from a safety net into the mechanism of compromise.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Replication quietly disabled so the secondary diverges before the primary is destroyed",
+   "components": [
+    "S3 cross-region replication configuration",
+    "Aurora Global Database replication",
+    "DynamoDB Global Table replication"
+   ],
+   "description": "An attacker with s3:PutReplicationConfiguration, or the equivalent Aurora/DynamoDB global-config permissions, removes the replication rules so the us-east-1 copies silently stop receiving updates. Weeks later the primary region's data is destroyed; the backstop exists but only holds stale data, making restores lossy or impossible. Each replication channel is a trust decision made in IAM, so this requires no data-plane access at all.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Storage Gateway activation key theft or rogue gateway re-registration",
+   "components": [
+    "Storage Gateway",
+    "Gateway activation keys",
+    "Storage Gateway service role",
+    "Primary S3 Bucket"
+   ],
+   "description": "A stolen activation key or gateway admin credentials let an attacker register a rogue gateway or re-register the existing one, redirecting the on-prem backup write path. Objects injected through the gateway role inherit its S3 permissions, giving the attacker a legitimate-looking write channel into Primary S3 that bypasses the on-prem-to-AWS trust boundary. Control of the gateway is control of the write path into the primary recovery source.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Long-term service role access key replay",
+   "components": [
+    "Storage Gateway role",
+    "S3 cross-region replication role",
+    "AWS Backup service role"
+   ],
+   "description": "Leaked long-term access keys for the Storage Gateway, CRR, or AWS Backup roles are replayed from anywhere on the internet, assuming those roles' permissions directly. Network controls, security groups, and the on-prem and gateway-to-S3 boundaries are all irrelevant because the IAM credential is the boundary. Each of these roles can write to or administer the backup stores, so a single leaked key is a direct path to the primary bucket, the secondary bucket, or the vault.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Restoring a poisoned backup re-infects on-prem or EC2",
+   "components": [
+    "Restore path from Primary S3 and backup vault",
+    "On-Prem Servers",
+    "EC2 Cloud Resources",
+    "Restore role"
+   ],
+   "description": "After a ransomware event, the recovery team restores from backup objects that were tampered via the gateway or EC2 write paths, reintroducing malware into freshly recovered production systems. Over-privileged restore roles compound this by being able to write anywhere, turning the restore itself into a lateral-movement opportunity. Backups that cannot be restored safely are equivalent to no backups, and this path is routinely skipped in threat models.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Cross-region exfiltration from the secondary region to evade primary-region monitoring",
+   "components": [
+    "Secondary S3 Bucket (us-east-1)",
+    "Aurora reader endpoint (us-east-1)",
+    "DynamoDB Replica Table"
+   ],
+   "description": "An actor with read permissions bulk-reads the us-east-1 copies \u2014 the S3 replication target, the Aurora reader endpoint, and the DynamoDB replica \u2014 where detection and alerting are typically weaker than in the primary region. Because the secondary holds the only full copies of production data, this is a complete-estate disclosure. Exfiltration from us-east-1 also evades any primary-region baselines on egress volume.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Storage Gateway local cache exfiltration",
+   "components": [
+    "Storage Gateway local cache",
+    "On-Prem Servers"
+   ],
+   "description": "On-prem malware reads the gateway appliance's local cache, which holds recently written backup data before upload to Primary S3. This is a bulk exfiltration target that never touches AWS-side detection, and the cache may contain the most recent \u2014 and most valuable \u2014 recovery state. The attack crosses no AWS boundary, so CloudTrail and GuardDuty see nothing.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glacier tier and retrieval limits weaponized to stall emergency restores",
+   "components": [
+    "Primary S3 Bucket lifecycle (Glacier after 90 days)",
+    "Restore path"
+   ],
+   "description": "An attacker triggers mass Glacier retrieval requests \u2014 or simply relies on the 90-day lifecycle transition \u2014 so emergency restores of older recovery points queue behind retrieval limits, throttles, and hours of retrieval latency. During a ransomware event this converts a working backup into an operationally useless one at the worst possible moment. Restore-time denial of service is as effective as deletion.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Primary S3 flooded to exhaust capacity and fail backup jobs",
+   "components": [
+    "Primary S3 Bucket",
+    "Storage Gateway",
+    "AWS Backup jobs"
+   ],
+   "description": "An attacker with write access to the bucket or the gateway share floods Primary S3 with junk objects, driving storage costs up and causing backup jobs and lifecycle transitions to fail or throttle. Recoverability degrades silently while the system appears operational, and the noise provides cover for other actions. This is the availability attacker's cheapest move.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Aurora SQL injection poisons production data that backups then capture",
+   "components": [
+    "Aurora Primary Cluster writer endpoint",
+    "Application tier",
+    "AWS Backup",
+    "Aurora Secondary Cluster"
+   ],
+   "description": "SQL injection from the application tier, or a direct connection if the cluster is publicly reachable, lets an attacker corrupt or exfiltrate production tables in the Aurora Primary Cluster. AWS Backup then faithfully captures the corrupted state, and Global Database replication pushes it to the us-east-1 secondary, so no clean restore point exists after the injection window. The backup system preserves the compromise rather than protecting against it.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Public S3 bucket or wildcard policy exposes backups to opportunistic attack",
+   "components": [
+    "Primary S3 Bucket policy",
+    "Secondary S3 Bucket policy"
+   ],
+   "description": "A wildcard-principal or public bucket policy on either bucket allows anonymous List, Get, Put, or Delete. An opportunistic attacker enumerates and downloads the entire backup estate \u2014 full copies of production data \u2014 or overwrites objects with no credentials required. The us-east-1 replication target is the commonly forgotten half of this misconfiguration.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Audit trail destruction makes the deletion campaign deniable",
+   "components": [
+    "CloudTrail",
+    "GuardDuty",
+    "AWS management plane"
+   ],
+   "description": "Before the mass-deletion sequence, the attacker stops or deletes CloudTrail trails, removes event data stores, or operates from a region or account with no logging, so DeleteRecoveryPoint, PutLifecycleConfiguration, and ScheduleKeyDeletion leave no forensic trail. Detection latency then exceeds the kill-chain window, and post-incident attribution and scope determination are impossible. Repudiation of deletion actions is a prerequisite step for the ransomware and insider campaigns above.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    {\n      \"id\": \"A1\",\n      \"name\": \"Backup data in Primary S3 Bucket (us-west-2)\",\n      \"why\": \"Recovery source of record for on-prem servers, EC2 Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table. Destruction or tampering here removes the recovery path for the entire estate.\"\n    },\n    {\n      \"id\": \"A2\",\n      \"name\": \"Replicated backup copy in Secondary S3 Bucket (us-east-1)\",\n      \"why\": \"Last line of defense against ransomware and regional events. If destroyed in concert with A1, total and unrecoverable data loss.\"\n    },\n    {\n      \"id\": \"A3\",\n      \"name\": \"Aurora Primary Cluster data (us-west-2)\",\n      \"why\": \"Production transactional data; also the origin of the Global Database replication stream.\"\n    },\n    {\n      \"id\": \"A4\",\n      \"name\": \"Aurora Secondary Cluster (us-east-1)\",\n      \"why\": \"DR replica, but also a promotion target: if tampered and then promoted on failover, corruption propagates into the recovered production state.\"\n    },\n    {\n      \"id\": \"A5\",\n      \"name\": \"DynamoDB Primary Table and Replica Table (Global Table)\",\n      \"why\": \"Bidirectional replication means writes to the us-east-1 replica propagate back to us-west-2, making the replica a data-poisoning vector, not just a copy.\"\n    },\n    {\n      \"id\": \"A6\",\n      \"name\": \"On-prem server data in transit to Storage Gateway\",\n      \"why\": \"Backup payloads crossing the least-trusted boundary; interception or injection here poisons the entire downstream chain including both S3 buckets.\"\n    },\n    {\n      \"id\": \"A7\",\n      \"name\": \"Service roles and credentials: Storage Gateway role, S3 cross-region replication role, AWS Backup service role, EC2 instance role\",\n      \"why\": \"Each is a key that writes to or administers the backup stores; theft of any one bypasses the network controls entirely.\"\n    },\n    {\n      \"id\": \"A8\",\n      \"name\": \"AWS Backup vault, recovery points, and KMS keys\",\n      \"why\": \"Deleting recovery points or scheduling deletion of the KMS key renders vault backups unreadable even if the objects still exist.\"\n    },\n    {\n      \"id\": \"A9\",\n      \"name\": \"S3 bucket configuration: versioning, Object Lock, and lifecycle policy (IA at 30d, Glacier at 90d, delete at 1y)\",\n      \"why\": \"The retention guarantee itself. Tampering with lifecycle or suspending versioning converts a ransomware operator's slow delete into an instant one.\"\n    },\n    {\n      \"id\": \"A10\",\n      \"name\": \"Storage Gateway appliance configuration, activation keys, and local cache\",\n      \"why\": \"Control of the gateway is control of the write path into Primary S3; cached data is an on-prem exfiltration target.\"\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"id\": \"E1\",\n      \"component\": \"On-prem Servers -> Storage Gateway backup transfer path\",\n      \"vector\": \"SMB/NFS/iSCSI/tape interface on the gateway; a compromised on-prem host can push poisoned backup objects, overwrite shares, or enumerate the backup namespace.\"\n    },\n    {\n      \"id\": \"E2\",\n      \"component\": \"Storage Gateway activation and management API\",\n      \"vector\": \"Activation keys and gateway registration; hijacking or re-registering the gateway redirects the backup write path.\"\n    },\n    {\n      \"id\": \"E3\",\n      \"component\": \"Primary S3 Bucket API\",\n      \"vector\": \"PutObject from gateway and EC2, GetObject on restore, lifecycle transitions; a permissive bucket policy makes it internet-reachable.\"\n    },\n    {\n      \"id\": \"E4\",\n      \"component\": \"AWS Backup control plane\",\n      \"vector\": \"StartBackupJob, DeleteRecoveryPoint, UpdateBackupPlan, vault access policy; reachable by anyone holding the backup service role or backup admin permissions.\"\n    },\n    {\n      \"id\": \"E5\",\n      \"component\": \"EC2 Cloud Resources instance role and metadata service\",\n      \"vector\": \"SSRF against IMDSv1 to steal instance role credentials, then abuse any S3 write permission the role holds against A1.\"\n    },\n    {\n      \"id\": \"E6\",\n      \"component\": \"Aurora writer/reader endpoints\",\n      \"vector\": \"SQL injection from the application tier or direct connection if the cluster is publicly reachable.\"\n    },\n    {\n      \"id\": \"E7\",\n      \"component\": \"DynamoDB table API\",\n      \"vector\": \"Over-privileged application credentials enabling scans, writes, or replica-table writes that replicate back to the primary.\"\n    },\n    {\n      \"id\": \"E8\",\n      \"component\": \"Cross-region replication channels (S3 CRR role, Aurora Global Database replication, DynamoDB Global Table replication)\",\n      \"vector\": \"Each is a write path into the other region and a trust decision made by IAM rather than the network.\"\n    },\n    {\n      \"id\": \"E9\",\n      \"component\": \"AWS management plane (console/CLI/API) for IAM, S3, KMS, Backup in both regions\",\n      \"vector\": \"Any admin credential is the master entry point; no network boundary protects this surface.\"\n    },\n    {\n      \"id\": \"E10\",\n      \"component\": \"Restore path (S3/vault -> on-prem or EC2)\",\n      \"vector\": \"Restoring a poisoned backup is a malware re-entry vector; over-privileged restore roles can write anywhere.\"\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"id\": \"B1\",\n      \"boundary\": \"On-premises network <-> AWS us-west-2\",\n      \"crossed_by\": \"Storage Gateway backup transfer (E1); the least-trusted side writes directly toward the crown jewels.\"\n    },\n    {\n      \"id\": \"B2\",\n      \"boundary\": \"Public internet / AWS API management plane <-> all services\",\n      \"crossed_by\": \"Console, CLI, and API access to IAM, S3, KMS, Backup (E9).\"\n    },\n    {\n      \"id\": \"B3\",\n      \"boundary\": \"us-west-2 <-> us-east-1\",\n      \"crossed_by\": \"S3 cross-region replication, Aurora Global Database, DynamoDB Global Tables (E8); the secondary region is a separate attack surface with separate monitoring.\"\n    },\n    {\n      \"id\": \"B4\",\n      \"boundary\": \"Storage Gateway <-> Primary S3\",\n      \"crossed_by\": \"Gateway service role; defines exactly what gateway credentials can do inside the bucket.\"\n    },\n    {\n      \"id\": \"B5\",\n      \"boundary\": \"AWS Backup service <-> protected resources (EC2, Aurora, DynamoDB)\",\n      \"crossed_by\": \"A single service role spanning many resources; prime confused-deputy territory.\"\n    },\n    {\n      \"id\": \"B6\",\n      \"boundary\": \"Backup vault and KMS key policy boundary\",\n      \"crossed_by\": \"Who may read, delete, or decrypt recovery points; a KMS dependency means key policy is part of the backup's availability.\"\n    },\n    {\n      \"id\": \"B7\",\n      \"boundary\": \"VPC/security-group boundary around EC2 and Aurora\",\n      \"crossed_by\": \"Application traffic and any lateral movement from a compromised workload.\"\n    },\n    {\n      \"id\": \"B8\",\n      \"boundary\": \"Data plane <-> control plane\",\n      \"crossed_by\": \"Who can change versioning, lifecycle, replication config, and backup plans versus who can merely read/write data; most ransomware pre-staging lives on the control-plane side.\"\n    }\n  ],\n  \"attackers\": [\n    {\n      \"id\": \"T1\",\n      \"profile\": \"Ransomware operator\",\n      \"goal\": \"Destroy recoverability before encrypting production: delete S3 objects and versions, purge backup vault recovery points, suspend replication, schedule KMS key deletion, then encrypt Aurora/DynamoDB/EC2 and explicitly verify the us-east-1 copies are also dead.\",\n      \"likely_entry\": \"E9 via stolen admin credentials, or E1 via on-prem malware\"\n    },\n    {\n      \"id\": \"T2\",\n      \"profile\": \"Compromised on-prem host / on-prem malware\",\n      \"goal\": \"Pivot through the Storage Gateway write path to poison or overwrite backups, or exfiltrate cached data from the gateway appliance.\",\n      \"likely_entry\": \"E1, E2\"\n    },\n    {\n      \"id\": \"T3\",\n      \"profile\": \"Malicious insider or compromised AWS administrator\",\n      \"goal\": \"Logical deletion while the system looks healthy: alter the lifecycle policy, suspend versioning, delete recovery points, disable replication.\",\n      \"likely_entry\": \"E9\"\n    },\n    {\n      \"id\": \"T4\",\n      \"profile\": \"Credential thief targeting service roles\",\n      \"goal\": \"Replay leaked long-term keys for the Storage Gateway, CRR, or AWS Backup roles; assume their permissions directly, bypassing network controls.\",\n      \"likely_entry\": \"E2, E4, E8\"\n    },\n    {\n      \"id\": \"T5\",\n      \"profile\": \"Compromised EC2 Cloud Resources workload\",\n      \"goal\": \"SSRF to IMDS to steal the instance role, then overwrite backup objects in Primary S3 or delete replication configuration if the role is over-privileged.\",\n      \"likely_entry\": \"E5\"\n    },\n    {\n      \"id\": \"T6\",\n      \"profile\": \"Data exfiltration actor (insider or external)\",\n      \"goal\": \"Bulk-read both S3 buckets, the Aurora reader endpoint in us-east-1, and the DynamoDB replica; exfiltrate from the secondary region to evade primary-region detection and alerting.\",\n      \"likely_entry\": \"E3, E6, E7, E8\"\n    },\n    {\n      \"id\": \"T7\",\n      \"profile\": \"Opportunistic external attacker\",\n      \"goal\": \"Exploit misconfiguration: public S3 bucket, public Aurora snapshot, exposed gateway endpoint, wildcard bucket policy.\",\n      \"likely_entry\": \"E3, E6\"\n    },\n    {\n      \"id\": \"T8\",\n      \"profile\": \"Availability attacker\",\n      \"goal\": \"Deny restore rather than steal: fill Primary S3 to block backup jobs, exhaust Glacier retrieval limits to stall restores, or abuse DynamoDB global table write quotas to disrupt replication.\",\n      \"likely_entry\": \"E3, E7, E8\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"order\": 1,\n      \"focus\": \"Map end-to-end backup flows and identify recoverability single points of failure: the A1+A2 pair, the backup vault, KMS keys, and the versioning state of both buckets.\",\n      \"covers\": [\"A1\", \"A2\", \"A8\", \"A9\"],\n      \"rationale\": \"The system's entire purpose is guaranteed restore; every later threat is ranked by its impact on restore capability.\"\n    },\n    {\n      \"order\": 2,\n      \"focus\": \"Threat-model the on-prem -> Storage Gateway -> Primary S3 write path: poisoned backup objects, gateway credential abuse, activation-key theft, local cache tampering, channel interception.\",\n      \"covers\": [\"E1\", \"E2\", \"B1\", \"B4\", \"A6\", \"A10\", \"T2\"],\n      \"rationale\": \"Hardest trust boundary crossed, and the untrusted side writes directly toward the crown jewels.\"\n    },\n    {\n      \"order\": 3,\n      \"focus\": \"Threat-model the AWS Backup service role, vault, and recovery points: DeleteRecoveryPoint and UpdateBackupPlan abuse, confused deputy across EC2/Aurora/DynamoDB, KMS key dependency.\",\n      \"covers\": [\"E4\", \"B5\", \"B6\", \"A8\", \"T1\", \"T4\"],\n      \"rationale\": \"One role spans every protected resource and the deletion path for all vault copies.\"\n    },\n    {\n      \"order\": 4,\n      \"focus\": \"Threat-model the EC2 instance role and its backup write path into Primary S3: IMDS credential theft via SSRF, object overwrite, privilege escalation through the role.\",\n      \"covers\": [\"E5\", \"B7\", \"A7\", \"T5\"],\n      \"rationale\": \"Most common real-world initial access into AWS estates; directly threatens A1.\"\n    },\n    {\n      \"order\": 5,\n      \"focus\": \"Threat-model cross-region replication integrity: S3 CRR replica tampering and versioning suspension, forced promotion of a tampered Aurora secondary, DynamoDB global-table write poisoning flowing back into the primary.\",\n      \"covers\": [\"E8\", \"B3\", \"A2\", \"A4\", \"A5\", \"T1\", \"T6\"],\n      \"rationale\": \"The secondary region is the ransomware backstop; it must be modelled as an attack target and a poisoning source, not just a copy.\"\n    },\n    {\n      \"order\": 6,\n      \"focus\": \"Threat-model the control plane: privilege escalation to s3:PutBucketVersioning, s3:PutLifecycleConfiguration, s3:DeleteObjectVersion, backup:DeleteRecoveryPoint, kms:ScheduleKeyDeletion; verify guardrails (SCPs, MFA delete, Object Lock, cross-account isolation).\",\n      \"covers\": [\"E9\", \"B8\", \"A9\", \"T1\", \"T3\"],\n      \"rationale\": \"Ransomware pre-staging is a control-plane problem; this step determines whether steps 2-5 have compensating controls.\"\n    },\n    {\n      \"order\": 7,\n      \"focus\": \"Threat-model the restore path: restoring a poisoned backup re-infects on-prem or EC2, over-privileged restore roles, and restore-time denial of service via Glacier retrieval limits.\",\n      \"covers\": [\"E10\", \"A6\", \"A9\", \"T1\", \"T8\"],\n      \"rationale\": \"Backups that cannot be restored safely are equivalent to no backups; this path is routinely skipped in threat models.\"\n    },\n    {\n      \"order\": 8,\n      \"focus\": \"Threat-model exfiltration: read paths on both S3 buckets, the Aurora reader endpoint in us-east-1, the DynamoDB replica, and cross-region exfiltration to evade primary-region monitoring.\",\n      \"covers\": [\"E3\", \"E6\", \"E7\", \"B3\", \"T6\", \"T7\"],\n      \"rationale\": \"Confidentiality threats against a system that also holds the only full copies of production data.\"\n    },\n    {\n      \"order\": 9,\n      \"focus\": \"Threat-model lifecycle and retention integrity: tampering with the 30d/90d/1-year policy to accelerate deletion, mass deletion where versioning is absent or suspended, Glacier transition abuse as a restore delay.\",\n      \"covers\": [\"A9\", \"E3\", \"B8\", \"T1\", \"T3\", \"T8\"],\n      \"rationale\": \"The lifecycle policy is itself a deletion mechanism; an attacker with s3:PutLifecycleConfiguration owns a slow-acting kill switch.\"\n    },\n    {\n      \"order\": 10,\n      \"focus\": \"Consolidate and rank findings by impact on recoverability; map mitigations (S3 Versioning plus Object Lock/MFA delete, cross-account backup vault, SCPs denying deletion actions, CloudTrail/GuardDuty alerts on DeleteRecoveryPoint and PutLifecycleConfiguration). Record open questions: is versioning/Object Lock enabled, which gateway type (file/tape/volume), is replication same-account or cross-account, and what the KMS key policy permits.\",\n      \"covers\": [\"A1\", \"A2\", \"A8\", \"A9\", \"T1\", \"T3\"],\n      \"rationale\": \"Produces the prioritized threat register and the assumption list the detailed threat model must validate.\"\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 844,
+    "completion_tokens": 8945,
+    "total_tokens": 9789,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 5461
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Coordinated ransomware destruction of both S3 copies and the backup vault\",\n      \"components\": [\"Primary S3 Bucket (us-west-2)\", \"Secondary S3 Bucket (us-east-1)\", \"AWS Backup vault and recovery points\", \"AWS management plane (E9)\"],\n      \"description\": \"An operator with stolen admin credentials works through the management plane in both regions: deleting object versions in Primary S3, purging the us-east-1 replication target, and calling DeleteRecoveryPoint across the AWS Backup vault before encrypting Aurora, DynamoDB, and EC2. Because the Primary and Secondary S3 buckets are the only recovery sources for the entire estate, their joint destruction plus an emptied vault leaves production with no restore path. The kill chain is deliberately sequenced so each region's copy is verified dead before the encryption event.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"KMS key deletion cryptographically shreds vault and S3 backups\",\n      \"components\": [\"KMS keys backing the backup vault and S3 buckets\", \"AWS Backup vault\", \"Primary and Secondary S3 Buckets\"],\n      \"description\": \"An attacker holding kms:ScheduleKeyDeletion schedules deletion of the CMK that encrypts vault recovery points and S3 objects. Even if every object and recovery point survives, they become permanently unreadable once the key is removed, converting a data-deletion problem into an unfixable availability loss. The S3 namespace and vault look intact the whole time, so this leaves no visible damage until restore is attempted.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"AWS Backup service role abused to delete recovery points and zero out retention\",\n      \"components\": [\"AWS Backup service role\", \"Backup vault\", \"EC2 Cloud Resources\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"],\n      \"description\": \"Anyone who assumes or steals the AWS Backup service role \u2014 which spans EC2, Aurora, and DynamoDB \u2014 can call DeleteRecoveryPoint across the vault and UpdateBackupPlan to set retention to zero, destroying every vault copy in minutes. The single role crossing the AWS Backup-to-protected-resources boundary is also confused-deputy territory: a lesser-privileged principal can trick backup jobs into acting on its behalf. Vault access policy over-permissiveness makes this the fastest single-action loss of all AWS Backup copies.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Lifecycle policy tampering turns retention into a slow-acting kill switch\",\n      \"components\": [\"Primary S3 Bucket lifecycle policy\", \"Secondary S3 Bucket\"],\n      \"description\": \"An attacker with s3:PutLifecycleConfiguration replaces the 30d IA / 90d Glacier / 1-year delete policy with immediate expiration on both buckets. Deletion then executes through the system's own retention mechanism and looks like normal lifecycle activity, evading alerts tuned for DeleteObject. This is the malicious insider's preferred move because the system appears healthy while its retention guarantee is drained.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Versioning suspension followed by mass object deletion\",\n      \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket\", \"S3 versioning state\"],\n      \"description\": \"An attacker with s3:PutBucketVersioning suspends versioning on both buckets, then issues DeleteObject across the namespace; without prior versions the deletes are permanent. If Object Lock and MFA delete are absent, nothing in the data plane stops this, and cross-region replication faithfully propagates the deletions to us-east-1. The window between suspension and deletion is the last chance for CloudTrail or GuardDuty detection.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"On-prem malware poisons backups through the Storage Gateway write path\",\n      \"components\": [\"On-Prem Servers\", \"Storage Gateway\", \"Primary S3 Bucket\", \"Secondary S3 Bucket\"],\n      \"description\": \"A compromised on-prem host with write access to the gateway's SMB/NFS/tape interface overwrites recent backup objects with encrypted or garbage payloads. Cross-region replication then copies the poisoned objects to the us-east-1 bucket, corrupting both recovery sources while every dashboard shows replication healthy. Any later restore from these objects re-infects the estate, so the attack survives the recovery process itself.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"EC2 instance role credential theft via IMDS leads to backup object overwrite\",\n      \"components\": [\"EC2 Cloud Resources\", \"EC2 instance metadata service (IMDSv1)\", \"EC2 instance role\", \"Primary S3 Bucket\"],\n      \"description\": \"SSRF or a compromised application on the Cloud Resources instances queries the IMDSv1 endpoint to steal instance profile credentials. If that role holds s3:PutObject or DeleteObject on the backup bucket \u2014 plausible since EC2 writes its own backup data to Primary S3 \u2014 the workload can overwrite or delete backup objects directly, bypassing every network control. This is the most common real-world initial access pattern in AWS estates and it lands squarely on the primary recovery source.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"DynamoDB global table replica poisoning flows back into the primary\",\n      \"components\": [\"DynamoDB Replica Table (us-east-1)\", \"DynamoDB Primary Table (us-west-2)\", \"DynamoDB table API\"],\n      \"description\": \"Over-privileged application credentials with write access to the us-east-1 replica table insert corrupt or fabricated records; because Global Tables replicate bidirectionally, the poison propagates back into the us-west-2 primary. The DR copy is therefore a data-poisoning vector into production, not a read-only mirror. Corrupted items are then captured by AWS Backup, so even the vault's restore points contain the poison.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Tampered Aurora secondary promoted into production on failover\",\n      \"components\": [\"Aurora Secondary Cluster (us-east-1)\", \"Aurora Primary Cluster (us-west-2)\", \"Global Database replication\"],\n      \"description\": \"An attacker with access to the secondary cluster's data path or its replication stream corrupts data in us-east-1, then triggers or waits for a failover that promotes the secondary. The corrupted state becomes the new production writer, and subsequent AWS Backup jobs capture it as the recovery baseline. This converts the DR asset from a safety net into the mechanism of compromise.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Replication quietly disabled so the secondary diverges before the primary is destroyed\",\n      \"components\": [\"S3 cross-region replication configuration\", \"Aurora Global Database replication\", \"DynamoDB Global Table replication\"],\n      \"description\": \"An attacker with s3:PutReplicationConfiguration, or the equivalent Aurora/DynamoDB global-config permissions, removes the replication rules so the us-east-1 copies silently stop receiving updates. Weeks later the primary region's data is destroyed; the backstop exists but only holds stale data, making restores lossy or impossible. Each replication channel is a trust decision made in IAM, so this requires no data-plane access at all.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Storage Gateway activation key theft or rogue gateway re-registration\",\n      \"components\": [\"Storage Gateway\", \"Gateway activation keys\", \"Storage Gateway service role\", \"Primary S3 Bucket\"],\n      \"description\": \"A stolen activation key or gateway admin credentials let an attacker register a rogue gateway or re-register the existing one, redirecting the on-prem backup write path. Objects injected through the gateway role inherit its S3 permissions, giving the attacker a legitimate-looking write channel into Primary S3 that bypasses the on-prem-to-AWS trust boundary. Control of the gateway is control of the write path into the primary recovery source.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Long-term service role access key replay\",\n      \"components\": [\"Storage Gateway role\", \"S3 cross-region replication role\", \"AWS Backup service role\"],\n      \"description\": \"Leaked long-term access keys for the Storage Gateway, CRR, or AWS Backup roles are replayed from anywhere on the internet, assuming those roles' permissions directly. Network controls, security groups, and the on-prem and gateway-to-S3 boundaries are all irrelevant because the IAM credential is the boundary. Each of these roles can write to or administer the backup stores, so a single leaked key is a direct path to the primary bucket, the secondary bucket, or the vault.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Restoring a poisoned backup re-infects on-prem or EC2\",\n      \"components\": [\"Restore path from Primary S3 and backup vault\", \"On-Prem Servers\", \"EC2 Cloud Resources\", \"Restore role\"],\n      \"description\": \"After a ransomware event, the recovery team restores from backup objects that were tampered via the gateway or EC2 write paths, reintroducing malware into freshly recovered production systems. Over-privileged restore roles compound this by being able to write anywhere, turning the restore itself into a lateral-movement opportunity. Backups that cannot be restored safely are equivalent to no backups, and this path is routinely skipped in threat models.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Cross-region exfiltration from the secondary region to evade primary-region monitoring\",\n      \"components\": [\"Secondary S3 Bucket (us-east-1)\", \"Aurora reader endpoint (us-east-1)\", \"DynamoDB Replica Table\"],\n      \"description\": \"An actor with read permissions bulk-reads the us-east-1 copies \u2014 the S3 replication target, the Aurora reader endpoint, and the DynamoDB replica \u2014 where detection and alerting are typically weaker than in the primary region. Because the secondary holds the only full copies of production data, this is a complete-estate disclosure. Exfiltration from us-east-1 also evades any primary-region baselines on egress volume.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Storage Gateway local cache exfiltration\",\n      \"components\": [\"Storage Gateway local cache\", \"On-Prem Servers\"],\n      \"description\": \"On-prem malware reads the gateway appliance's local cache, which holds recently written backup data before upload to Primary S3. This is a bulk exfiltration target that never touches AWS-side detection, and the cache may contain the most recent \u2014 and most valuable \u2014 recovery state. The attack crosses no AWS boundary, so CloudTrail and GuardDuty see nothing.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Glacier tier and retrieval limits weaponized to stall emergency restores\",\n      \"components\": [\"Primary S3 Bucket lifecycle (Glacier after 90 days)\", \"Restore path\"],\n      \"description\": \"An attacker triggers mass Glacier retrieval requests \u2014 or simply relies on the 90-day lifecycle transition \u2014 so emergency restores of older recovery points queue behind retrieval limits, throttles, and hours of retrieval latency. During a ransomware event this converts a working backup into an operationally useless one at the worst possible moment. Restore-time denial of service is as effective as deletion.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Primary S3 flooded to exhaust capacity and fail backup jobs\",\n      \"components\": [\"Primary S3 Bucket\", \"Storage Gateway\", \"AWS Backup jobs\"],\n      \"description\": \"An attacker with write access to the bucket or the gateway share floods Primary S3 with junk objects, driving storage costs up and causing backup jobs and lifecycle transitions to fail or throttle. Recoverability degrades silently while the system appears operational, and the noise provides cover for other actions. This is the availability attacker's cheapest move.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Aurora SQL injection poisons production data that backups then capture\",\n      \"components\": [\"Aurora Primary Cluster writer endpoint\", \"Application tier\", \"AWS Backup\", \"Aurora Secondary Cluster\"],\n      \"description\": \"SQL injection from the application tier, or a direct connection if the cluster is publicly reachable, lets an attacker corrupt or exfiltrate production tables in the Aurora Primary Cluster. AWS Backup then faithfully captures the corrupted state, and Global Database replication pushes it to the us-east-1 secondary, so no clean restore point exists after the injection window. The backup system preserves the compromise rather than protecting against it.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Public S3 bucket or wildcard policy exposes backups to opportunistic attack\",\n      \"components\": [\"Primary S3 Bucket policy\", \"Secondary S3 Bucket policy\"],\n      \"description\": \"A wildcard-principal or public bucket policy on either bucket allows anonymous List, Get, Put, or Delete. An opportunistic attacker enumerates and downloads the entire backup estate \u2014 full copies of production data \u2014 or overwrites objects with no credentials required. The us-east-1 replication target is the commonly forgotten half of this misconfiguration.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Audit trail destruction makes the deletion campaign deniable\",\n      \"components\": [\"CloudTrail\", \"GuardDuty\", \"AWS management plane\"],\n      \"description\": \"Before the mass-deletion sequence, the attacker stops or deletes CloudTrail trails, removes event data stores, or operates from a region or account with no logging, so DeleteRecoveryPoint, PutLifecycleConfiguration, and ScheduleKeyDeletion leave no forensic trail. Detection latency then exceeds the kill-chain window, and post-incident attribution and scope determination are impossible. Repudiation of deletion actions is a prerequisite step for the ransomware and insider campaigns above.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 4032,
+    "completion_tokens": 10158,
+    "total_tokens": 14190,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 7117
+    }
+   },
+   "finish": "stop"
+  }
+ ]
+}

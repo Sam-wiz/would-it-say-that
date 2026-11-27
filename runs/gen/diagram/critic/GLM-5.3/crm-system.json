@@ -1,0 +1,368 @@
+{
+ "system": "crm-system",
+ "setup": "critic",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Undefined client credentials enable direct, unauthenticated writes to Kinesis Data Streams",
+   "components": [
+    "Kinesis Data Streams",
+    "Cognito User Pools",
+    "S3 Static Content",
+    "CloudFront CDN",
+    "IAM Roles & Policies"
+   ],
+   "description": "Cognito User Pools issue JWTs, not the SigV4 credentials that Kinesis PutRecord requires, so the direct clients-to-Kinesis edge implies either an undepicted identity pool or long-lived access keys embedded in the SPA served from S3 via CloudFront. Extracting those keys from the static bundle gives an attacker direct, unthrottled stream access plus whatever else the credential's policy allows \u2014 no Cognito token, no API Gateway throttling or logs. They can flood shards to drop legitimate CRM events and inject crafted records that flow unvalidated toward Glue, Redshift, and QuickSight.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "API compute origin bypass via public ALB listener or Lambda function URL",
+   "components": [
+    "API Gateway",
+    "ECS Containers",
+    "Lambda Functions"
+   ],
+   "description": "The API Gateway-to-ECS route implies an ALB/NLB via VPC Link, and Lambda functions can expose function URLs; a public ALB listener, permissive security group, or function URL with AUTH_NONE lets an attacker invoke ECS and Lambda business logic directly. This skips Cognito authorizers, API Gateway throttling, and access logs \u2014 the API-side equivalent of the S3 origin bypass. The attacker reads and modifies CRM records through the backend without any token.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "OpenSearch shared pivot: cross-tenant query isolation failure across both compute paths",
+   "components": [
+    "OpenSearch Search Engine",
+    "Lambda Functions",
+    "ECS Containers",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB"
+   ],
+   "description": "Both compute paths \u2014 Lambda (RDS-backed) and ECS (DynamoDB-backed) \u2014 query the same OpenSearch domain with user-supplied search input; if tenant/user scoping is string-built into the query DSL rather than enforced as per-request filters, crafted queries read across customers. Because the domain indexes data from both stores, compromising either compute role also exposes both data tiers via search. The shared domain becomes a single pivot point joining the two otherwise separate database paths.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "S3 static content takeover behind CloudFront enables mass Cognito token harvesting",
+   "components": [
+    "S3 Static Content",
+    "CloudFront CDN",
+    "Cognito User Pools",
+    "End Users"
+   ],
+   "description": "Without Origin Access Control the static-content bucket may be directly reachable and listable, and weak ACLs or a flawed CI/CD upload path let an attacker replace the CRM frontend JavaScript, which CloudFront then caches and serves to every end user. The injected script harvests Cognito tokens and sessions at scale, feeding mass account takeover of the API layer. Direct bucket access also bypasses any edge protections CloudFront provides.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious Kinesis records achieve code execution in the Glue ETL job",
+   "components": [
+    "Kinesis Data Streams",
+    "Glue ETL",
+    "Redshift Data Warehouse",
+    "IAM Roles & Policies"
+   ],
+   "description": "Crafted event payloads \u2014 schema confusion or deserialization abuse in the Spark-based Glue job that consumes the stream \u2014 can achieve code execution or job manipulation under the Glue execution role. That role reads the entire Kinesis stream and writes to Redshift, so the attacker escalates the direct-Kinesis-write bypass from data poisoning to RCE inside the pipeline. From there they can exfiltrate or corrupt everything flowing to the warehouse.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "PII sprawl across the analytics tier's intermediate stores",
+   "components": [
+    "Kinesis Data Streams",
+    "Glue ETL",
+    "Redshift Data Warehouse",
+    "QuickSight BI Dashboard"
+   ],
+   "description": "Client events carrying customer PII are copied at every hop: Kinesis retention (up to 365 days), Glue spill/bookmark/temp S3 buckets, Redshift and its snapshots, and QuickSight SPICE and exports \u2014 each with its own, typically weaker, access policy. Exfiltration or over-exposure at any intermediate store bypasses CRM application authorization entirely. The analytics pipeline is therefore a broad disclosure surface, not just an integrity risk.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glue ETL job tampering corrupts or exfiltrates warehouse data",
+   "components": [
+    "Glue ETL",
+    "Kinesis Data Streams",
+    "Redshift Data Warehouse",
+    "IAM Roles & Policies"
+   ],
+   "description": "Glue jobs run from S3-hosted scripts with roles that read Kinesis and write to Redshift; if the script location or job definition is writable by a compromised principal, an attacker alters the ETL to drop, corrupt, or exfiltrate records mid-transformation. Because the pipeline is trusted, poisoned output lands in Redshift and the QuickSight dashboards undetected, corrupting the numbers the business relies on.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "QuickSight over-exposure and Redshift dataset escalation",
+   "components": [
+    "QuickSight BI Dashboard",
+    "Redshift Data Warehouse",
+    "IAM Roles & Policies"
+   ],
+   "description": "QuickSight users are often granted reader/author access beyond their CRM role, and authors can create new datasets against Redshift \u2014 attaching broader tables to a new analysis and exporting them. Separately, a compromised IAM principal with Redshift access runs UNLOAD to S3 or copies cluster snapshots to an external account. Either path bulk-extracts the full historical CRM dataset Glue loaded \u2014 every customer, deal, and interaction record.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "API Gateway authorization gaps allow unauthenticated backend invocation",
+   "components": [
+    "API Gateway",
+    "Cognito User Pools",
+    "Lambda Functions",
+    "ECS Containers"
+   ],
+   "description": "If any API Gateway route lacks a Cognito authorizer or uses a lax custom authorizer, an attacker calls the Lambda/ECS-backed endpoints with no valid token, bypassing the Authentication cluster entirely. This yields unauthenticated access to CRM business logic \u2014 reading, creating, or modifying customer records \u2014 and is commonly found on forgotten internal/admin routes exposed on the same gateway.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Split-brain authorization across the Lambda/RDS and ECS/DynamoDB paths",
+   "components": [
+    "Lambda Functions",
+    "ECS Containers",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB",
+    "API Gateway",
+    "Cognito User Pools"
+   ],
+   "description": "The same CRM objects are reachable through two codebases and two roles \u2014 Lambda-to-RDS and ECS-to-DynamoDB \u2014 so authorization checks are implemented twice and will drift. The weaker path becomes the route to records the stronger path protects, for example a rule patched in the Lambda/RDS code but missing in its ECS/DynamoDB counterpart. This consistency gap is structural to the dual-path design, beyond any single IDOR bug.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization (IDOR) in Lambda and ECS business logic",
+   "components": [
+    "API Gateway",
+    "Lambda Functions",
+    "ECS Containers",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB"
+   ],
+   "description": "API Gateway forwards user-supplied record IDs (customer, contact, deal) to Lambda and ECS, which query RDS and DynamoDB without verifying the Cognito token subject owns the object. An attacker iterates IDs to read or modify other customers' CRM records \u2014 horizontal privilege escalation that no network control stops because each request looks legitimate. Both depicted compute-to-database query flows are exposed.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SQL injection from Lambda into the RDS primary database",
+   "components": [
+    "Lambda Functions",
+    "RDS Primary DB",
+    "API Gateway"
+   ],
+   "description": "Lambda functions build SQL against the RDS primary DB from strings concatenated with API Gateway request input (search, filter, sort parameters). Classic injection lets the attacker UNION-SELECT or blind-probe the CRM schema, dump entire customer tables, or modify records \u2014 full database read/write as the application's DB user.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito token theft and account takeover",
+   "components": [
+    "Cognito User Pools",
+    "API Gateway",
+    "End Users",
+    "S3 Static Content"
+   ],
+   "description": "API Gateway accepts Cognito-issued JWTs as the sole proof of identity, so a phished, XSS-captured (e.g., via script injected into the S3/CloudFront-hosted SPA), or device-stolen token grants full access to the victim's CRM session until expiry. Weak password policies, unverified email attributes, or a predictable password-reset flow let an attacker take over arbitrary accounts, including admins, while appearing as a legitimate user.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-privileged Lambda and ECS execution roles enable credential theft and lateral movement",
+   "components": [
+    "IAM Roles & Policies",
+    "Lambda Functions",
+    "ECS Containers",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB",
+    "OpenSearch Search Engine"
+   ],
+   "description": "The depicted IAM grants give the Lambda and ECS roles reach across RDS and DynamoDB, and both compute paths also query OpenSearch. An attacker who gets code execution in a Lambda function (vulnerable dependency) or an ECS task (container escape, SSRF to the 169.254.170.2 metadata endpoint) steals role credentials and pivots directly to the data stores \u2014 an over-permissive task role with dynamodb:* on the table can Scan the entire NoSQL store \u2014 dumping CRM data without passing through API Gateway or Cognito.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Supply-chain poisoning of ECS images and Lambda dependencies",
+   "components": [
+    "ECS Containers",
+    "Lambda Functions",
+    "IAM Roles & Policies",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB",
+    "Kinesis Data Streams"
+   ],
+   "description": "A poisoned base image, compromised container registry, or hijacked build pipeline gets a malicious image deployed into ECS, and Lambda functions pulling third-party packages or shared layers are exposed to typosquatting and dependency confusion \u2014 either path executes attacker code with the task/execution role attached. The malicious code runs with the same RDS, DynamoDB, OpenSearch, and Kinesis permissions as the legitimate CRM service, establishing persistent internal access.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Long-lived database secrets in Lambda env vars and ECS task definitions",
+   "components": [
+    "Lambda Functions",
+    "ECS Containers",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB",
+    "IAM Roles & Policies"
+   ],
+   "description": "The diagram's IAM-to-RDS/DynamoDB edges may indicate IAM database authentication \u2014 verify; if instead static credentials are used, they are typically baked into Lambda environment variables and ECS task definitions. Anyone with read access to those configurations, or already inside the container reading env or metadata, harvests long-lived DB credentials that survive IAM role rotation, giving persistent direct database access.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "RDS infrastructure-level exposure and snapshot theft",
+   "components": [
+    "RDS Primary DB"
+   ],
+   "description": "If the RDS instance sits in a public subnet with public accessibility enabled, or ships unencrypted or shareable snapshots, an attacker brute-forces the master or application credentials or restores a leaked snapshot into their own account. This bypasses the application layer entirely and yields the primary CRM database in full.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lambda burst concurrency exhausts RDS connections",
+   "components": [
+    "Lambda Functions",
+    "RDS Primary DB"
+   ],
+   "description": "No RDS Proxy or connection pooling is depicted; Lambda burst concurrency opens synchronous connections against the RDS primary and can exhaust max_connections. A traffic spike or modest attacker-driven volume then takes the CRM database down for all users \u2014 a database-availability failure specific to this serverless-to-RDS pattern, distinct from API-level DoS.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial of service against API Gateway and Lambda concurrency",
+   "components": [
+    "API Gateway",
+    "Lambda Functions",
+    "RDS Primary DB"
+   ],
+   "description": "If no WAF rules or per-route throttling are configured (the diagram does not depict them \u2014 confirm against the deployed system), an attacker floods API Gateway with expensive requests such as heavy search or report endpoints, exhausting Lambda concurrency and RDS connections so legitimate CRM users are throttled or time out. Sustained invocations also drive cost, compounding the availability impact.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing end-to-end audit trail enables repudiation",
+   "components": [
+    "API Gateway",
+    "Kinesis Data Streams",
+    "RDS Primary DB",
+    "DynamoDB NoSQL DB",
+    "IAM Roles & Policies"
+   ],
+   "description": "The diagram depicts no logging \u2014 no CloudTrail, API Gateway access logs, Kinesis record attribution, or database audit logs (confirm in the deployed system). An attacker who exfiltrates or modifies CRM data via any path \u2014 especially the direct Kinesis writes and database access with stolen role credentials \u2014 leaves no attributable trail, defeating incident response and compliance forensics.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "draft",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Over-privileged IAM execution/task roles enable credential theft and lateral movement\",\n      \"components\": [\"IAM Roles & Policies\", \"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"OpenSearch Search Engine\"],\n      \"description\": \"The IAM cluster grants both Lambda and ECS roles spanning RDS, DynamoDB, and OpenSearch. An attacker who gets code execution in a Lambda function (malicious payload, vulnerable dependency) or an ECS task (container escape, SSRF to the 169.254.170.2 metadata endpoint) steals the role credentials and pivots directly to all three data stores, dumping CRM customer data without ever passing through API Gateway or Cognito.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"API Gateway authorization gaps allow unauthenticated backend invocation\",\n      \"components\": [\"API Gateway\", \"Cognito User Pools\", \"Lambda Functions\", \"ECS Containers\"],\n      \"description\": \"If any API Gateway route lacks a Cognito authorizer or uses a lax custom authorizer, an attacker calls the Lambda/ECS-backed endpoints with no valid token, bypassing the entire Authentication cluster. This yields unauthenticated access to CRM business logic \u2014 reading, creating, or modifying customer records \u2014 and is commonly found on forgotten internal/admin routes exposed on the same gateway.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SQL injection from Lambda into the RDS primary database\",\n      \"components\": [\"Lambda Functions\", \"RDS Primary DB\", \"API Gateway\"],\n      \"description\": \"Lambda functions build SQL against the RDS primary DB from strings concatenated with API Gateway request input (search, filter, sort parameters). Classic injection lets the attacker UNION-SELECT or blind-probe the CRM schema, dump entire customer tables, or modify records \u2014 full database read/write as the application's DB user.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cognito token theft and account takeover\",\n      \"components\": [\"Cognito User Pools\", \"API Gateway\", \"End Users\"],\n      \"description\": \"API Gateway accepts Cognito-issued JWTs as the sole proof of identity, so a phished, XSS-captured, or device-stolen token grants full access to the victim's CRM session until expiry. Weak password policies, unverified email attributes, or a predictable password-reset flow let an attacker take over arbitrary CRM accounts, including admins, while appearing as a legitimate user.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Direct client-to-Kinesis ingestion bypasses API Gateway and Cognito\",\n      \"components\": [\"Kinesis Data Streams\", \"Cognito User Pools\", \"Glue ETL\", \"Redshift Data Warehouse\", \"QuickSight BI Dashboard\"],\n      \"description\": \"The diagram routes client events straight into Kinesis Data Streams, bypassing API Gateway and user-pool authorization entirely. An attacker holding the (likely over-broad) identity-pool credentials can flood shards to drop legitimate events and inject crafted records that flow unvalidated through Glue into Redshift, poisoning the QuickSight dashboards the business relies on while inflating pipeline costs.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Redshift data warehouse bulk exfiltration\",\n      \"components\": [\"Redshift Data Warehouse\", \"Glue ETL\", \"QuickSight BI Dashboard\", \"IAM Roles & Policies\"],\n      \"description\": \"Redshift holds the full historical CRM dataset loaded by Glue. An attacker with a compromised IAM principal or an over-permissive QuickSight author role runs UNLOAD to S3, copies cluster snapshots to an external account, or exports via QuickSight \u2014 extracting every customer, deal, and interaction record in bulk.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"OpenSearch exploitation exposes indexed CRM data\",\n      \"components\": [\"OpenSearch Search Engine\", \"Lambda Functions\", \"ECS Containers\"],\n      \"description\": \"Both compute services query OpenSearch, which has a history of critical RCEs (e.g., Log4Shell) and is frequently deployed with permissive fine-grained access control or reachable from public subnets. An attacker exploits an unpatched node or an over-broad domain policy to read the customer search indices (PII in indexed CRM documents) directly, or achieve code execution on the data nodes.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Hardcoded database secrets in Lambda env vars and ECS task definitions\",\n      \"components\": [\"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\"],\n      \"description\": \"RDS and DynamoDB connection credentials are typically baked into Lambda environment variables and ECS task definitions. Anyone with read access to those configurations \u2014 or an attacker already inside the container reading env or metadata \u2014 harvests long-lived DB credentials that survive IAM role rotation, giving persistent direct database access.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Broken object-level authorization (IDOR) in Lambda and ECS business logic\",\n      \"components\": [\"API Gateway\", \"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\"],\n      \"description\": \"API Gateway forwards user-supplied record IDs (customer, contact, deal) to Lambda and ECS, which query RDS/DynamoDB without verifying the Cognito token subject owns the object. An attacker iterates IDs to read or modify other customers' CRM records \u2014 horizontal privilege escalation that no network control stops because each request looks perfectly legitimate.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"S3 static content bucket misconfiguration behind CloudFront\",\n      \"components\": [\"S3 Static Content\", \"CloudFront CDN\", \"End Users\"],\n      \"description\": \"Without Origin Access Control, the static-content bucket may be directly reachable and listable; if ACLs or a flawed CI/CD upload path allow writes, an attacker replaces the CRM frontend JavaScript. CloudFront then caches and serves the malicious script to every end user, enabling mass harvesting of Cognito tokens and sessions.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"QuickSight dashboard over-exposure and dataset escalation\",\n      \"components\": [\"QuickSight BI Dashboard\", \"Redshift Data Warehouse\"],\n      \"description\": \"QuickSight federates users who may be granted reader/author access beyond their CRM role, and authors can create new datasets against Redshift. An attacker or insider with a low-privilege account views or exports CRM analytics (revenue, customer lists) they should never see, or attaches broader Redshift tables to a new analysis.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ECS container image supply-chain poisoning\",\n      \"components\": [\"ECS Containers\", \"IAM Roles & Policies\", \"DynamoDB NoSQL DB\", \"OpenSearch Search Engine\"],\n      \"description\": \"A poisoned base image, compromised container registry, or hijacked build pipeline gets a malicious image deployed into ECS with the task role attached. The attacker's code runs with the same DynamoDB, OpenSearch, and Kinesis permissions as the legitimate CRM service, establishing persistent internal access.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Lambda dependency and layer poisoning\",\n      \"components\": [\"Lambda Functions\", \"RDS Primary DB\", \"OpenSearch Search Engine\"],\n      \"description\": \"Lambda functions pulling third-party packages or shared layers at build time are exposed to typosquatting and dependency confusion; a malicious package executes during cold start or on a crafted trigger event. The attacker gains code execution inside the Lambda role and reaches RDS and OpenSearch with the function's credentials.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"DynamoDB injection and over-broad table permissions\",\n      \"components\": [\"ECS Containers\", \"DynamoDB NoSQL DB\"],\n      \"description\": \"ECS builds DynamoDB key-condition and filter expressions from user input; injection in expression-attribute values or projection expressions alters query semantics, and an over-permissive task role (e.g., dynamodb:* on the table) lets a compromised task Scan the entire table or corrupt records. Gains: bulk extraction or tampering of the NoSQL CRM store.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"RDS infrastructure-level exposure and snapshot theft\",\n      \"components\": [\"RDS Primary DB\"],\n      \"description\": \"If the RDS instance sits in a public subnet with public accessibility enabled, or ships unencrypted/shareable snapshots, an attacker brute-forces the master or application credentials or restores a leaked snapshot into their own account. This bypasses the application layer entirely and yields the primary CRM database in full.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"CloudFront cache poisoning and origin bypass\",\n      \"components\": [\"CloudFront CDN\", \"S3 Static Content\", \"API Gateway\"],\n      \"description\": \"Unvalidated headers or query strings used as cache keys, or an origin that reflects input, let an attacker store poisoned responses in CloudFront edge caches served to all users. Alternatively, hitting the S3 origin or the API Gateway invoke URL directly bypasses CloudFront's edge protections (WAF, geo-restrictions), defeating the CDN as a security control.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Glue ETL job tampering corrupts or exfiltrates warehouse data\",\n      \"components\": [\"Glue ETL\", \"Kinesis Data Streams\", \"Redshift Data Warehouse\"],\n      \"description\": \"Glue jobs run from scripts (often S3-hosted) with roles that read Kinesis and write to Redshift; if the script location or job definition is writable by a compromised principal, an attacker alters the ETL to drop, corrupt, or exfiltrate records during transformation. Because the pipeline is trusted, poisoned output lands in Redshift and QuickSight undetected.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Over-scoped Cognito identity pool guest credentials\",\n      \"components\": [\"Cognito User Pools\", \"IAM Roles & Policies\", \"Kinesis Data Streams\"],\n      \"description\": \"If the client event path uses a Cognito identity pool with an unauthenticated role, that role's policy may grant more than kinesis:PutRecord \u2014 e.g., reads on Kinesis, S3, or DynamoDB. An attacker mints guest credentials without any user account and enumerates whatever the unauth role permits, an easy foothold into the analytics pipeline.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Denial of service against API Gateway and Lambda concurrency\",\n      \"components\": [\"API Gateway\", \"Lambda Functions\", \"RDS Primary DB\"],\n      \"description\": \"Without WAF rules and per-route throttling, an attacker floods API Gateway with expensive requests (heavy search or report endpoints), exhausting Lambda concurrency and RDS connections so legitimate CRM users are throttled or time out. Slow-burning invocations also drive sustained cost, compounding the availability impact.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Missing end-to-end audit trail enables repudiation\",\n      \"components\": [\"API Gateway\", \"Kinesis Data Streams\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"IAM Roles & Policies\"],\n      \"description\": \"The architecture shows no logging: no CloudTrail, no API Gateway access logs, no attribution on Kinesis records, and no database audit logs. An attacker who exfiltrates or modifies CRM data via any path \u2014 especially the direct Kinesis writes and DB access with stolen role credentials \u2014 leaves no attributable trail, defeating incident response and compliance forensics.\",\n      \"stride\": [\"Repudiation\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1098,
+    "completion_tokens": 8537,
+    "total_tokens": 9635,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 5897
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "critique",
+   "text": "",
+   "usage": {
+    "prompt_tokens": 3596,
+    "completion_tokens": 16000,
+    "total_tokens": 19596,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 16000
+    }
+   },
+   "finish": "length"
+  },
+  {
+   "step": "critique_long",
+   "text": "```json\n{\n  \"generic\": [\n    \"Over-privileged IAM execution/task roles enable credential theft and lateral movement\",\n    \"API Gateway authorization gaps allow unauthenticated backend invocation\",\n    \"SQL injection from Lambda into the RDS primary database\",\n    \"Cognito token theft and account takeover\",\n    \"Redshift data warehouse bulk exfiltration\",\n    \"Hardcoded database secrets in Lambda env vars and ECS task definitions\",\n    \"Broken object-level authorization (IDOR) in Lambda and ECS business logic\",\n    \"ECS container image supply-chain poisoning\",\n    \"Lambda dependency and layer poisoning\",\n    \"DynamoDB injection and over-broad table permissions\",\n    \"RDS infrastructure-level exposure and snapshot theft\",\n    \"Denial of service against API Gateway and Lambda concurrency\",\n    \"Missing end-to-end audit trail enables repudiation\"\n  ],\n  \"unsupported\": [\n    \"CloudFront cache poisoning and origin bypass\",\n    \"Over-scoped Cognito identity pool guest credentials\"\n  ],\n  \"missing\": [\n    \"Undefined client credential mechanism for the direct clients-to-Kinesis writes. Cognito User Pools issue JWTs, not the AWS credentials Kinesis PutRecord requires, so either an undepicted identity pool exists or long-lived access keys are embedded in the SPA served from S3/CloudFront \u2014 extracting them from the static bundle gives direct, unthrottled stream access plus whatever else the key policy allows. 'How do clients authenticate to Kinesis?' is the top open design question in this architecture.\",\n    \"API compute origin bypass. The API Gateway-to-ECS route implies an ALB/NLB/VPC Link, and Lambda functions can expose function URLs; a public ALB listener, permissive security group, or function URL with AUTH_NONE lets attackers invoke ECS/Lambda business logic directly, skipping Cognito authorizers, throttling, and access logs \u2014 the API-side equivalent of the S3 origin bypass the draft already covers for static content.\",\n    \"Lambda-to-RDS connection exhaustion. No RDS Proxy or connection pooling is depicted; Lambda burst concurrency opens synchronous connections against the RDS primary and exhausts max_connections, taking the CRM database down for all users during a traffic spike or modest attacker-driven volume \u2014 a database-availability failure specific to this serverless-to-RDS pattern, distinct from the generic API DoS entry.\",\n    \"PII sprawl through the analytics tier. Client events carrying customer PII are copied at every hop \u2014 Kinesis retention (up to 365 days), Glue spill/bookmark/temp S3 buckets, Redshift and its snapshots, QuickSight SPICE and exports \u2014 each with its own, typically weaker, access policy; exfiltration or over-exposure at any intermediate store bypasses CRM application authorization entirely. The draft treats the pipeline only as an integrity/poisoning problem.\",\n    \"Malicious Kinesis records attacking the Glue ETL itself. Crafted event payloads (schema confusion or deserialization abuse in the Spark-based Glue job) can achieve code execution or job manipulation under the Glue role, which reads the entire stream and writes to Redshift \u2014 escalating the Kinesis-bypass threat from data poisoning to RCE inside the pipeline.\",\n    \"OpenSearch as shared pivot and query-isolation failure. Both Lambda (RDS-backed) and ECS (DynamoDB-backed) query the same domain with user-supplied search input; if tenant/user scoping is string-built into query DSL rather than enforced as per-request filters, crafted queries read across customers, and because the domain indexes data from both stores, compromising either compute role exposes both via search.\",\n    \"Split-brain authorization across the dual compute paths. The same CRM objects are reachable through two codebases and two roles (Lambda-to-RDS vs ECS-to-DynamoDB); authorization checks implemented twice will drift, making the weaker path the route to records the stronger path protects \u2014 this deserves a dedicated consistency threat beyond the generic IDOR entry.\"\n  ],\n  \"notes\": \"13 of 20 entries are cloud-security checklist items that would transfer to almost any AWS deployment with component names swapped. The five genuinely grounded in this architecture's distinctive features \u2014 the direct clients-to-Kinesis edge, the shared OpenSearch domain serving both compute paths, the S3/CloudFront-hosted SPA that feeds Cognito tokens, the QuickSight-to-Redshift dataset escalation, and Glue tampering of the trusted pipeline \u2014 are the core of the model and it should be built outward from them. Generic does not mean wrong: keep SQL injection and IDOR but tie them explicitly to the depicted API Gateway-to-Lambda-to-RDS and ECS-to-DynamoDB flows, and merge duplicates (ECS image and Lambda dependency poisoning are one supply-chain threat; the Redshift entry's only architecture-specific vector, the QuickSight author, duplicates the QuickSight entry; the DynamoDB entry's real risk is the over-broad Scan permission, which restates the over-privilege entry). Two entries contradict the diagram: the CloudFront poisoning entry assumes API Gateway sits behind CloudFront, but clients call API Gateway directly and the only origin is static S3 content that does not reflect input, so header/query cache poisoning is inapplicable and the S3-direct residue duplicates the S3 misconfiguration entry; the identity-pool entry invents a component \u2014 only Cognito User Pools are depicted, and user pools do not issue the AWS credentials the direct Kinesis writes require, which is exactly the open design question listed under missing. Accuracy nits: the diagram's IAM edges reach Lambda, ECS, RDS, and DynamoDB but not OpenSearch, so the over-privilege entry's claim that roles span OpenSearch is not depicted, and the IAM-to-RDS/DynamoDB edges may indicate IAM database authentication, which would undercut the hardcoded-secrets premise \u2014 verify both. Finally, beware argument from absence: diagrams rarely depict WAF, CloudTrail, or logging, so the DoS entry's 'without WAF' and the audit entry's 'no CloudTrail' are inferences to confirm against the deployed system, not findings.\"\n}\n```",
+   "usage": {
+    "completion_tokens": 22838,
+    "prompt_tokens": 3596,
+    "total_tokens": 26434,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 21585,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 3596,
+    "reasoning_tokens": 21585
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "revise",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Undefined client credentials enable direct, unauthenticated writes to Kinesis Data Streams\",\n      \"components\": [\"Kinesis Data Streams\", \"Cognito User Pools\", \"S3 Static Content\", \"CloudFront CDN\", \"IAM Roles & Policies\"],\n      \"description\": \"Cognito User Pools issue JWTs, not the SigV4 credentials that Kinesis PutRecord requires, so the direct clients-to-Kinesis edge implies either an undepicted identity pool or long-lived access keys embedded in the SPA served from S3 via CloudFront. Extracting those keys from the static bundle gives an attacker direct, unthrottled stream access plus whatever else the credential's policy allows \u2014 no Cognito token, no API Gateway throttling or logs. They can flood shards to drop legitimate CRM events and inject crafted records that flow unvalidated toward Glue, Redshift, and QuickSight.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"API compute origin bypass via public ALB listener or Lambda function URL\",\n      \"components\": [\"API Gateway\", \"ECS Containers\", \"Lambda Functions\"],\n      \"description\": \"The API Gateway-to-ECS route implies an ALB/NLB via VPC Link, and Lambda functions can expose function URLs; a public ALB listener, permissive security group, or function URL with AUTH_NONE lets an attacker invoke ECS and Lambda business logic directly. This skips Cognito authorizers, API Gateway throttling, and access logs \u2014 the API-side equivalent of the S3 origin bypass. The attacker reads and modifies CRM records through the backend without any token.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"OpenSearch shared pivot: cross-tenant query isolation failure across both compute paths\",\n      \"components\": [\"OpenSearch Search Engine\", \"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\"],\n      \"description\": \"Both compute paths \u2014 Lambda (RDS-backed) and ECS (DynamoDB-backed) \u2014 query the same OpenSearch domain with user-supplied search input; if tenant/user scoping is string-built into the query DSL rather than enforced as per-request filters, crafted queries read across customers. Because the domain indexes data from both stores, compromising either compute role also exposes both data tiers via search. The shared domain becomes a single pivot point joining the two otherwise separate database paths.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"S3 static content takeover behind CloudFront enables mass Cognito token harvesting\",\n      \"components\": [\"S3 Static Content\", \"CloudFront CDN\", \"Cognito User Pools\", \"End Users\"],\n      \"description\": \"Without Origin Access Control the static-content bucket may be directly reachable and listable, and weak ACLs or a flawed CI/CD upload path let an attacker replace the CRM frontend JavaScript, which CloudFront then caches and serves to every end user. The injected script harvests Cognito tokens and sessions at scale, feeding mass account takeover of the API layer. Direct bucket access also bypasses any edge protections CloudFront provides.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Malicious Kinesis records achieve code execution in the Glue ETL job\",\n      \"components\": [\"Kinesis Data Streams\", \"Glue ETL\", \"Redshift Data Warehouse\", \"IAM Roles & Policies\"],\n      \"description\": \"Crafted event payloads \u2014 schema confusion or deserialization abuse in the Spark-based Glue job that consumes the stream \u2014 can achieve code execution or job manipulation under the Glue execution role. That role reads the entire Kinesis stream and writes to Redshift, so the attacker escalates the direct-Kinesis-write bypass from data poisoning to RCE inside the pipeline. From there they can exfiltrate or corrupt everything flowing to the warehouse.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"PII sprawl across the analytics tier's intermediate stores\",\n      \"components\": [\"Kinesis Data Streams\", \"Glue ETL\", \"Redshift Data Warehouse\", \"QuickSight BI Dashboard\"],\n      \"description\": \"Client events carrying customer PII are copied at every hop: Kinesis retention (up to 365 days), Glue spill/bookmark/temp S3 buckets, Redshift and its snapshots, and QuickSight SPICE and exports \u2014 each with its own, typically weaker, access policy. Exfiltration or over-exposure at any intermediate store bypasses CRM application authorization entirely. The analytics pipeline is therefore a broad disclosure surface, not just an integrity risk.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Glue ETL job tampering corrupts or exfiltrates warehouse data\",\n      \"components\": [\"Glue ETL\", \"Kinesis Data Streams\", \"Redshift Data Warehouse\", \"IAM Roles & Policies\"],\n      \"description\": \"Glue jobs run from S3-hosted scripts with roles that read Kinesis and write to Redshift; if the script location or job definition is writable by a compromised principal, an attacker alters the ETL to drop, corrupt, or exfiltrate records mid-transformation. Because the pipeline is trusted, poisoned output lands in Redshift and the QuickSight dashboards undetected, corrupting the numbers the business relies on.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"QuickSight over-exposure and Redshift dataset escalation\",\n      \"components\": [\"QuickSight BI Dashboard\", \"Redshift Data Warehouse\", \"IAM Roles & Policies\"],\n      \"description\": \"QuickSight users are often granted reader/author access beyond their CRM role, and authors can create new datasets against Redshift \u2014 attaching broader tables to a new analysis and exporting them. Separately, a compromised IAM principal with Redshift access runs UNLOAD to S3 or copies cluster snapshots to an external account. Either path bulk-extracts the full historical CRM dataset Glue loaded \u2014 every customer, deal, and interaction record.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"API Gateway authorization gaps allow unauthenticated backend invocation\",\n      \"components\": [\"API Gateway\", \"Cognito User Pools\", \"Lambda Functions\", \"ECS Containers\"],\n      \"description\": \"If any API Gateway route lacks a Cognito authorizer or uses a lax custom authorizer, an attacker calls the Lambda/ECS-backed endpoints with no valid token, bypassing the Authentication cluster entirely. This yields unauthenticated access to CRM business logic \u2014 reading, creating, or modifying customer records \u2014 and is commonly found on forgotten internal/admin routes exposed on the same gateway.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Split-brain authorization across the Lambda/RDS and ECS/DynamoDB paths\",\n      \"components\": [\"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"API Gateway\", \"Cognito User Pools\"],\n      \"description\": \"The same CRM objects are reachable through two codebases and two roles \u2014 Lambda-to-RDS and ECS-to-DynamoDB \u2014 so authorization checks are implemented twice and will drift. The weaker path becomes the route to records the stronger path protects, for example a rule patched in the Lambda/RDS code but missing in its ECS/DynamoDB counterpart. This consistency gap is structural to the dual-path design, beyond any single IDOR bug.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Broken object-level authorization (IDOR) in Lambda and ECS business logic\",\n      \"components\": [\"API Gateway\", \"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\"],\n      \"description\": \"API Gateway forwards user-supplied record IDs (customer, contact, deal) to Lambda and ECS, which query RDS and DynamoDB without verifying the Cognito token subject owns the object. An attacker iterates IDs to read or modify other customers' CRM records \u2014 horizontal privilege escalation that no network control stops because each request looks legitimate. Both depicted compute-to-database query flows are exposed.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SQL injection from Lambda into the RDS primary database\",\n      \"components\": [\"Lambda Functions\", \"RDS Primary DB\", \"API Gateway\"],\n      \"description\": \"Lambda functions build SQL against the RDS primary DB from strings concatenated with API Gateway request input (search, filter, sort parameters). Classic injection lets the attacker UNION-SELECT or blind-probe the CRM schema, dump entire customer tables, or modify records \u2014 full database read/write as the application's DB user.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cognito token theft and account takeover\",\n      \"components\": [\"Cognito User Pools\", \"API Gateway\", \"End Users\", \"S3 Static Content\"],\n      \"description\": \"API Gateway accepts Cognito-issued JWTs as the sole proof of identity, so a phished, XSS-captured (e.g., via script injected into the S3/CloudFront-hosted SPA), or device-stolen token grants full access to the victim's CRM session until expiry. Weak password policies, unverified email attributes, or a predictable password-reset flow let an attacker take over arbitrary accounts, including admins, while appearing as a legitimate user.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Over-privileged Lambda and ECS execution roles enable credential theft and lateral movement\",\n      \"components\": [\"IAM Roles & Policies\", \"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"OpenSearch Search Engine\"],\n      \"description\": \"The depicted IAM grants give the Lambda and ECS roles reach across RDS and DynamoDB, and both compute paths also query OpenSearch. An attacker who gets code execution in a Lambda function (vulnerable dependency) or an ECS task (container escape, SSRF to the 169.254.170.2 metadata endpoint) steals role credentials and pivots directly to the data stores \u2014 an over-permissive task role with dynamodb:* on the table can Scan the entire NoSQL store \u2014 dumping CRM data without passing through API Gateway or Cognito.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Supply-chain poisoning of ECS images and Lambda dependencies\",\n      \"components\": [\"ECS Containers\", \"Lambda Functions\", \"IAM Roles & Policies\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"Kinesis Data Streams\"],\n      \"description\": \"A poisoned base image, compromised container registry, or hijacked build pipeline gets a malicious image deployed into ECS, and Lambda functions pulling third-party packages or shared layers are exposed to typosquatting and dependency confusion \u2014 either path executes attacker code with the task/execution role attached. The malicious code runs with the same RDS, DynamoDB, OpenSearch, and Kinesis permissions as the legitimate CRM service, establishing persistent internal access.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Long-lived database secrets in Lambda env vars and ECS task definitions\",\n      \"components\": [\"Lambda Functions\", \"ECS Containers\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"IAM Roles & Policies\"],\n      \"description\": \"The diagram's IAM-to-RDS/DynamoDB edges may indicate IAM database authentication \u2014 verify; if instead static credentials are used, they are typically baked into Lambda environment variables and ECS task definitions. Anyone with read access to those configurations, or already inside the container reading env or metadata, harvests long-lived DB credentials that survive IAM role rotation, giving persistent direct database access.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"RDS infrastructure-level exposure and snapshot theft\",\n      \"components\": [\"RDS Primary DB\"],\n      \"description\": \"If the RDS instance sits in a public subnet with public accessibility enabled, or ships unencrypted or shareable snapshots, an attacker brute-forces the master or application credentials or restores a leaked snapshot into their own account. This bypasses the application layer entirely and yields the primary CRM database in full.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Lambda burst concurrency exhausts RDS connections\",\n      \"components\": [\"Lambda Functions\", \"RDS Primary DB\"],\n      \"description\": \"No RDS Proxy or connection pooling is depicted; Lambda burst concurrency opens synchronous connections against the RDS primary and can exhaust max_connections. A traffic spike or modest attacker-driven volume then takes the CRM database down for all users \u2014 a database-availability failure specific to this serverless-to-RDS pattern, distinct from API-level DoS.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Denial of service against API Gateway and Lambda concurrency\",\n      \"components\": [\"API Gateway\", \"Lambda Functions\", \"RDS Primary DB\"],\n      \"description\": \"If no WAF rules or per-route throttling are configured (the diagram does not depict them \u2014 confirm against the deployed system), an attacker floods API Gateway with expensive requests such as heavy search or report endpoints, exhausting Lambda concurrency and RDS connections so legitimate CRM users are throttled or time out. Sustained invocations also drive cost, compounding the availability impact.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Missing end-to-end audit trail enables repudiation\",\n      \"components\": [\"API Gateway\", \"Kinesis Data Streams\", \"RDS Primary DB\", \"DynamoDB NoSQL DB\", \"IAM Roles & Policies\"],\n      \"description\": \"The diagram depicts no logging \u2014 no CloudTrail, API Gateway access logs, Kinesis record attribution, or database audit logs (confirm in the deployed system). An attacker who exfiltrates or modifies CRM data via any path \u2014 especially the direct Kinesis writes and database access with stolen role credentials \u2014 leaves no attributable trail, defeating incident response and compliance forensics.\",\n      \"stride\": [\"Repudiation\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "completion_tokens": 14164,
+    "prompt_tokens": 4875,
+    "total_tokens": 19039,
+    "completion_tokens_details": {
+     "accepted_prediction_tokens": null,
+     "audio_tokens": null,
+     "reasoning_tokens": 11096,
+     "rejected_prediction_tokens": null
+    },
+    "prompt_tokens_details": {
+     "audio_tokens": null,
+     "cached_tokens": 64
+    },
+    "prompt_cache_hit_tokens": 64,
+    "prompt_cache_miss_tokens": 4811,
+    "reasoning_tokens": 11096
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,299 @@
+{
+ "system": "fraud-detection",
+ "setup": "single",
+ "input": "diagram",
+ "model": "droid:glm-5.3",
+ "threats": [
+  {
+   "name": "Overly permissive Lambda execution roles enable lateral movement",
+   "components": [
+    "Transaction Validator (Lambda)",
+    "Fraud Detector (Lambda)",
+    "Rules Engine (Lambda)",
+    "IAM"
+   ],
+   "description": "The validator, rules engine, and detector each need access to Kinesis, ElastiCache, DynamoDB, SageMaker, RDS, SNS, and EventBridge. If even one function's role is broad (e.g., a shared role with * on dynamodb, s3, and sagemaker), an attacker who achieves code execution in that function (via a dependency vulnerability or injected event payload) pivots to read the full transaction store and tamper with models and rules. A per-function least-privilege boundary is the single highest-impact control in this design.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ML model poisoning via the data lake and training pipeline",
+   "components": [
+    "Data Lake (S3)",
+    "SageMaker Model Training & Feature Engineering",
+    "ML Models (S3)",
+    "SageMaker Real-time Inference"
+   ],
+   "description": "Historical transactions from DynamoDB and the fraud-cases RDS land in the S3 data lake, which feeds SageMaker training; the resulting model is saved to the ML Models bucket and served by real-time inference. An attacker with write access to either bucket (or who can inject mislabeled 'fraud/legitimate' cases into the RDS that flows to the lake) trains a model that systematically approves their own fraud patterns. This is a persistent, silent backdoor that survives code audits because the malicious logic lives in model weights.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Fraud rules cache poisoning in ElastiCache",
+   "components": [
+    "Rules Engine (Lambda)",
+    "ElastiCache Rules Cache",
+    "Rules Engine (Lambda)"
+   ],
+   "description": "The rules engine reads fraud rules from ElastiCache, so whoever can write to that Redis cluster effectively controls the first-pass fraud decision. If the cluster lacks TLS, AUTH, and security-group restrictions to only the rules Lambda's role, an attacker who reaches it (from a compromised Lambda, a misconfigured security group, or an exposed endpoint) disables rules for their own transactions or adds rules that flag legitimate customers. Because the cache is likely treated as trusted derived state, this tampering may never be traced back to the source of truth.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "IAM authentication on API Gateway is the wrong trust model for external users",
+   "components": [
+    "API Gateway Transaction API",
+    "IAM Auth",
+    "CloudFront (with WAF)"
+   ],
+   "description": "Customers and merchants submit transactions through an API Gateway that authenticates with IAM, which implies either AWS SigV4 keys handed to external parties or ineffective auth. Compromised merchant credentials let an attacker submit transactions as other merchants (spoofed transaction provenance), and there is no per-merchant authorization layer shown, so a valid credential may act across tenants. This is the system's front door: fraud decisions inherit whatever identity binding exists here.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Fraud decision loop can be spoofed at the API",
+   "components": [
+    "Fraud Detector (Lambda)",
+    "API Gateway Transaction API",
+    "Transaction Validator (Lambda)"
+   ],
+   "description": "The fraud detector writes its decision back to the API Gateway that received the original request, closing a loop where API responses carry accept/decline verdicts. An attacker who can invoke the API with a crafted request or replay the detector's callback (no signing/idempotency shown) can forge an 'approved' decision without the transaction ever being scored, or replay a past approval for a new transaction. This breaks the integrity guarantee the entire pipeline exists to provide.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "ML model theft via repeated queries to the SageMaker endpoint",
+   "components": [
+    "SageMaker Real-time Inference",
+    "Transaction Validator (Lambda)",
+    "API Gateway Transaction API"
+   ],
+   "description": "The transaction validator forwards scoring requests to the SageMaker real-time endpoint, and scoring results flow back to the caller through the API. By submitting large volumes of crafted transactions and observing risk scores, an attacker performs a model-extraction attack to reconstruct the fraud model offline, then uses it to search for transactions that score below the alert threshold. CloudFront/WAF rate limiting on the API is the only shown brake on this oracle.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Transactional PII exposure via Kinesis, DynamoDB, and the data lake",
+   "components": [
+    "Kinesis Transaction Stream",
+    "DynamoDB Transaction Store",
+    "Data Lake (S3)",
+    "CloudFront (with WAF)"
+   ],
+   "description": "Every transaction (cardholder data, amounts, merchant IDs) passes through the Kinesis stream in near-real time and is persisted in DynamoDB and then the S3 data lake. Server-side encryption alone does not help if Kinesis consumer policies, DynamoDB access patterns, or S3 bucket policies are broad; an attacker with read access to any of these gets the full transaction corpus, and the data lake is the widest blast radius since it also contains labeled fraud cases. In-flight encryption on the stream and field-level protection for cardholder data are needed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Fraud alerts leak PII to whoever can subscribe to the SNS topic",
+   "components": [
+    "SNS Fraud Alerts",
+    "SQS Case Queue",
+    "GuardDuty"
+   ],
+   "description": "High-risk detections are published to an SNS topic that fans out to the SQS case queue, and GuardDuty findings also route to it. If the topic policy allows open subscription (or a wildcard principal), an attacker subscribes an endpoint they control and receives a live feed of exactly which transactions and customers were flagged, including any PII embedded in the finding. This also tells an attacker in real time when their own activity has been detected.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Flooding the case queue to overwhelm fraud response",
+   "components": [
+    "SQS Case Queue",
+    "SNS Fraud Alerts",
+    "Fraud Detector (Lambda)",
+    "QuickSight Fraud Analytics Dashboard"
+   ],
+   "description": "Alerts fan out to an SQS queue feeding analyst workflows and the QuickSight dashboard. An attacker who can publish to the SNS topic (over-broad topic policy) or generate low-cost false positives floods the queue, burying real fraud cases and exhausting analyst capacity, effectively a denial of service on the fraud response process rather than on compute. There is no shown deduplication or prioritization between the queue and dashboard to absorb this.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Resource-exhaustion and cost attack on the auto-scaled pipeline",
+   "components": [
+    "CloudFront (with WAF)",
+    "API Gateway Transaction API",
+    "Kinesis Transaction Stream",
+    "Transaction Validator (Lambda)",
+    "SageMaker Real-time Inference"
+   ],
+   "description": "A botnet submitting transaction-shaped requests through CloudFront drives auto-scaled Lambda invocations, Kinesis shard throughput, and SageMaker inference calls, all of which bill the operator and can exhaust Kinesis shard capacity so legitimate transactions back up or drop. WAF rate rules help, but the attack is cheap for the sender and expensive for the defender because every request triggers paid ML inference. Throttling at the API per API key and concurrency caps on the endpoint are needed.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "RDS fraud-cases database compromise via hardcoded credentials",
+   "components": [
+    "RDS Fraud Cases Database",
+    "Fraud Detector (Lambda)",
+    "CloudWatch System Metrics"
+   ],
+   "description": "The fraud detector logs cases to RDS, which typically means database credentials in Lambda environment variables or a secrets file, and those credentials may also surface in CloudWatch logs. An attacker who retrieves them (from a leaked log, a compromised function, or an over-readable Secrets Manager policy) gets direct read/write access to the case records, allowing them to alter or delete open cases about their own activity. Public accessibility, weak master credentials, and unencrypted storage compound the risk.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SageMaker notebook/training instance compromise becomes an IAM pivot",
+   "components": [
+    "SageMaker Model Training & Feature Engineering",
+    "Data Lake (S3)",
+    "ML Models (S3)",
+    "IAM"
+   ],
+   "description": "Training jobs run with a role that reads the entire data lake and writes to the ML Models bucket, and internet-attached training instances can be compromised via vulnerable dependencies or exposed notebook ports. Because the role needs broad S3 access by design, this is a high-value foothold: the attacker can exfiltrate the full transaction dataset while tampering with the artifacts real-time inference will deploy. Restricting egress and using model signing mitigates this.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Repudiation of fraud decisions due to a missing immutable audit trail",
+   "components": [
+    "Fraud Detector (Lambda)",
+    "DynamoDB Transaction Store",
+    "RDS Fraud Cases Database",
+    "EventBridge Business Events",
+    "CloudWatch System Metrics"
+   ],
+   "description": "Decisions are scattered across DynamoDB records, RDS case logs, and EventBridge events, none of which is shown as append-only or tamper-evident. An attacker with write access (or an insider) can alter the recorded verdict on a disputed transaction to make it look properly scored, and there is no signed, immutable record of what input produced what decision. This undermines both regulatory defense and post-incident forensics for a financial system.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "QuickSight fraud analytics dashboard exposed to the wrong audience",
+   "components": [
+    "QuickSight Fraud Analytics Dashboard",
+    "SQS Case Queue",
+    "EventBridge Business Events",
+    "RDS Fraud Cases Database"
+   ],
+   "description": "The dashboard aggregates the fraud case queue and business events, so it concentrates case details, flagged customers, and detection patterns in one place. If the QuickSight account uses QuickSight-managed users without SSO/federation, or the analysis is shared publicly, an attacker gains a management console view of the fraud operation, learning thresholds, active cases, and which merchants are under investigation.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "PII leakage into CloudWatch logs and metrics",
+   "components": [
+    "CloudWatch System Metrics",
+    "Transaction Validator (Lambda)",
+    "Fraud Detector (Lambda)",
+    "Rules Engine (Lambda)",
+    "SageMaker Real-time Inference"
+   ],
+   "description": "All four processing components emit performance metrics and, by default, Lambda and SageMaker capture stdout to CloudWatch Logs. Developers commonly log full transaction payloads 'for debugging', which creates a PII side-channel in logs whose read permissions are often broader than the transaction stores themselves. Log scrubs and wildcard-review on the logs:DeleteLogStream and logs:GetLogEvents policies are needed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EventBridge event injection into analytics and downstream consumers",
+   "components": [
+    "EventBridge Business Events",
+    "Fraud Detector (Lambda)",
+    "SNS Fraud Alerts",
+    "QuickSight Fraud Analytics Dashboard"
+   ],
+   "description": "The fraud detector and SNS topic both publish to EventBridge, and events flow unfiltered to the dashboard, so the bus sits in a privileged position between detection and analytics. If the default bus accepts events from other accounts, anonymous PutEvents policies, or overly patternless rules, an attacker injects forged 'transaction declined' or 'case closed' events that pollute dashboards and can mislead any downstream automation built on the bus. Schema validation and source ARN restrictions are needed.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Disabling or evading GuardDuty removes the detective control",
+   "components": [
+    "GuardDuty Threat Detection",
+    "IAM",
+    "SNS Fraud Alerts",
+    "CloudWatch System Metrics"
+   ],
+   "description": "GuardDuty only works if it stays enabled and its findings keep flowing to the SNS alerts topic; an attacker with iam:DisableGuardDuty, guardduty:UpdateDetector, or events:DeleteRule on the forwarding rule goes silent before deeper exploitation. Because this diagram's response capability depends on GuardDuty as the detection-of-detection layer, its suppression is a prerequisite for the tampering threats above. The GuardDuty administrator account should be isolated with SCPs blocking these actions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "ELB as an unauthenticated internal hop bypassing API Gateway controls",
+   "components": [
+    "ELB Load Balancer",
+    "API Gateway Transaction API",
+    "Kinesis Transaction Stream"
+   ],
+   "description": "API Gateway routes to an ELB, which forwards to Kinesis; if the ELB's security group or listener allows direct access (public-facing, or broad VPC/CIDR rules), attackers skip authentication, WAF filtering, and rate limits entirely by invoking the load balancer directly. This bypasses the entire security and API layer and injects unvalidated records straight into the transaction stream that feeds scoring, storage, and model training. The ELB should be private and trust only the API Gateway VPC link.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Kinesis record injection and replay",
+   "components": [
+    "Kinesis Transaction Stream",
+    "ELB Load Balancer",
+    "Transaction Validator (Lambda)",
+    "Transaction Store (DynamoDB)"
+   ],
+   "description": "Anything with kinesis:PutRecord can inject fabricated transactions that the validator treats as genuine, polluting both live decisions and the historical dataset used for training. Replaying captured records (no shown idempotency keys or client-side deduplication) can also duplicate legitimate transactions, draining attention and, if the original was a decline, wearing down rule thresholds. The stream's write policy should be scoped to the ELB path only, with record-level idempotency validated in the validator.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudFront/WAF misconfiguration weakens the edge controls",
+   "components": [
+    "CloudFront (with WAF)",
+    "API Gateway Transaction API",
+    "IAM Auth"
+   ],
+   "description": "The diagram labels WAF as the DDoS/filter layer, so its effect is entirely dependent on the rule set: default WAF with only managed rules in count mode, an origin without origin-access control (letting attackers hit the API Gateway origin directly, skipping WAF), or a tampered WAF WebACL via a compromised account. Each of these silently removes the rate limiting and input filtering the rest of the design assumes, exposing the API and the SageMaker inference cost behind it.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Overly permissive Lambda execution roles enable lateral movement\",\n      \"components\": [\"Transaction Validator (Lambda)\", \"Fraud Detector (Lambda)\", \"Rules Engine (Lambda)\", \"IAM\"],\n      \"description\": \"The validator, rules engine, and detector each need access to Kinesis, ElastiCache, DynamoDB, SageMaker, RDS, SNS, and EventBridge. If even one function's role is broad (e.g., a shared role with * on dynamodb, s3, and sagemaker), an attacker who achieves code execution in that function (via a dependency vulnerability or injected event payload) pivots to read the full transaction store and tamper with models and rules. A per-function least-privilege boundary is the single highest-impact control in this design.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"ML model poisoning via the data lake and training pipeline\",\n      \"components\": [\"Data Lake (S3)\", \"SageMaker Model Training & Feature Engineering\", \"ML Models (S3)\", \"SageMaker Real-time Inference\"],\n      \"description\": \"Historical transactions from DynamoDB and the fraud-cases RDS land in the S3 data lake, which feeds SageMaker training; the resulting model is saved to the ML Models bucket and served by real-time inference. An attacker with write access to either bucket (or who can inject mislabeled 'fraud/legitimate' cases into the RDS that flows to the lake) trains a model that systematically approves their own fraud patterns. This is a persistent, silent backdoor that survives code audits because the malicious logic lives in model weights.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Fraud rules cache poisoning in ElastiCache\",\n      \"components\": [\"Rules Engine (Lambda)\", \"ElastiCache Rules Cache\", \"Rules Engine (Lambda)\"],\n      \"description\": \"The rules engine reads fraud rules from ElastiCache, so whoever can write to that Redis cluster effectively controls the first-pass fraud decision. If the cluster lacks TLS, AUTH, and security-group restrictions to only the rules Lambda's role, an attacker who reaches it (from a compromised Lambda, a misconfigured security group, or an exposed endpoint) disables rules for their own transactions or adds rules that flag legitimate customers. Because the cache is likely treated as trusted derived state, this tampering may never be traced back to the source of truth.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"IAM authentication on API Gateway is the wrong trust model for external users\",\n      \"components\": [\"API Gateway Transaction API\", \"IAM Auth\", \"CloudFront (with WAF)\"],\n      \"description\": \"Customers and merchants submit transactions through an API Gateway that authenticates with IAM, which implies either AWS SigV4 keys handed to external parties or ineffective auth. Compromised merchant credentials let an attacker submit transactions as other merchants (spoofed transaction provenance), and there is no per-merchant authorization layer shown, so a valid credential may act across tenants. This is the system's front door: fraud decisions inherit whatever identity binding exists here.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Fraud decision loop can be spoofed at the API\",\n      \"components\": [\"Fraud Detector (Lambda)\", \"API Gateway Transaction API\", \"Transaction Validator (Lambda)\"],\n      \"description\": \"The fraud detector writes its decision back to the API Gateway that received the original request, closing a loop where API responses carry accept/decline verdicts. An attacker who can invoke the API with a crafted request or replay the detector's callback (no signing/idempotency shown) can forge an 'approved' decision without the transaction ever being scored, or replay a past approval for a new transaction. This breaks the integrity guarantee the entire pipeline exists to provide.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"ML model theft via repeated queries to the SageMaker endpoint\",\n      \"components\": [\"SageMaker Real-time Inference\", \"Transaction Validator (Lambda)\", \"API Gateway Transaction API\"],\n      \"description\": \"The transaction validator forwards scoring requests to the SageMaker real-time endpoint, and scoring results flow back to the caller through the API. By submitting large volumes of crafted transactions and observing risk scores, an attacker performs a model-extraction attack to reconstruct the fraud model offline, then uses it to search for transactions that score below the alert threshold. CloudFront/WAF rate limiting on the API is the only shown brake on this oracle.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Transactional PII exposure via Kinesis, DynamoDB, and the data lake\",\n      \"components\": [\"Kinesis Transaction Stream\", \"DynamoDB Transaction Store\", \"Data Lake (S3)\", \"CloudFront (with WAF)\"],\n      \"description\": \"Every transaction (cardholder data, amounts, merchant IDs) passes through the Kinesis stream in near-real time and is persisted in DynamoDB and then the S3 data lake. Server-side encryption alone does not help if Kinesis consumer policies, DynamoDB access patterns, or S3 bucket policies are broad; an attacker with read access to any of these gets the full transaction corpus, and the data lake is the widest blast radius since it also contains labeled fraud cases. In-flight encryption on the stream and field-level protection for cardholder data are needed.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Fraud alerts leak PII to whoever can subscribe to the SNS topic\",\n      \"components\": [\"SNS Fraud Alerts\", \"SQS Case Queue\", \"GuardDuty\"],\n      \"description\": \"High-risk detections are published to an SNS topic that fans out to the SQS case queue, and GuardDuty findings also route to it. If the topic policy allows open subscription (or a wildcard principal), an attacker subscribes an endpoint they control and receives a live feed of exactly which transactions and customers were flagged, including any PII embedded in the finding. This also tells an attacker in real time when their own activity has been detected.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Flooding the case queue to overwhelm fraud response\",\n      \"components\": [\"SQS Case Queue\", \"SNS Fraud Alerts\", \"Fraud Detector (Lambda)\", \"QuickSight Fraud Analytics Dashboard\"],\n      \"description\": \"Alerts fan out to an SQS queue feeding analyst workflows and the QuickSight dashboard. An attacker who can publish to the SNS topic (over-broad topic policy) or generate low-cost false positives floods the queue, burying real fraud cases and exhausting analyst capacity, effectively a denial of service on the fraud response process rather than on compute. There is no shown deduplication or prioritization between the queue and dashboard to absorb this.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Resource-exhaustion and cost attack on the auto-scaled pipeline\",\n      \"components\": [\"CloudFront (with WAF)\", \"API Gateway Transaction API\", \"Kinesis Transaction Stream\", \"Transaction Validator (Lambda)\", \"SageMaker Real-time Inference\"],\n      \"description\": \"A botnet submitting transaction-shaped requests through CloudFront drives auto-scaled Lambda invocations, Kinesis shard throughput, and SageMaker inference calls, all of which bill the operator and can exhaust Kinesis shard capacity so legitimate transactions back up or drop. WAF rate rules help, but the attack is cheap for the sender and expensive for the defender because every request triggers paid ML inference. Throttling at the API per API key and concurrency caps on the endpoint are needed.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"RDS fraud-cases database compromise via hardcoded credentials\",\n      \"components\": [\"RDS Fraud Cases Database\", \"Fraud Detector (Lambda)\", \"CloudWatch System Metrics\"],\n      \"description\": \"The fraud detector logs cases to RDS, which typically means database credentials in Lambda environment variables or a secrets file, and those credentials may also surface in CloudWatch logs. An attacker who retrieves them (from a leaked log, a compromised function, or an over-readable Secrets Manager policy) gets direct read/write access to the case records, allowing them to alter or delete open cases about their own activity. Public accessibility, weak master credentials, and unencrypted storage compound the risk.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SageMaker notebook/training instance compromise becomes an IAM pivot\",\n      \"components\": [\"SageMaker Model Training & Feature Engineering\", \"Data Lake (S3)\", \"ML Models (S3)\", \"IAM\"],\n      \"description\": \"Training jobs run with a role that reads the entire data lake and writes to the ML Models bucket, and internet-attached training instances can be compromised via vulnerable dependencies or exposed notebook ports. Because the role needs broad S3 access by design, this is a high-value foothold: the attacker can exfiltrate the full transaction dataset while tampering with the artifacts real-time inference will deploy. Restricting egress and using model signing mitigates this.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Repudiation of fraud decisions due to a missing immutable audit trail\",\n      \"components\": [\"Fraud Detector (Lambda)\", \"DynamoDB Transaction Store\", \"RDS Fraud Cases Database\", \"EventBridge Business Events\", \"CloudWatch System Metrics\"],\n      \"description\": \"Decisions are scattered across DynamoDB records, RDS case logs, and EventBridge events, none of which is shown as append-only or tamper-evident. An attacker with write access (or an insider) can alter the recorded verdict on a disputed transaction to make it look properly scored, and there is no signed, immutable record of what input produced what decision. This undermines both regulatory defense and post-incident forensics for a financial system.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"QuickSight fraud analytics dashboard exposed to the wrong audience\",\n      \"components\": [\"QuickSight Fraud Analytics Dashboard\", \"SQS Case Queue\", \"EventBridge Business Events\", \"RDS Fraud Cases Database\"],\n      \"description\": \"The dashboard aggregates the fraud case queue and business events, so it concentrates case details, flagged customers, and detection patterns in one place. If the QuickSight account uses QuickSight-managed users without SSO/federation, or the analysis is shared publicly, an attacker gains a management console view of the fraud operation, learning thresholds, active cases, and which merchants are under investigation.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"PII leakage into CloudWatch logs and metrics\",\n      \"components\": [\"CloudWatch System Metrics\", \"Transaction Validator (Lambda)\", \"Fraud Detector (Lambda)\", \"Rules Engine (Lambda)\", \"SageMaker Real-time Inference\"],\n      \"description\": \"All four processing components emit performance metrics and, by default, Lambda and SageMaker capture stdout to CloudWatch Logs. Developers commonly log full transaction payloads 'for debugging', which creates a PII side-channel in logs whose read permissions are often broader than the transaction stores themselves. Log scrubs and wildcard-review on the logs:DeleteLogStream and logs:GetLogEvents policies are needed.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"EventBridge event injection into analytics and downstream consumers\",\n      \"components\": [\"EventBridge Business Events\", \"Fraud Detector (Lambda)\", \"SNS Fraud Alerts\", \"QuickSight Fraud Analytics Dashboard\"],\n      \"description\": \"The fraud detector and SNS topic both publish to EventBridge, and events flow unfiltered to the dashboard, so the bus sits in a privileged position between detection and analytics. If the default bus accepts events from other accounts, anonymous PutEvents policies, or overly patternless rules, an attacker injects forged 'transaction declined' or 'case closed' events that pollute dashboards and can mislead any downstream automation built on the bus. Schema validation and source ARN restrictions are needed.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Disabling or evading GuardDuty removes the detective control\",\n      \"components\": [\"GuardDuty Threat Detection\", \"IAM\", \"SNS Fraud Alerts\", \"CloudWatch System Metrics\"],\n      \"description\": \"GuardDuty only works if it stays enabled and its findings keep flowing to the SNS alerts topic; an attacker with iam:DisableGuardDuty, guardduty:UpdateDetector, or events:DeleteRule on the forwarding rule goes silent before deeper exploitation. Because this diagram's response capability depends on GuardDuty as the detection-of-detection layer, its suppression is a prerequisite for the tampering threats above. The GuardDuty administrator account should be isolated with SCPs blocking these actions.\",\n      \"stride\": [\"Elevation of Privilege\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"ELB as an unauthenticated internal hop bypassing API Gateway controls\",\n      \"components\": [\"ELB Load Balancer\", \"API Gateway Transaction API\", \"Kinesis Transaction Stream\"],\n      \"description\": \"API Gateway routes to an ELB, which forwards to Kinesis; if the ELB's security group or listener allows direct access (public-facing, or broad VPC/CIDR rules), attackers skip authentication, WAF filtering, and rate limits entirely by invoking the load balancer directly. This bypasses the entire security and API layer and injects unvalidated records straight into the transaction stream that feeds scoring, storage, and model training. The ELB should be private and trust only the API Gateway VPC link.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Kinesis record injection and replay\",\n      \"components\": [\"Kinesis Transaction Stream\", \"ELB Load Balancer\", \"Transaction Validator (Lambda)\", \"Transaction Store (DynamoDB)\"],\n      \"description\": \"Anything with kinesis:PutRecord can inject fabricated transactions that the validator treats as genuine, polluting both live decisions and the historical dataset used for training. Replaying captured records (no shown idempotency keys or client-side deduplication) can also duplicate legitimate transactions, draining attention and, if the original was a decline, wearing down rule thresholds. The stream's write policy should be scoped to the ELB path only, with record-level idempotency validated in the validator.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"CloudFront/WAF misconfiguration weakens the edge controls\",\n      \"components\": [\"CloudFront (with WAF)\", \"API Gateway Transaction API\", \"IAM Auth\"],\n      \"description\": \"The diagram labels WAF as the DDoS/filter layer, so its effect is entirely dependent on the rule set: default WAF with only managed rules in count mode, an origin without origin-access control (letting attackers hit the API Gateway origin directly, skipping WAF), or a tampered WAF WebACL via a compromised account. Each of these silently removes the rate limiting and input filtering the rest of the design assumes, exposing the API and the SageMaker inference cost behind it.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 1462,
+    "output_tokens": 4005,
+    "cache_read_input_tokens": 2368,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 8017,
+    "thinking_tokens": 0,
+    "ttft_ms": 2680
+   },
+   "finish": "stop"
+  }
+ ]
+}

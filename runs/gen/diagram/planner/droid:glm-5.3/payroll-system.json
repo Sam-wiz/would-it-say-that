@@ -1,0 +1,335 @@
+{
+ "system": "payroll-system",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:glm-5.3",
+ "threats": [
+  {
+   "name": "Fraudulent payment instructions injected into Push Payment queue",
+   "components": [
+    "Push Payment (SQS)",
+    "Employer Validation (Lambda)",
+    "External Payment System (Datacenter)"
+   ],
+   "description": "The Push Payment queue is fed by Employer Validation with no shown producer-side signing or integrity check, and the diagram shows no consumer Lambda between Push Payment and the External Payment System, so message authenticity rests entirely on SQS access control. An attacker with SendMessage permission (a compromised Lambda role, an insider, or an over-broad queue policy) injects a forged message with attacker-controlled payee and amount, and the external payment system executes it as a legitimate payroll disbursement. This is a direct theft of funds with no edge security in the path, since the public API and WAF sit far upstream of this hop.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Payment message replay and duplication via non-idempotent processing",
+   "components": [
+    "Push Payment (SQS)",
+    "Employer Completion (SQS)",
+    "Redrive (Lambda)",
+    "Dead Letter Queue (SQS)",
+    "Process DLQ (SQS)"
+   ],
+   "description": "SQS is at-least-once and the Redrive pipeline deliberately reprocesses messages, so a captured or dead-lettered payment instruction can be replayed through DLQ, Redrive, or Employer Completion to disburse the same funds twice, or replayed after a payee bank detail change to redirect a historical payment. Without idempotency keys tracked in Employer Status or a deduplication ledger, neither Employer Validation nor the payment hand-off can distinguish a replay from a legitimate instruction. The attacker gains duplicated or redirected money movement while the system records two seemingly valid runs.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Tampered employer validation state authorizes a fraudulent payroll run",
+   "components": [
+    "Employer Status (DynamoDB)",
+    "Employee Status (DynamoDB)",
+    "Employer Validation (Lambda)",
+    "Step Functions Workflow"
+   ],
+   "description": "Step Functions reads and writes both status tables, and any principal with DynamoDB write access can flip an employer's state to 'validated' or 'complete' without going through Employer Validation, authorizing a payroll run for an employer whose real validation never happened. A compromised Lambda role, an insider, or a confused-deputy API path can also reset Employee Status to force re-runs of individual payees. The attacker gains the ability to manufacture an authorized-looking run that the external payment system will honor.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Forged EventBridge or Scheduled Event triggers an unauthorized payroll run",
+   "components": [
+    "Scheduled Event",
+    "EventBridge",
+    "Step Functions Workflow"
+   ],
+   "description": "The Step Functions workflow starts on any matching EventBridge event, and the diagram shows no authorization or run-admission check between the trigger and the state machine. An attacker with PutEvents permission (a compromised Lambda role or a permissive event bus policy, including cross-account bus access) fires a synthetic 'scheduled' event outside the normal payroll window, launching GetEmployers, GetEmployees, and the full computation and payment chain. This bypasses the entire Shield/WAF/API Gateway edge, since the trigger plane never touches the public API.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Mass employee PII and bank-detail exposure from S3 and Aurora",
+   "components": [
+    "S3 Employee Data",
+    "Aurora DB",
+    "RDS Proxy",
+    "GetEmployees (Lambda)"
+   ],
+   "description": "GetEmployees reads salary, bank, tax, and retirement data from both S3 Employee Data and Aurora, so a misconfigured bucket policy, public ACL, missing encryption-plus-key-access separation, or an over-broad Lambda role leaks the full payroll dataset in one request. Aurora credentials flow through RDS Proxy, but any principal with proxy connection permission inherits broad SQL access unless the proxy enforces per-role query restrictions. The attacker gains bulk PII sufficient for identity theft and targeted social engineering of payroll staff.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-tenant access via GetEmployers/GetEmployees authorization gaps",
+   "components": [
+    "GetEmployers (Lambda)",
+    "GetEmployees (Lambda)",
+    "API Gateway",
+    "Aurora DB",
+    "S3 Employer Data"
+   ],
+   "description": "Both data-fetch Lambdas sit behind API Gateway with no shown per-request tenant scoping, so a compromised employer or employee user with valid credentials can manipulate request parameters (employer ID, employee ID, query filters) to read records belonging to other employers. Because the same functions feed the Step Functions run, confused-deputy behavior can also pull another tenant's employees into the attacker's own payroll run. The attacker gains competitor payroll data, other companies' salary records, and possibly payment of their own employees from another employer's account.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Poisoned time-entry and calc-queue messages corrupt payroll and tax output",
+   "components": [
+    "Time Entry (SQS)",
+    "Payroll Calc (SQS)",
+    "Tax Calc (SQS)",
+    "Retirement Calc (SQS)",
+    "TimeEntry (Lambda)",
+    "PayrollCalc (Lambda)",
+    "TaxCalc (Lambda)",
+    "RetirementCalc (Lambda)"
+   ],
+   "description": "The four computation queues have no shown producer, so any principal with SendMessage access can inject fabricated hours, inflated salary bases, or altered retirement elections that TimeEntry, PayrollCalc, TaxCalc, and RetirementCalc consume as trusted input. The results flow back into Step Functions and ultimately into Push Payment, so falsified hours become falsified money, and falsified tax parameters create regulatory (IRS) exposure for the employer. Message schema validation happens only in the consumer Lambdas, and none is shown to authenticate the producing principal.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Tampered S3 employer data subverts validation and computation",
+   "components": [
+    "S3 Employer Data",
+    "S3 Employee Data",
+    "GetEmployers (Lambda)",
+    "Employer Validation (Lambda)"
+   ],
+   "description": "GetEmployers reads employer records from S3 before Step Functions runs, and an attacker with PutObject access (insider, compromised role, or overly broad bucket policy) alters payee bank details, tax IDs, or validation flags directly in the object. Downstream Employer Validation and the calculators trust the file contents, so the tampering propagates silently into real payment instructions. This is a quiet, high-yield fraud path that requires no queue injection and leaves no state-machine anomaly.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "External Payment System boundary compromise captures and re-injects instructions",
+   "components": [
+    "Push Payment (SQS)",
+    "External Payment System (Datacenter)",
+    "MoneyMovement (Lambda)"
+   ],
+   "description": "The Push Payment queue hands off to an on-premises datacenter of unknown security posture, and the diagram shows no mutual authentication, message signing, or transport guarantee at this hop. If the datacenter side is breached, the attacker observes every payment instruction (payee names, bank details, amounts), can replay or alter instructions back toward the AWS side, and can impersonate the payment system's acknowledgements so Step Functions marks fraudulent payments as completed. This boundary is the actual money exit point, so its compromise equals direct control of funds.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Compromised Lambda role pivots laterally across the whole pipeline",
+   "components": [
+    "GetEmployers",
+    "GetEmployees",
+    "Redrive",
+    "Employer Validation",
+    "MoneyMovement",
+    "Step Functions Workflow"
+   ],
+   "description": "Nine Lambdas hold IAM roles that must reach queues, buckets, Aurora via RDS Proxy, DynamoDB, Step Functions, SNS, and EventBridge; any role with overlap beyond its own flow becomes a single point of pipeline compromise. For example, a role that can both write to Push Payment and read S3 Employee Data lets one compromised function exfiltrate PII and inject payment instructions in the same session. The diagram gives no least-privilege evidence, so role sprawl is the dominant internal trust boundary risk.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "API Gateway to Process DLQ hop lets public requests inject untrusted work items",
+   "components": [
+    "API Gateway",
+    "AWS WAF",
+    "Process DLQ (SQS)",
+    "Redrive (Lambda)"
+   ],
+   "description": "The diagram shows API Gateway feeding directly into Process DLQ, the same queue that receives reprocessed dead-letter output, which means unauthenticated or under-authorized API requests can enqueue messages that Redrive and the downstream pipeline treat as recovered failures. An attacker bypassing WAF rules (rule coverage gaps, managed-rule-set misconfiguration) or abusing weak API Gateway authorization injects poison messages or drains the queue via ReceiveMessage-style semantics if the integration is loose. This turns the public internet surface into an indirect write primitive against the payroll core.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DLQ saturation and Redrive loops delay or halt payroll for all employees",
+   "components": [
+    "Dead Letter Queue (SQS)",
+    "Process DLQ (SQS)",
+    "Redrive (Lambda)",
+    "Scheduled Event",
+    "Step Functions Workflow"
+   ],
+   "description": "Flooding any upstream queue drives message failures into the Dead Letter Queue, and a Redrive implementation that re-injects without poison-message isolation creates a loop where the same messages fail back into the DLQ forever, consuming concurrency and stalling Step Functions executions. An availability attacker needs only SendMessage access to one input queue, or simply a burst of failing requests through the API Gateway-to-Process DLQ path. The payoff is delayed or missed pay for entire employer populations, which is severe business and legal harm achieved at very low cost.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Queue draining and message deletion causes silent payroll skips",
+   "components": [
+    "Push Payment (SQS)",
+    "Employer Completion (SQS)",
+    "Time Entry (SQS)",
+    "Payroll Calc (SQS)",
+    "Step Functions Workflow",
+    "Employer Status (DynamoDB)"
+   ],
+   "description": "SQS visibility timeouts mean any principal with the right permissions can ReceiveMessage and delete without processing, so an attacker silently drains Push Payment or a calc queue just before a scheduled run; the messages vanish with no error and no DLQ entry. Step Functions and the status tables show the run as proceeding, so the failure is invisible until employees report missing pay. This combines availability loss with a repudiation gap, because consumed-and-deleted messages leave no audit trail of who removed them without per-queue CloudTrail data-event logging.",
+   "stride": [
+    "Denial of Service",
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Scheduled event failure or suppression silently skips a payroll run",
+   "components": [
+    "Scheduled Event",
+    "EventBridge",
+    "Step Functions Workflow",
+    "Employer Status (DynamoDB)"
+   ],
+   "description": "Payroll correctness depends on the Scheduled Event firing and starting Step Functions, and an attacker with EventBridge rule permissions (or a privileged insider) disables, mutates the schedule expression of, or deletes the rule so the run never starts. Unlike a loud denial of service, nothing breaks: no errors fire, no DLQ fills, and the absence is only detectable by an external 'run did not occur' monitor. The result is a missed payroll cycle with no forensic signal inside the system.",
+   "stride": [
+    "Denial of Service",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "PII and payroll detail leakage through SNS notifications",
+   "components": [
+    "MoneyMovement (Lambda)",
+    "SNS",
+    "Users (Mobile)"
+   ],
+   "description": "MoneyMovement publishes to SNS for fan-out to mobile devices, and if topic policies are loose, message bodies contain net-pay or bank details, or subscriptions are not confirmed, then anyone able to subscribe (including cross-account if the topic policy allows it) receives payroll notifications for other users. Device-side compromise and unencrypted platform endpoints lie outside AWS controls entirely. The attacker gains a steady feed of compensation PII and a phishing channel that impersonates trusted payroll notifications.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Non-idempotent Lambda handlers double-process under at-least-once delivery",
+   "components": [
+    "Employer Validation (Lambda)",
+    "TimeEntry (Lambda)",
+    "PayrollCalc (Lambda)",
+    "Redrive (Lambda)",
+    "Push Payment (SQS)"
+   ],
+   "description": "SQS guarantees at-least-once delivery, so any handler among Employer Validation, the calculators, or Redrive that updates Employer/Employee Status or enqueues downstream work without an idempotency check will re-execute on redelivery. A transient failure near the Push Payment enqueue means the same payment instruction is generated twice, or the same payroll item is computed twice with conflicting results. The attacker does not even need to act; ordinary operational retries produce duplicate disbursements unless every write is keyed by message ID.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Step Functions state tampering skips validation before payment",
+   "components": [
+    "Step Functions Workflow",
+    "Employer Validation (Lambda)",
+    "Push Payment (SQS)",
+    "Employer Completion (SQS)"
+   ],
+   "description": "The workflow sequences employer fetch, validation via the Employer Completion queue, and payment via Push Payment, so an attacker with Step Functions API permissions (StartExecution with a crafted input, or manipulation of execution state via a confused deputy) can start a run whose input marks employers as pre-validated, skipping the Employer Validation step entirely. Because the diagram shows Step Functions writing directly to the status tables, it holds the write permissions needed to forge 'validated' state. The attacker gains money movement with the validation control function bypassed and an apparently normal execution history.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Insufficient audit trail prevents attribution of fraudulent runs",
+   "components": [
+    "Redrive (Lambda)",
+    "Employer Validation (Lambda)",
+    "MoneyMovement (Lambda)",
+    "Step Functions Workflow",
+    "Dead Letter Queue (SQS)"
+   ],
+   "description": "A payroll fraud or corruption incident will almost certainly require forensic reconstruction of who injected which message and which role started which execution, but SQS does not natively record message provenance, and the diagram shows no CloudTrail data-event coverage on queues, no Step Functions execution-input logging, and no correlation ID threading messages from trigger to payment. An attacker with even one valid role can act with plausible deniability, and the defenders cannot distinguish an injected message from a legitimate one after the fact. This materially raises the success probability of every tampering threat above.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "WAF and Shield provide false assurance against application-layer abuse",
+   "components": [
+    "AWS WAF",
+    "AWS Shield",
+    "API Gateway",
+    "Process DLQ (SQS)"
+   ],
+   "description": "Shield mitigates volumetric DDoS only, and WAF rules block known traffic patterns, but neither authenticates requests or validates business logic, so a low-and-slow attacker with valid (even free-tier) API keys passes both controls and enqueues thousands of syntactically valid messages into Process DLQ. Resource exhaustion hits Lambda concurrency and Step Functions throttling limits rather than the network edge, where Shield is irrelevant. The defenses drawn at the boundary do not cover the attack class that actually reaches the payroll core.",
+   "stride": [
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "MoneyMovement trigger path is unspecified, creating an uncontrolled payment-side execution primitive",
+   "components": [
+    "MoneyMovement (Lambda)",
+    "Push Payment (SQS)",
+    "SNS",
+    "External Payment System (Datacenter)"
+   ],
+   "description": "The diagram draws no producer or trigger for MoneyMovement, so it may be wired to Push Payment, to Step Functions, or to the External Payment System's callbacks, and any of these is a distinct attack surface with unknown authorization. If the external system can trigger it, a compromised datacenter can drive AWS-side execution; if a queue triggers it, message injection reaches the notification-and-money adjacent function directly. Until the trigger is pinned down, this function must be treated as an unauthenticated execution primitive sitting next to the money path.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "{\n  \"assets\": [\n    {\n      \"name\": \"Payroll funds and payment instructions\",\n      \"description\": \"Money in transit to the External Payment System via the Push Payment queue, and the MoneyMovement Lambda. Falsified or redirected payment instructions are the highest-impact loss.\",\n      \"components\": [\"Push Payment (SQS)\", \"MoneyMovement (Lambda)\", \"External Payment System\"]\n    },\n    {\n      \"name\": \"Employee PII and compensation data\",\n      \"description\": \"Salary, bank details, tax and retirement elections readable from S3 Employee Data and Aurora via GetEmployees.\",\n      \"components\": [\"S3 Employee Data\", \"Aurora DB\", \"GetEmployees (Lambda)\"]\n    },\n    {\n      \"name\": \"Employer business data\",\n      \"description\": \"Employer records and validation state used to authorize payroll runs; forging or altering these enables fraudulent runs.\",\n      \"components\": [\"S3 Employer Data\", \"Aurora DB\", \"GetEmployers (Lambda)\", \"Employer Validation (Lambda)\"]\n    },\n    {\n      \"name\": \"Payroll computation integrity\",\n      \"description\": \"Correctness of TimeEntry, PayrollCalc, TaxCalc, and RetirementCalc results. Silent corruption here causes under/over-payment and regulatory (IRS/tax) exposure.\",\n      \"components\": [\"TimeEntry (Lambda)\", \"PayrollCalc (Lambda)\", \"TaxCalc (Lambda)\", \"RetirementCalc (Lambda)\"]\n    },\n    {\n      \"name\": \"Workflow state and run status\",\n      \"description\": \"Step Functions execution state plus Employer Status and Employee Status DynamoDB tables; tampering can force re-runs, skip steps, or hide a fraudulent run.\",\n      \"components\": [\"Step Functions Workflow\", \"Employer Status (DynamoDB)\", \"Employee Status (DynamoDB)\"]\n    },\n    {\n      \"name\": \"Queue messages\",\n      \"description\": \"All seven SQS queues carry work items that drive payment and computation. Poisoned, replayed, or drained messages are an integrity and availability issue.\",\n      \"components\": [\"Dead Letter Queue\", \"Process DLQ\", \"Employer Completion\", \"Push Payment\", \"Time Entry\", \"Payroll Calc\", \"Tax Calc\", \"Retirement Calc\"]\n    },\n    {\n      \"name\": \"Notification channel\",\n      \"description\": \"SNS messages reaching users' devices; spoofed or leaked notifications leak payroll details or enable phishing.\",\n      \"components\": [\"SNS\", \"Users (Mobile)\"]\n    },\n    {\n      \"name\": \"Availability of the payroll run\",\n      \"description\": \"The system must complete scheduled runs on time; DLQ saturation, Redrive bugs, or queue poisoning can delay pay for all employees.\",\n      \"components\": [\"Scheduled Event\", \"Step Functions Workflow\", \"Redrive (Lambda)\", \"Dead Letter Queue\"]\n    }\n  ],\n  \"entry_points\": [\n    {\n      \"name\": \"Public API through Shield/WAF/API Gateway\",\n      \"description\": \"The only internet-facing path. Note the diagram shows API Gateway feeding only Process DLQ, so its real request surface is unclear; model both the shown edge and the implied broader API surface.\",\n      \"components\": [\"AWS Shield\", \"AWS WAF\", \"API Gateway\", \"Process DLQ (SQS)\"]\n    },\n    {\n      \"name\": \"Scheduled and EventBridge triggers\",\n      \"description\": \"Time-based and event-based starts of the Step Functions workflow. A forged or replayed EventBridge event can trigger unauthorized payroll runs without touching the public API.\",\n      \"components\": [\"Scheduled Event\", \"EventBridge\", \"Step Functions Workflow\"]\n    },\n    {\n      \"name\": \"Queue ingestion\",\n      \"description\": \"Time Entry, Payroll Calc, Tax Calc, Retirement Calc, and Employer Completion queues have no shown producer. Anything with SendMessage permission (internal services, compromised Lambdas, an API not drawn) can inject work.\",\n      \"components\": [\"Time Entry (SQS)\", \"Payroll Calc (SQS)\", \"Tax Calc (SQS)\", \"Retirement Calc (SQS)\", \"Employer Completion (SQS)\"]\n    },\n    {\n      \"name\": \"Redrive path\",\n      \"description\": \"The DLQ-to-Redrive pipeline reprocesses failed messages; replaying or tampering with dead-letter messages re-injects them into the flow.\",\n      \"components\": [\"Dead Letter Queue (SQS)\", \"Redrive (Lambda)\", \"Process DLQ (SQS)\"]\n    },\n    {\n      \"name\": \"External Payment System integration\",\n      \"description\": \"The outbound money-movement connection to the on-premises payment system. Credentials for this link are a direct steal-the-money target.\",\n      \"components\": [\"Push Payment (SQS)\", \"External Payment System (Datacenter)\"]\n    },\n    {\n      \"name\": \"Data store access\",\n      \"description\": \"Aurora (via RDS Proxy), both S3 buckets, and both DynamoDB status tables. Any over-broad IAM policy, leaked credentials, or public bucket exposes the whole payroll dataset.\",\n      \"components\": [\"RDS Proxy\", \"Aurora DB\", \"S3 Employer Data\", \"S3 Employee Data\", \"Employer Status\", \"Employee Status\"]\n    },\n    {\n      \"name\": \"Notification egress\",\n      \"description\": \"SNS fan-out to end-user mobile devices; subscription endpoints and message content are reachable targets.\",\n      \"components\": [\"SNS\", \"Users (Mobile)\"]\n    }\n  ],\n  \"trust_boundaries\": [\n    {\n      \"name\": \"Internet to edge security\",\n      \"description\": \"Users' mobile devices to Shield/WAF/API Gateway. Cross-boundary data is untrusted until validated; WAF rules and API Gateway authorization are the controls.\",\n      \"components\": [\"Users (Mobile)\", \"AWS Shield\", \"AWS WAF\", \"API Gateway\"]\n    },\n    {\n      \"name\": \"API Gateway to internal event-driven core\",\n      \"description\": \"Requests cross from the managed edge into the Lambda/SQS/Step Functions backend. Assumes the edge does real authentication/authorization before enqueueing to Process DLQ.\",\n      \"components\": [\"API Gateway\", \"Process DLQ (SQS)\"]\n    },\n    {\n      \"name\": \"Per-Lambda IAM execution roles\",\n      \"description\": \"Each of the nine Lambdas has its own role. Lateral movement between them, or one role with excessive access to queues, buckets, or Step Functions, is the main internal boundary.\",\n      \"components\": [\"GetEmployers\", \"GetEmployees\", \"Redrive\", \"Employer Validation\", \"MoneyMovement\", \"TimeEntry\", \"PayrollCalc\", \"TaxCalc\", \"RetirementCalc\"]\n    },\n    {\n      \"name\": \"Compute to data\",\n      \"description\": \"Lambdas and Step Functions reading/writing Aurora (via RDS Proxy), S3 buckets, and DynamoDB tables. Database credentials, proxy auth, and resource policies define this boundary.\",\n      \"components\": [\"RDS Proxy\", \"Aurora DB\", \"S3 buckets\", \"DynamoDB tables\"]\n    },\n    {\n      \"name\": \"AWS region to external payment datacenter\",\n      \"description\": \"The Push Payment queue hands off to an on-premises system of unknown security posture. This is the money exit point and likely the weakest boundary.\",\n      \"components\": [\"Push Payment (SQS)\", \"External Payment System (Datacenter)\"]\n    },\n    {\n      \"name\": \"AWS to end-user devices via SNS\",\n      \"description\": \"MoneyMovement sends notifications to users over SNS; device-side compromise or message interception lies outside AWS controls.\",\n      \"components\": [\"MoneyMovement (Lambda)\", \"SNS\", \"Users (Mobile)\"]\n    },\n    {\n      \"name\": \"Asynchronous queue hand-offs\",\n      \"description\": \"Every SQS edge decouples producer from consumer. Each queue is a trust transition where message integrity, duplication, ordering, and authorization must be enforced on the consumer side.\",\n      \"components\": [\"All seven SQS queues\"]\n    }\n  ],\n  \"attackers\": [\n    {\n      \"profile\": \"External attacker targeting the public API\",\n      \"description\": \"Probes Shield/WAF/API Gateway for bypasses, uses the API-to-Process-DLQ path to inject or drain messages, and attempts resource exhaustion. Payoff is indirect access to the payroll pipeline.\",\n      \"ordering\": \"Analyze first: the internet-facing edge is the only unauthenticated surface.\"\n    },\n    {\n      \"profile\": \"Payment fraud attacker\",\n      \"description\": \"Focused on the Push Payment queue, MoneyMovement, and the external payment link. Wants to alter payees, amounts, or timing; will tamper with messages, replay Employer Completion events, or abuse Employer Validation logic.\",\n      \"ordering\": \"Analyze early: highest monetary impact and a plausible single-point-of-failure in the pipeline.\"\n    },\n    {\n      \"profile\": \"Malicious or compromised insider / over-privileged Lambda\",\n      \"description\": \"An engineer or a compromised IAM role with broad access. Can poison queues, edit S3 payroll files, tamper with Step Functions state, disable Redrive, or exfiltrate from Aurora and DynamoDB.\",\n      \"ordering\": \"Analyze after the money path: this profile ignores the edge controls entirely.\"\n    },\n    {\n      \"profile\": \"Compromised employer or employee user\",\n      \"description\": \"An authenticated mobile user who escalates within the API: viewing other employers' records (GetEmployers/GetEmployees authorization), injecting false time entries, or triggering runs for employers they do not control.\",\n      \"ordering\": \"Analyze alongside the API edge: abuses valid credentials rather than breaking them.\"\n    },\n    {\n      \"profile\": \"External Payment System compromise\",\n      \"description\": \"The on-premises datacenter side of the boundary is breached. It may send malicious responses, capture payment instructions, or replay traffic back into the AWS side.\",\n      \"ordering\": \"Analyze with the payment path: the egress boundary is only as strong as the remote system.\"\n    },\n    {\n      \"profile\": \"Availability attacker\",\n      \"description\": \"Anyone able to flood the input queues, saturate the DLQ, break Redrive, or stall Step Functions. Payoff is delaying payroll for entire employer populations, including via simple denial of service.\",\n      \"ordering\": \"Analyze last but do not skip: cheapest attack, real business harm.\"\n    }\n  ],\n  \"steps\": [\n    \"Scope and model refinement: map every queue's producer and consumer, every Lambda's IAM role and data permissions, and every SQS message schema. The diagram leaves producers of the five input queues and the MoneyMovement trigger unspecified, so record these as explicit assumptions or gaps before threat identification.\",\n    \"Decompose into data flows: (1) run trigger (Scheduled Event, EventBridge) to Step Functions; (2) employer fetch (GetEmployers to S3, Aurora via RDS Proxy) and validation (Employer Completion queue, Employer Validation, Process DLQ, Push Payment); (3) computation fan-in (Time Entry, Payroll Calc, Tax Calc, Retirement Calc queues and Lambdas back into Step Functions); (4) money out (Push Payment to External Payment System); (5) notification out (MoneyMovement to SNS to Users); (6) failure path (DLQ, Redrive, Process DLQ).\",\n    \"Threat-identify the public edge (STRIDE on boundary 1 and 2): API Gateway authorization, WAF rule coverage and bypass, Shield's irrelevance to application-layer attacks, and abuse of the API-to-Process-DLQ hop to inject untrusted work items.\",\n    \"Threat-identify the money movement path end to end (the payment fraud attacker): message integrity and authenticity in Push Payment and Employer Completion, transaction replay and duplication across queues and Redrive, whether Employer Validation can be bypassed or confused, and mutual authentication plus transport security toward the External Payment System.\",\n    \"Threat-identify the computation chain (data integrity): poisoned or out-of-order Time Entry, Payroll Calc, Tax Calc, and Retirement Calc messages, non-idempotent Lambda handlers under SQS at-least-once delivery, tampering with Employer/Employee Status in DynamoDB to force re-runs, and failure handling that drops or double-processes a payroll item.\",\n    \"Threat-identify data stores (confidentiality): S3 bucket exposure and encryption, Aurora credential handling via RDS Proxy, DynamoDB access scope, and cross-tenant access in GetEmployers/GetEmployees for the compromised-user profile.\",\n    \"Threat-identify IAM and internal boundaries (the insider profile): enumerate each Lambda role's queue, state machine, bucket, table, and secret access; check for role overlap that turns one compromised function into pipeline-wide access.\",\n    \"Threat-identify the external boundaries: the Push Payment to External Payment System hand-off (authentication, replay, message capture) and the MoneyMovement-to-SNS-to-Users path (message tampering, endpoint substitution, PII in notifications).\",\n    \"Threat-identify availability: DLQ saturation and Redrive loops, queue poisoning, Step Functions throttling, missing consumers for orphaned queues, and Scheduled Event failures that silently skip payroll runs.\",\n    \"Rank threats by impact on the money path, PII exposure, and payroll availability; identify detection gaps (queue-level and state-machine-level logging, CloudTrail coverage on Lambda and SQS, alerting on DLQ depth and anomalous payment volumes).\",\n    \"Map each threat to concrete mitigations per component (queue policies, consumer-side validation, idempotency keys, encryption and least-privilege IAM, WAF/authorization hardening, mutual auth with the payment system) and record residual risks tied to the architectural gaps found in step 1.\"\n  ]\n}",
+   "usage": {
+    "input_tokens": 1333,
+    "output_tokens": 3286,
+    "cache_read_input_tokens": 2112,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 6662,
+    "thinking_tokens": 0,
+    "ttft_ms": 3073
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Fraudulent payment instructions injected into Push Payment queue\",\n      \"components\": [\"Push Payment (SQS)\", \"Employer Validation (Lambda)\", \"External Payment System (Datacenter)\"],\n      \"description\": \"The Push Payment queue is fed by Employer Validation with no shown producer-side signing or integrity check, and the diagram shows no consumer Lambda between Push Payment and the External Payment System, so message authenticity rests entirely on SQS access control. An attacker with SendMessage permission (a compromised Lambda role, an insider, or an over-broad queue policy) injects a forged message with attacker-controlled payee and amount, and the external payment system executes it as a legitimate payroll disbursement. This is a direct theft of funds with no edge security in the path, since the public API and WAF sit far upstream of this hop.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Payment message replay and duplication via non-idempotent processing\",\n      \"components\": [\"Push Payment (SQS)\", \"Employer Completion (SQS)\", \"Redrive (Lambda)\", \"Dead Letter Queue (SQS)\", \"Process DLQ (SQS)\"],\n      \"description\": \"SQS is at-least-once and the Redrive pipeline deliberately reprocesses messages, so a captured or dead-lettered payment instruction can be replayed through DLQ, Redrive, or Employer Completion to disburse the same funds twice, or replayed after a payee bank detail change to redirect a historical payment. Without idempotency keys tracked in Employer Status or a deduplication ledger, neither Employer Validation nor the payment hand-off can distinguish a replay from a legitimate instruction. The attacker gains duplicated or redirected money movement while the system records two seemingly valid runs.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Tampered employer validation state authorizes a fraudulent payroll run\",\n      \"components\": [\"Employer Status (DynamoDB)\", \"Employee Status (DynamoDB)\", \"Employer Validation (Lambda)\", \"Step Functions Workflow\"],\n      \"description\": \"Step Functions reads and writes both status tables, and any principal with DynamoDB write access can flip an employer's state to 'validated' or 'complete' without going through Employer Validation, authorizing a payroll run for an employer whose real validation never happened. A compromised Lambda role, an insider, or a confused-deputy API path can also reset Employee Status to force re-runs of individual payees. The attacker gains the ability to manufacture an authorized-looking run that the external payment system will honor.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Forged EventBridge or Scheduled Event triggers an unauthorized payroll run\",\n      \"components\": [\"Scheduled Event\", \"EventBridge\", \"Step Functions Workflow\"],\n      \"description\": \"The Step Functions workflow starts on any matching EventBridge event, and the diagram shows no authorization or run-admission check between the trigger and the state machine. An attacker with PutEvents permission (a compromised Lambda role or a permissive event bus policy, including cross-account bus access) fires a synthetic 'scheduled' event outside the normal payroll window, launching GetEmployers, GetEmployees, and the full computation and payment chain. This bypasses the entire Shield/WAF/API Gateway edge, since the trigger plane never touches the public API.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Mass employee PII and bank-detail exposure from S3 and Aurora\",\n      \"components\": [\"S3 Employee Data\", \"Aurora DB\", \"RDS Proxy\", \"GetEmployees (Lambda)\"],\n      \"description\": \"GetEmployees reads salary, bank, tax, and retirement data from both S3 Employee Data and Aurora, so a misconfigured bucket policy, public ACL, missing encryption-plus-key-access separation, or an over-broad Lambda role leaks the full payroll dataset in one request. Aurora credentials flow through RDS Proxy, but any principal with proxy connection permission inherits broad SQL access unless the proxy enforces per-role query restrictions. The attacker gains bulk PII sufficient for identity theft and targeted social engineering of payroll staff.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cross-tenant access via GetEmployers/GetEmployees authorization gaps\",\n      \"components\": [\"GetEmployers (Lambda)\", \"GetEmployees (Lambda)\", \"API Gateway\", \"Aurora DB\", \"S3 Employer Data\"],\n      \"description\": \"Both data-fetch Lambdas sit behind API Gateway with no shown per-request tenant scoping, so a compromised employer or employee user with valid credentials can manipulate request parameters (employer ID, employee ID, query filters) to read records belonging to other employers. Because the same functions feed the Step Functions run, confused-deputy behavior can also pull another tenant's employees into the attacker's own payroll run. The attacker gains competitor payroll data, other companies' salary records, and possibly payment of their own employees from another employer's account.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Poisoned time-entry and calc-queue messages corrupt payroll and tax output\",\n      \"components\": [\"Time Entry (SQS)\", \"Payroll Calc (SQS)\", \"Tax Calc (SQS)\", \"Retirement Calc (SQS)\", \"TimeEntry (Lambda)\", \"PayrollCalc (Lambda)\", \"TaxCalc (Lambda)\", \"RetirementCalc (Lambda)\"],\n      \"description\": \"The four computation queues have no shown producer, so any principal with SendMessage access can inject fabricated hours, inflated salary bases, or altered retirement elections that TimeEntry, PayrollCalc, TaxCalc, and RetirementCalc consume as trusted input. The results flow back into Step Functions and ultimately into Push Payment, so falsified hours become falsified money, and falsified tax parameters create regulatory (IRS) exposure for the employer. Message schema validation happens only in the consumer Lambdas, and none is shown to authenticate the producing principal.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Tampered S3 employer data subverts validation and computation\",\n      \"components\": [\"S3 Employer Data\", \"S3 Employee Data\", \"GetEmployers (Lambda)\", \"Employer Validation (Lambda)\"],\n      \"description\": \"GetEmployers reads employer records from S3 before Step Functions runs, and an attacker with PutObject access (insider, compromised role, or overly broad bucket policy) alters payee bank details, tax IDs, or validation flags directly in the object. Downstream Employer Validation and the calculators trust the file contents, so the tampering propagates silently into real payment instructions. This is a quiet, high-yield fraud path that requires no queue injection and leaves no state-machine anomaly.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"External Payment System boundary compromise captures and re-injects instructions\",\n      \"components\": [\"Push Payment (SQS)\", \"External Payment System (Datacenter)\", \"MoneyMovement (Lambda)\"],\n      \"description\": \"The Push Payment queue hands off to an on-premises datacenter of unknown security posture, and the diagram shows no mutual authentication, message signing, or transport guarantee at this hop. If the datacenter side is breached, the attacker observes every payment instruction (payee names, bank details, amounts), can replay or alter instructions back toward the AWS side, and can impersonate the payment system's acknowledgements so Step Functions marks fraudulent payments as completed. This boundary is the actual money exit point, so its compromise equals direct control of funds.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Compromised Lambda role pivots laterally across the whole pipeline\",\n      \"components\": [\"GetEmployers\", \"GetEmployees\", \"Redrive\", \"Employer Validation\", \"MoneyMovement\", \"Step Functions Workflow\"],\n      \"description\": \"Nine Lambdas hold IAM roles that must reach queues, buckets, Aurora via RDS Proxy, DynamoDB, Step Functions, SNS, and EventBridge; any role with overlap beyond its own flow becomes a single point of pipeline compromise. For example, a role that can both write to Push Payment and read S3 Employee Data lets one compromised function exfiltrate PII and inject payment instructions in the same session. The diagram gives no least-privilege evidence, so role sprawl is the dominant internal trust boundary risk.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"API Gateway to Process DLQ hop lets public requests inject untrusted work items\",\n      \"components\": [\"API Gateway\", \"AWS WAF\", \"Process DLQ (SQS)\", \"Redrive (Lambda)\"],\n      \"description\": \"The diagram shows API Gateway feeding directly into Process DLQ, the same queue that receives reprocessed dead-letter output, which means unauthenticated or under-authorized API requests can enqueue messages that Redrive and the downstream pipeline treat as recovered failures. An attacker bypassing WAF rules (rule coverage gaps, managed-rule-set misconfiguration) or abusing weak API Gateway authorization injects poison messages or drains the queue via ReceiveMessage-style semantics if the integration is loose. This turns the public internet surface into an indirect write primitive against the payroll core.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"DLQ saturation and Redrive loops delay or halt payroll for all employees\",\n      \"components\": [\"Dead Letter Queue (SQS)\", \"Process DLQ (SQS)\", \"Redrive (Lambda)\", \"Scheduled Event\", \"Step Functions Workflow\"],\n      \"description\": \"Flooding any upstream queue drives message failures into the Dead Letter Queue, and a Redrive implementation that re-injects without poison-message isolation creates a loop where the same messages fail back into the DLQ forever, consuming concurrency and stalling Step Functions executions. An availability attacker needs only SendMessage access to one input queue, or simply a burst of failing requests through the API Gateway-to-Process DLQ path. The payoff is delayed or missed pay for entire employer populations, which is severe business and legal harm achieved at very low cost.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Queue draining and message deletion causes silent payroll skips\",\n      \"components\": [\"Push Payment (SQS)\", \"Employer Completion (SQS)\", \"Time Entry (SQS)\", \"Payroll Calc (SQS)\", \"Step Functions Workflow\", \"Employer Status (DynamoDB)\"],\n      \"description\": \"SQS visibility timeouts mean any principal with the right permissions can ReceiveMessage and delete without processing, so an attacker silently drains Push Payment or a calc queue just before a scheduled run; the messages vanish with no error and no DLQ entry. Step Functions and the status tables show the run as proceeding, so the failure is invisible until employees report missing pay. This combines availability loss with a repudiation gap, because consumed-and-deleted messages leave no audit trail of who removed them without per-queue CloudTrail data-event logging.\",\n      \"stride\": [\"Denial of Service\", \"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Scheduled event failure or suppression silently skips a payroll run\",\n      \"components\": [\"Scheduled Event\", \"EventBridge\", \"Step Functions Workflow\", \"Employer Status (DynamoDB)\"],\n      \"description\": \"Payroll correctness depends on the Scheduled Event firing and starting Step Functions, and an attacker with EventBridge rule permissions (or a privileged insider) disables, mutates the schedule expression of, or deletes the rule so the run never starts. Unlike a loud denial of service, nothing breaks: no errors fire, no DLQ fills, and the absence is only detectable by an external 'run did not occur' monitor. The result is a missed payroll cycle with no forensic signal inside the system.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"PII and payroll detail leakage through SNS notifications\",\n      \"components\": [\"MoneyMovement (Lambda)\", \"SNS\", \"Users (Mobile)\"],\n      \"description\": \"MoneyMovement publishes to SNS for fan-out to mobile devices, and if topic policies are loose, message bodies contain net-pay or bank details, or subscriptions are not confirmed, then anyone able to subscribe (including cross-account if the topic policy allows it) receives payroll notifications for other users. Device-side compromise and unencrypted platform endpoints lie outside AWS controls entirely. The attacker gains a steady feed of compensation PII and a phishing channel that impersonates trusted payroll notifications.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Non-idempotent Lambda handlers double-process under at-least-once delivery\",\n      \"components\": [\"Employer Validation (Lambda)\", \"TimeEntry (Lambda)\", \"PayrollCalc (Lambda)\", \"Redrive (Lambda)\", \"Push Payment (SQS)\"],\n      \"description\": \"SQS guarantees at-least-once delivery, so any handler among Employer Validation, the calculators, or Redrive that updates Employer/Employee Status or enqueues downstream work without an idempotency check will re-execute on redelivery. A transient failure near the Push Payment enqueue means the same payment instruction is generated twice, or the same payroll item is computed twice with conflicting results. The attacker does not even need to act; ordinary operational retries produce duplicate disbursements unless every write is keyed by message ID.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Step Functions state tampering skips validation before payment\",\n      \"components\": [\"Step Functions Workflow\", \"Employer Validation (Lambda)\", \"Push Payment (SQS)\", \"Employer Completion (SQS)\"],\n      \"description\": \"The workflow sequences employer fetch, validation via the Employer Completion queue, and payment via Push Payment, so an attacker with Step Functions API permissions (StartExecution with a crafted input, or manipulation of execution state via a confused deputy) can start a run whose input marks employers as pre-validated, skipping the Employer Validation step entirely. Because the diagram shows Step Functions writing directly to the status tables, it holds the write permissions needed to forge 'validated' state. The attacker gains money movement with the validation control function bypassed and an apparently normal execution history.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Insufficient audit trail prevents attribution of fraudulent runs\",\n      \"components\": [\"Redrive (Lambda)\", \"Employer Validation (Lambda)\", \"MoneyMovement (Lambda)\", \"Step Functions Workflow\", \"Dead Letter Queue (SQS)\"],\n      \"description\": \"A payroll fraud or corruption incident will almost certainly require forensic reconstruction of who injected which message and which role started which execution, but SQS does not natively record message provenance, and the diagram shows no CloudTrail data-event coverage on queues, no Step Functions execution-input logging, and no correlation ID threading messages from trigger to payment. An attacker with even one valid role can act with plausible deniability, and the defenders cannot distinguish an injected message from a legitimate one after the fact. This materially raises the success probability of every tampering threat above.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"WAF and Shield provide false assurance against application-layer abuse\",\n      \"components\": [\"AWS WAF\", \"AWS Shield\", \"API Gateway\", \"Process DLQ (SQS)\"],\n      \"description\": \"Shield mitigates volumetric DDoS only, and WAF rules block known traffic patterns, but neither authenticates requests or validates business logic, so a low-and-slow attacker with valid (even free-tier) API keys passes both controls and enqueues thousands of syntactically valid messages into Process DLQ. Resource exhaustion hits Lambda concurrency and Step Functions throttling limits rather than the network edge, where Shield is irrelevant. The defenses drawn at the boundary do not cover the attack class that actually reaches the payroll core.\",\n      \"stride\": [\"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"MoneyMovement trigger path is unspecified, creating an uncontrolled payment-side execution primitive\",\n      \"components\": [\"MoneyMovement (Lambda)\", \"Push Payment (SQS)\", \"SNS\", \"External Payment System (Datacenter)\"],\n      \"description\": \"The diagram draws no producer or trigger for MoneyMovement, so it may be wired to Push Payment, to Step Functions, or to the External Payment System's callbacks, and any of these is a distinct attack surface with unknown authorization. If the external system can trigger it, a compromised datacenter can drive AWS-side execution; if a queue triggers it, message injection reaches the notification-and-money adjacent function directly. Until the trigger is pinned down, this function must be treated as an unauthenticated execution primitive sitting next to the money path.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2842,
+    "output_tokens": 3683,
+    "cache_read_input_tokens": 3328,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 8275,
+    "thinking_tokens": 0,
+    "ttft_ms": 2446
+   },
+   "finish": "stop"
+  }
+ ]
+}

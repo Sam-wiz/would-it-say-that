@@ -1,0 +1,316 @@
+{
+ "system": "connected-vehicle-system",
+ "setup": "single",
+ "input": "diagram",
+ "model": "droid:kimi-k3",
+ "threats": [
+  {
+   "name": "Compromise of the Private CA enables fleet-wide device impersonation",
+   "components": [
+    "Private CA (Secrets Manager)",
+    "AWS IoT Core",
+    "Registration Lambda",
+    "Certificate Rotation Step Functions"
+   ],
+   "description": "The Private CA is the root of trust: IoT Core validates every vehicle certificate against it, and the Registration Lambda issues new certs from it. If an attacker gains access to the CA private key (via over-permissive IAM on Secrets Manager/KMS or through the Lambda's execution role), they can mint valid device certificates and impersonate any vehicle to IoT Core, injecting telemetry or receiving commands. This is the highest-impact threat because it silently defeats mutual TLS for the entire fleet.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Registration Lambda exploitation allows unauthorized device enrollment",
+   "components": [
+    "Registration Lambda",
+    "AWS IoT Core",
+    "Private CA",
+    "DynamoDB Device Registry"
+   ],
+   "description": "IoT Core rules trigger the Registration Lambda, which both writes to the Device Registry and requests certificates from the Private CA. If the Lambda's input validation is weak or its IAM role is over-privileged (wildcard access to CA issuance and DynamoDB), an attacker who can publish to the triggering MQTT topic or invoke the function can register attacker-controlled devices or escalate the Lambda's permissions. A single overly broad Lambda role here bridges identity, PKI, and data layers.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "API Gateway command path allows unauthorized vehicle control",
+   "components": [
+    "API Gateway",
+    "AWS IoT Core",
+    "Amplify Web Interface",
+    "Vehicle Owner"
+   ],
+   "description": "API Gateway accepts commands and forwards them to IoT Core, which delivers them to vehicles. If authorization is weak (missing IAM/Cognito authorizer, permissive resource policy, or no per-vehicle scoping), an authenticated attacker can send commands to vehicles they do not own, or an unauthenticated attacker can reach the command endpoint entirely. Because this path ends at a physical vehicle, impact includes safety-critical actuation.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Stolen or cloned vehicle certificates from compromised ECUs",
+   "components": [
+    "ECU",
+    "Connected Vehicle",
+    "AWS IoT Core",
+    "Private CA"
+   ],
+   "description": "Vehicle certificates and private keys live on the ECU, which is physically accessible to attackers via OBD-II ports or extracted firmware. A cloned certificate lets an attacker impersonate that specific vehicle to IoT Core, inject false telemetry, and receive commands until the cert is revoked or rotated. Without hardware-backed key storage (secure element/TPM) and short cert lifetimes, one physical compromise becomes a persistent cloud identity.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB Device Registry tampering breaks certificate-vehicle binding",
+   "components": [
+    "DynamoDB Device Registry",
+    "Registration Lambda",
+    "API Gateway",
+    "AWS IoT Core"
+   ],
+   "description": "Both IoT Core and API Gateway read and write the Device Registry directly, meaning a misconfigured IAM policy on either service can modify ownership and certificate mappings. An attacker who rebinds a VIN to their own certificate (or their own user account) gains control of a victim's vehicle through legitimate API paths. Direct database access from two separate services multiplies the attack surface for this tampering.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly permissive IoT policies allow cross-vehicle topic access",
+   "components": [
+    "AWS IoT Core",
+    "Connected Vehicle",
+    "ECU"
+   ],
+   "description": "IoT Core authorizes publish/subscribe via IoT policies attached to certificates. If policies use wildcard topics (e.g., vehicle/+/commands) instead of per-device topic variables, one compromised vehicle certificate can subscribe to other vehicles' command topics or publish telemetry as other vehicles. This converts a single ECU compromise into fleet-wide spoofing without touching the CA.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "S3 descriptor file poisoning attacks vehicles or processing pipeline",
+   "components": [
+    "S3 Descriptor Files",
+    "AWS IoT Core",
+    "Registration Lambda",
+    "ECS Cluster"
+   ],
+   "description": "IoT Core and the Registration Lambda both write descriptor files to S3, which downstream consumers (vehicles fetching configs/OTA manifests, or ECS tasks) presumably read. If bucket policies or object integrity are weak, an attacker with write access can replace descriptors with malicious configurations or firmware manifests, causing vehicles or processing jobs to execute attacker content. Missing versioning, object lock, or signature verification makes this tampering undetectable.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Telemetry injection via ECS consumer floods analytics and triggers false actions",
+   "components": [
+    "AWS IoT Core",
+    "ECS Cluster",
+    "DynamoDB Device Registry"
+   ],
+   "description": "IoT Core streams telemetry to the ECS cluster for processing. If ECS tasks trust telemetry payloads without validating them against the Device Registry identity, spoofed or malformed messages can corrupt analytics, poison downstream models, or trigger unsafe automated responses. Malformed payloads may also crash tasks or exploit deserialization bugs in container code running with AWS credentials.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "MQTT/telemetry denial of service against IoT Core and downstream consumers",
+   "components": [
+    "AWS IoT Core",
+    "ECS Cluster",
+    "EventBridge",
+    "Step Functions"
+   ],
+   "description": "Compromised or spoofed devices can flood IoT Core with publishes, hitting account message/TPS quotas and starving legitimate vehicles. The flood propagates to ECS consumers and DynamoDB writes, amplifying cost and triggering cascading throttling. Without per-device throttling via IoT policies and Device Defender anomaly alarms, a small botnet of cloned certs can degrade the whole fleet.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Certificate rotation workflow disruption strands or bricks vehicles",
+   "components": [
+    "Certificate Rotation Step Functions",
+    "Registration Lambda",
+    "EventBridge",
+    "Private CA"
+   ],
+   "description": "Security Hub findings flow through EventBridge to trigger the Step Functions rotation workflow, which invokes the Registration Lambda. An attacker who can inject events into EventBridge (permissive PutEvents policy) can force mass rotations, exhausting CA quotas or overwriting valid certs in the registry, while a DoS against the workflow leaves vehicles with expiring certificates. Either way, vehicles lose connectivity or trust state diverges from the registry.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Suppression or spoofing of Security Hub findings blinds detection",
+   "components": [
+    "IoT Device Defender",
+    "Security Hub",
+    "EventBridge",
+    "Certificate Rotation Step Functions"
+   ],
+   "description": "Device Defender findings are the trigger for automated certificate rotation via Security Hub and EventBridge. An attacker with IoT or Security Hub write permissions can disable detectors, mute findings, or delete EventBridge rules so that malicious device behavior never triggers rotation. This turns a temporary compromise into persistent access by neutralizing the only automated response path.",
+   "stride": [
+    "Repudiation",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "PrivateLink/VPC misconfiguration exposes IoT data plane to internal lateral movement",
+   "components": [
+    "AWS PrivateLink",
+    "AWS IoT Core",
+    "ECU",
+    "VPC"
+   ],
+   "description": "ECUs reach IoT Core through PrivateLink inside a VPC. Overly broad security groups, missing VPC endpoint policies, or a compromised workload inside the same VPC can intercept, replay, or inject traffic on the private path, and unauthenticated VPC-internal actors can reach the IoT data plane endpoint. Endpoint policies that don't restrict principals and actions turn network privacy into a false sense of authorization.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Amplify web interface compromise yields owner account takeover",
+   "components": [
+    "Amplify Web Interface",
+    "API Gateway",
+    "Vehicle Owner",
+    "DynamoDB Device Registry"
+   ],
+   "description": "Owners authenticate through the Amplify-hosted frontend, which calls API Gateway. XSS in the web app, token theft, or weak Cognito session handling lets an attacker hijack an owner session and then use the legitimate API path to send commands or reassign vehicles in the registry. Frontend compromise is dangerous precisely because everything downstream appears authorized.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-service IAM over-privilege enables lateral movement between IoT, data, and PKI layers",
+   "components": [
+    "AWS IoT Core",
+    "Registration Lambda",
+    "ECS Cluster",
+    "DynamoDB Device Registry",
+    "S3 Descriptor Files",
+    "Private CA"
+   ],
+   "description": "The architecture gives many components direct cross-layer access: IoT Core writes to DynamoDB and S3, Lambda touches the CA, registry, and bucket. Any single role with wildcard permissions becomes a pivot point, e.g., a compromised ECS container with its task role reading CA material or rewriting registry entries. Lack of least privilege means no single compromise stays contained.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient logging and audit gaps prevent forensics and repudiation",
+   "components": [
+    "AWS IoT Core",
+    "API Gateway",
+    "Registration Lambda",
+    "DynamoDB Device Registry",
+    "Private CA"
+   ],
+   "description": "If CloudTrail data events for DynamoDB/S3, IoT Core logs, and API Gateway access logs are not enabled and centrally retained, certificate issuance, registry modifications, and command invocations leave no durable record. An attacker can issue certs, rebind vehicles, or send commands with no way to attribute or even detect the action after the fact. The security pipeline (Security Hub/EventBridge) only covers device anomalies, not control-plane abuse.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Owner account takeover via weak authentication on the API path",
+   "components": [
+    "Vehicle Owner",
+    "API Gateway",
+    "Amplify Web Interface"
+   ],
+   "description": "Owners reach API Gateway directly as well as through Amplify. If the API relies on weak authentication (long-lived API keys, no MFA on the Cognito user pool, or permissive custom authorizers), credential stuffing or phishing yields full owner access to vehicle commands and data. Account recovery flows tied only to email are a common concrete entry point.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Telemetry and PII disclosure from S3 and DynamoDB via misconfigured access",
+   "components": [
+    "S3 Descriptor Files",
+    "DynamoDB Device Registry",
+    "AWS IoT Core",
+    "API Gateway"
+   ],
+   "description": "Vehicle telemetry, location data, and owner-linked registry records concentrate in S3 and DynamoDB, both written by IoT Core and read by API Gateway. A public bucket setting, overly broad bucket policy, or an API endpoint returning unscoped registry records exposes fleet-wide location and ownership data. This enables physical targeting of vehicles and privacy violations at scale.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious OTA or command injection through the command path to ECUs",
+   "components": [
+    "API Gateway",
+    "AWS IoT Core",
+    "ECU",
+    "Connected Vehicle"
+   ],
+   "description": "Commands flow from API Gateway through IoT Core to ECUs; if ECUs do not verify command signatures or message freshness at the application layer, TLS alone does not stop replayed or attacker-originated commands from a compromised mid-path identity. An attacker reusing a stolen cert or a hijacked API session can replay captured commands (unlock, start, firmware update triggers) at will. Missing nonce/timestamp validation on the device side makes replay trivial.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of the ECS container images or Lambda dependencies",
+   "components": [
+    "ECS Cluster",
+    "Registration Lambda",
+    "AWS IoT Core",
+    "Private CA"
+   ],
+   "description": "The ECS telemetry processors and the Registration Lambda run with credentials to IoT, DynamoDB, S3, and the CA. A malicious dependency or base image update executes with those privileges inside the account, enabling silent exfiltration of registry data or CA key material through the Lambda's Secrets Manager access. This path bypasses all edge controls because the code is already trusted.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "EventBridge event injection triggers unauthorized workflows",
+   "components": [
+    "EventBridge",
+    "Certificate Rotation Step Functions",
+    "Security Hub",
+    "Registration Lambda"
+   ],
+   "description": "EventBridge is the glue between security findings and the rotation Step Function. If the event bus policy allows PutEvents from unintended principals or other accounts, an attacker can forge Security Hub findings to trigger certificate rotations on demand, forcing CA issuance through the Registration Lambda and potentially exhausting quotas or overwriting registry state. Forged findings also create noise that hides real alerts.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Compromise of the Private CA enables fleet-wide device impersonation\",\n      \"components\": [\"Private CA (Secrets Manager)\", \"AWS IoT Core\", \"Registration Lambda\", \"Certificate Rotation Step Functions\"],\n      \"description\": \"The Private CA is the root of trust: IoT Core validates every vehicle certificate against it, and the Registration Lambda issues new certs from it. If an attacker gains access to the CA private key (via over-permissive IAM on Secrets Manager/KMS or through the Lambda's execution role), they can mint valid device certificates and impersonate any vehicle to IoT Core, injecting telemetry or receiving commands. This is the highest-impact threat because it silently defeats mutual TLS for the entire fleet.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Registration Lambda exploitation allows unauthorized device enrollment\",\n      \"components\": [\"Registration Lambda\", \"AWS IoT Core\", \"Private CA\", \"DynamoDB Device Registry\"],\n      \"description\": \"IoT Core rules trigger the Registration Lambda, which both writes to the Device Registry and requests certificates from the Private CA. If the Lambda's input validation is weak or its IAM role is over-privileged (wildcard access to CA issuance and DynamoDB), an attacker who can publish to the triggering MQTT topic or invoke the function can register attacker-controlled devices or escalate the Lambda's permissions. A single overly broad Lambda role here bridges identity, PKI, and data layers.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"API Gateway command path allows unauthorized vehicle control\",\n      \"components\": [\"API Gateway\", \"AWS IoT Core\", \"Amplify Web Interface\", \"Vehicle Owner\"],\n      \"description\": \"API Gateway accepts commands and forwards them to IoT Core, which delivers them to vehicles. If authorization is weak (missing IAM/Cognito authorizer, permissive resource policy, or no per-vehicle scoping), an authenticated attacker can send commands to vehicles they do not own, or an unauthenticated attacker can reach the command endpoint entirely. Because this path ends at a physical vehicle, impact includes safety-critical actuation.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Stolen or cloned vehicle certificates from compromised ECUs\",\n      \"components\": [\"ECU\", \"Connected Vehicle\", \"AWS IoT Core\", \"Private CA\"],\n      \"description\": \"Vehicle certificates and private keys live on the ECU, which is physically accessible to attackers via OBD-II ports or extracted firmware. A cloned certificate lets an attacker impersonate that specific vehicle to IoT Core, inject false telemetry, and receive commands until the cert is revoked or rotated. Without hardware-backed key storage (secure element/TPM) and short cert lifetimes, one physical compromise becomes a persistent cloud identity.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"DynamoDB Device Registry tampering breaks certificate-vehicle binding\",\n      \"components\": [\"DynamoDB Device Registry\", \"Registration Lambda\", \"API Gateway\", \"AWS IoT Core\"],\n      \"description\": \"Both IoT Core and API Gateway read and write the Device Registry directly, meaning a misconfigured IAM policy on either service can modify ownership and certificate mappings. An attacker who rebinds a VIN to their own certificate (or their own user account) gains control of a victim's vehicle through legitimate API paths. Direct database access from two separate services multiplies the attack surface for this tampering.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Overly permissive IoT policies allow cross-vehicle topic access\",\n      \"components\": [\"AWS IoT Core\", \"Connected Vehicle\", \"ECU\"],\n      \"description\": \"IoT Core authorizes publish/subscribe via IoT policies attached to certificates. If policies use wildcard topics (e.g., vehicle/+/commands) instead of per-device topic variables, one compromised vehicle certificate can subscribe to other vehicles' command topics or publish telemetry as other vehicles. This converts a single ECU compromise into fleet-wide spoofing without touching the CA.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"S3 descriptor file poisoning attacks vehicles or processing pipeline\",\n      \"components\": [\"S3 Descriptor Files\", \"AWS IoT Core\", \"Registration Lambda\", \"ECS Cluster\"],\n      \"description\": \"IoT Core and the Registration Lambda both write descriptor files to S3, which downstream consumers (vehicles fetching configs/OTA manifests, or ECS tasks) presumably read. If bucket policies or object integrity are weak, an attacker with write access can replace descriptors with malicious configurations or firmware manifests, causing vehicles or processing jobs to execute attacker content. Missing versioning, object lock, or signature verification makes this tampering undetectable.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Telemetry injection via ECS consumer floods analytics and triggers false actions\",\n      \"components\": [\"AWS IoT Core\", \"ECS Cluster\", \"DynamoDB Device Registry\"],\n      \"description\": \"IoT Core streams telemetry to the ECS cluster for processing. If ECS tasks trust telemetry payloads without validating them against the Device Registry identity, spoofed or malformed messages can corrupt analytics, poison downstream models, or trigger unsafe automated responses. Malformed payloads may also crash tasks or exploit deserialization bugs in container code running with AWS credentials.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"MQTT/telemetry denial of service against IoT Core and downstream consumers\",\n      \"components\": [\"AWS IoT Core\", \"ECS Cluster\", \"EventBridge\", \"Step Functions\"],\n      \"description\": \"Compromised or spoofed devices can flood IoT Core with publishes, hitting account message/TPS quotas and starving legitimate vehicles. The flood propagates to ECS consumers and DynamoDB writes, amplifying cost and triggering cascading throttling. Without per-device throttling via IoT policies and Device Defender anomaly alarms, a small botnet of cloned certs can degrade the whole fleet.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Certificate rotation workflow disruption strands or bricks vehicles\",\n      \"components\": [\"Certificate Rotation Step Functions\", \"Registration Lambda\", \"EventBridge\", \"Private CA\"],\n      \"description\": \"Security Hub findings flow through EventBridge to trigger the Step Functions rotation workflow, which invokes the Registration Lambda. An attacker who can inject events into EventBridge (permissive PutEvents policy) can force mass rotations, exhausting CA quotas or overwriting valid certs in the registry, while a DoS against the workflow leaves vehicles with expiring certificates. Either way, vehicles lose connectivity or trust state diverges from the registry.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Suppression or spoofing of Security Hub findings blinds detection\",\n      \"components\": [\"IoT Device Defender\", \"Security Hub\", \"EventBridge\", \"Certificate Rotation Step Functions\"],\n      \"description\": \"Device Defender findings are the trigger for automated certificate rotation via Security Hub and EventBridge. An attacker with IoT or Security Hub write permissions can disable detectors, mute findings, or delete EventBridge rules so that malicious device behavior never triggers rotation. This turns a temporary compromise into persistent access by neutralizing the only automated response path.\",\n      \"stride\": [\"Repudiation\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"PrivateLink/VPC misconfiguration exposes IoT data plane to internal lateral movement\",\n      \"components\": [\"AWS PrivateLink\", \"AWS IoT Core\", \"ECU\", \"VPC\"],\n      \"description\": \"ECUs reach IoT Core through PrivateLink inside a VPC. Overly broad security groups, missing VPC endpoint policies, or a compromised workload inside the same VPC can intercept, replay, or inject traffic on the private path, and unauthenticated VPC-internal actors can reach the IoT data plane endpoint. Endpoint policies that don't restrict principals and actions turn network privacy into a false sense of authorization.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Amplify web interface compromise yields owner account takeover\",\n      \"components\": [\"Amplify Web Interface\", \"API Gateway\", \"Vehicle Owner\", \"DynamoDB Device Registry\"],\n      \"description\": \"Owners authenticate through the Amplify-hosted frontend, which calls API Gateway. XSS in the web app, token theft, or weak Cognito session handling lets an attacker hijack an owner session and then use the legitimate API path to send commands or reassign vehicles in the registry. Frontend compromise is dangerous precisely because everything downstream appears authorized.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cross-service IAM over-privilege enables lateral movement between IoT, data, and PKI layers\",\n      \"components\": [\"AWS IoT Core\", \"Registration Lambda\", \"ECS Cluster\", \"DynamoDB Device Registry\", \"S3 Descriptor Files\", \"Private CA\"],\n      \"description\": \"The architecture gives many components direct cross-layer access: IoT Core writes to DynamoDB and S3, Lambda touches the CA, registry, and bucket. Any single role with wildcard permissions becomes a pivot point, e.g., a compromised ECS container with its task role reading CA material or rewriting registry entries. Lack of least privilege means no single compromise stays contained.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Insufficient logging and audit gaps prevent forensics and repudiation\",\n      \"components\": [\"AWS IoT Core\", \"API Gateway\", \"Registration Lambda\", \"DynamoDB Device Registry\", \"Private CA\"],\n      \"description\": \"If CloudTrail data events for DynamoDB/S3, IoT Core logs, and API Gateway access logs are not enabled and centrally retained, certificate issuance, registry modifications, and command invocations leave no durable record. An attacker can issue certs, rebind vehicles, or send commands with no way to attribute or even detect the action after the fact. The security pipeline (Security Hub/EventBridge) only covers device anomalies, not control-plane abuse.\",\n      \"stride\": [\"Repudiation\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Owner account takeover via weak authentication on the API path\",\n      \"components\": [\"Vehicle Owner\", \"API Gateway\", \"Amplify Web Interface\"],\n      \"description\": \"Owners reach API Gateway directly as well as through Amplify. If the API relies on weak authentication (long-lived API keys, no MFA on the Cognito user pool, or permissive custom authorizers), credential stuffing or phishing yields full owner access to vehicle commands and data. Account recovery flows tied only to email are a common concrete entry point.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Telemetry and PII disclosure from S3 and DynamoDB via misconfigured access\",\n      \"components\": [\"S3 Descriptor Files\", \"DynamoDB Device Registry\", \"AWS IoT Core\", \"API Gateway\"],\n      \"description\": \"Vehicle telemetry, location data, and owner-linked registry records concentrate in S3 and DynamoDB, both written by IoT Core and read by API Gateway. A public bucket setting, overly broad bucket policy, or an API endpoint returning unscoped registry records exposes fleet-wide location and ownership data. This enables physical targeting of vehicles and privacy violations at scale.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Malicious OTA or command injection through the command path to ECUs\",\n      \"components\": [\"API Gateway\", \"AWS IoT Core\", \"ECU\", \"Connected Vehicle\"],\n      \"description\": \"Commands flow from API Gateway through IoT Core to ECUs; if ECUs do not verify command signatures or message freshness at the application layer, TLS alone does not stop replayed or attacker-originated commands from a compromised mid-path identity. An attacker reusing a stolen cert or a hijacked API session can replay captured commands (unlock, start, firmware update triggers) at will. Missing nonce/timestamp validation on the device side makes replay trivial.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Supply-chain compromise of the ECS container images or Lambda dependencies\",\n      \"components\": [\"ECS Cluster\", \"Registration Lambda\", \"AWS IoT Core\", \"Private CA\"],\n      \"description\": \"The ECS telemetry processors and the Registration Lambda run with credentials to IoT, DynamoDB, S3, and the CA. A malicious dependency or base image update executes with those privileges inside the account, enabling silent exfiltration of registry data or CA key material through the Lambda's Secrets Manager access. This path bypasses all edge controls because the code is already trusted.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"EventBridge event injection triggers unauthorized workflows\",\n      \"components\": [\"EventBridge\", \"Certificate Rotation Step Functions\", \"Security Hub\", \"Registration Lambda\"],\n      \"description\": \"EventBridge is the glue between security findings and the rotation Step Function. If the event bus policy allows PutEvents from unintended principals or other accounts, an attacker can forge Security Hub findings to trigger certificate rotations on demand, forcing CA issuance through the Registration Lambda and potentially exhausting quotas or overwriting registry state. Forged findings also create noise that hides real alerts.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\", \"Spoofing\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 4166,
+    "output_tokens": 3005,
+    "cache_read_input_tokens": 1024,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 23153,
+    "thinking_tokens": 0,
+    "ttft_ms": 14208
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,196 @@
+{
+ "system": "push-notification-service",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "droid:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated/weak API Gateway authorization allows arbitrary notification requests",
+   "components": [
+    "API Gateway",
+    "Mobile App",
+    "Notification Processor Lambda"
+   ],
+   "description": "If API Gateway relies only on a static API key or usage plan rather than a per-user authorizer (Cognito/IAM/Lambda authorizer), an attacker who extracts the API key from the mobile app binary or network traffic can call the '2. Process Request' endpoint directly, impersonating any user. This lets them trigger arbitrary push sends, enumerate or write other users' records in DynamoDB, and run up Pinpoint/SNS costs.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Over-privileged Notification Processor Lambda IAM role enables lateral movement",
+   "components": [
+    "Notification Processor Lambda",
+    "DynamoDB",
+    "SNS",
+    "Pinpoint",
+    "SQS Error Queue"
+   ],
+   "description": "notification_lambda is granted write access to DynamoDB, publish rights to SNS/Pinpoint, and send rights to the Error Queue; if the execution role is scoped broadly (e.g., dynamodb:* or sns:* on all resources instead of specific ARNs) a code-level compromise (vulnerable dependency, injection in the request body) lets an attacker pivot to read/write any table or push arbitrary messages account-wide. This turns a single Lambda compromise into full control of the notification pipeline.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Device token / payload injection via unvalidated API Gateway request body",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS",
+    "Pinpoint"
+   ],
+   "description": "The Lambda takes the API request body (device token, target user, message content) and forwards it almost directly to SNS Publish / Pinpoint SendMessages; without strict schema validation and allow-listing, an attacker can supply a device token belonging to another user (harvested from logs or endpoint enumeration) to push spoofed or phishing notifications to that victim's device. This abuses the trust between the app and SNS/Pinpoint without ever compromising credentials.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data (device tokens, payload content) leaked via CloudWatch Logs",
+   "components": [
+    "CloudWatch Logs",
+    "Notification Processor Lambda",
+    "Error Handler Lambda",
+    "API Gateway"
+   ],
+   "description": "Default Lambda/API Gateway logging often includes full request/response bodies and stack traces; if notification_lambda or error_lambda logs the raw event (containing device tokens, Pinpoint endpoint IDs, or user identifiers) to CloudWatch (L1/L2/L3 flows), anyone with logs:GetLogEvents/logs:FilterLogEvents on that log group (e.g., a developer with broad IAM, or a misconfigured cross-account log export) can harvest tokens and replay them to send unauthorized pushes or build a user targeting list.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS Platform Endpoint / Pinpoint push credential theft or spoofing",
+   "components": [
+    "SNS",
+    "Pinpoint"
+   ],
+   "description": "APNs/FCM server credentials registered as SNS Platform Application settings or Pinpoint push credentials are high-value secrets; if the Lambda's environment variables or the Pinpoint project configuration are exposed (via the over-privileged role above, a misconfigured S3 config bucket, or console access by an over-permissioned IAM user), an attacker can exfiltrate these credentials and send push notifications directly to the app's entire user base outside this architecture entirely, bypassing all AWS-side controls.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB device-token table exposed to unauthorized read/write",
+   "components": [
+    "DynamoDB",
+    "Notification Processor Lambda"
+   ],
+   "description": "DynamoDB stores device tokens and notification state (step 3a); if table-level IAM policy is not scoped with condition keys/least privilege (e.g., any role with dynamodb:Scan on the table, or no encryption-at-rest with customer-managed KMS key), an attacker with any foothold in the account can bulk export all device tokens and user mappings, enabling mass spoofed-notification campaigns or a PII breach disclosure event.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SQS Error Queue message injection / poisoning",
+   "components": [
+    "SQS Error Queue",
+    "Error Handler Lambda"
+   ],
+   "description": "If the Error Queue's access policy allows any principal in the account (or a misconfigured public resource policy) to call sqs:SendMessage, an attacker can inject crafted messages directly into the queue, bypassing notification_lambda entirely. Depending on how error_lambda parses/deserializes queue messages (e.g., unsafe eval/pickle or SSRF-prone retry logic), this could trigger code execution, resource exhaustion, or corrupted error-handling state.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial of service via unthrottled API Gateway -> Lambda -> downstream fan-out",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS",
+    "Pinpoint",
+    "DynamoDB"
+   ],
+   "description": "Without per-key throttling/usage plans and Lambda reserved concurrency limits, a flood of requests to the public API endpoint ('1. API Request') causes notification_lambda to scale out and hammer SNS/Pinpoint publish APIs and DynamoDB writes, exhausting account SNS/Pinpoint send quotas and DynamoDB provisioned capacity. This can both rack up a large AWS bill and cause legitimate notifications to be throttled or dropped, a service-wide outage.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Error Handler Lambda over-permissioned or re-processes sensitive failed payloads insecurely",
+   "components": [
+    "Error Handler Lambda",
+    "SQS Error Queue",
+    "CloudWatch Logs"
+   ],
+   "description": "error_lambda consumes failed notification payloads from SQS, which may still contain device tokens and message bodies; if its IAM role is broader than read-from-this-queue-only (e.g., can also write to SNS/Pinpoint for retries) or if it logs the full message to CloudWatch for debugging (E2/L3 flow), a compromise of this lower-visibility component gives an attacker the same push-spoofing and data-disclosure capability as the main Lambda, while receiving less security scrutiny since it is 'just error handling.'",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Analytics data sink lacks equivalent access controls to primary data store",
+   "components": [
+    "Analytics"
+   ],
+   "description": "Usage/engagement data forwarded from notification_lambda (step 3b) may include user identifiers or device-level metadata; because this is a secondary, often lower-priority sink, it may not receive the same IAM scoping, encryption, or retention review as DynamoDB, making it a softer target for an attacker seeking user behavioral data or a pivot point for re-identifying users whose tokens were already harvested elsewhere.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CI/CD or console access compromise enabling Lambda code/config tampering",
+   "components": [
+    "Notification Processor Lambda",
+    "Error Handler Lambda",
+    "SNS",
+    "Pinpoint"
+   ],
+   "description": "Anyone with deploy access to this stack (CI/CD pipeline credentials or an IAM user with lambda:UpdateFunctionCode) can silently modify notification_lambda to exfiltrate device tokens to an external endpoint or redirect SNS/Pinpoint sends to attacker-controlled topics/endpoints. Because this is a backend supply-chain path rather than the public API, it would likely bypass API Gateway-focused monitoring and persist until a code review or drift-detection catches it.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Repudiation of notification send actions due to insufficient audit logging",
+   "components": [
+    "Notification Processor Lambda",
+    "SNS",
+    "Pinpoint",
+    "CloudWatch Logs"
+   ],
+   "description": "If CloudWatch logs only capture generic success/failure rather than who (which API key/caller identity) triggered each '4. Send Notification' action with what payload, there is no reliable audit trail to attribute abusive or spoofed sends to a specific caller. This weakens incident response after a spoofing or injection attack and could let an insider or compromised key holder deny responsibility for malicious push campaigns.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    \"API Gateway endpoint configuration and API keys/usage plans used to authorize mobile app requests\",\n    \"Notification Processor Lambda code, IAM execution role, and environment variables (SNS topic ARNs, Pinpoint project ID, table names)\",\n    \"Error Handler Lambda code and IAM execution role\",\n    \"DynamoDB table contents (device tokens, user/device identifiers, notification payloads, delivery status)\",\n    \"SNS topics and platform application endpoints (APNs/FCM credentials registered as SNS Platform Endpoints)\",\n    \"Pinpoint project configuration, campaign/segment data, and push credentials (APNs certificates/keys, FCM server keys) stored in Pinpoint\",\n    \"SQS Error Queue messages (may contain original failed notification payloads, including device tokens and message content)\",\n    \"Analytics service data (usage/engagement metrics, potentially containing user identifiers)\",\n    \"CloudWatch Logs (may leak device tokens, payload content, stack traces, or IAM role ARNs if logging is not sanitized)\",\n    \"End-user mobile devices as the ultimate recipients (integrity of what they display/execute from push payloads)\",\n    \"Trust relationship between notification_lambda and downstream AWS services (SNS, Pinpoint, DynamoDB) via its IAM role\"\n  ],\n  \"entry_points\": [\n    \"Mobile App -> API Gateway (public HTTPS endpoint accepting notification requests)\",\n    \"API Gateway -> notification_lambda invocation (request body/parameters become Lambda input)\",\n    \"SQS Error Queue -> error_lambda (any process, intended or malicious, that can enqueue messages into the Error Queue)\",\n    \"AWS Console/API access to Lambda, DynamoDB, SNS, Pinpoint, SQS, CloudWatch (via compromised IAM credentials or overly permissive roles)\",\n    \"SNS Platform Endpoints / Pinpoint push credentials (anyone who can register a new endpoint or push through the app's push credentials)\",\n    \"CloudWatch Logs read access (anyone with logs:GetLogEvents on the log groups)\",\n    \"Any CI/CD or deployment pipeline that pushes Lambda code or SNS/Pinpoint configuration changes\"\n  ],\n  \"trust_boundaries\": [\n    \"Public internet <-> API Gateway (unauthenticated/public-facing mobile app to AWS edge)\",\n    \"API Gateway <-> notification_lambda (API Gateway authorizer/throttling boundary before code execution)\",\n    \"notification_lambda <-> DynamoDB (application logic to persistent data store, enforced via IAM role scoping)\",\n    \"notification_lambda <-> SNS/Pinpoint (application to third-party push delivery, crossing into APNs/FCM-managed infrastructure outside AWS)\",\n    \"notification_lambda <-> SQS Error Queue <-> error_lambda (asynchronous boundary where queue could be written to by unintended sources)\",\n    \"AWS account/IAM boundary separating this service's roles from other workloads in the same account (lateral movement risk if roles are overly broad)\",\n    \"SNS/Pinpoint <-> end-user devices (AWS-controlled infrastructure to untrusted client devices, each app install is a separate trust domain)\",\n    \"All components <-> CloudWatch (logging boundary where sensitive data crosses from application context into a less-access-controlled observability store)\"\n  ],\n  \"attackers\": [\n    \"Unauthenticated external attacker hitting the public API Gateway endpoint directly (bypassing or abusing the mobile app) - focused on injection, auth bypass, cost/DoS abuse\",\n    \"Malicious or compromised mobile app user/device (reverse-engineered API key, stolen device token, rooted/jailbroken client) - focused on impersonating other users or spoofing device registrations\",\n    \"Insider or compromised CI/CD pipeline with deploy access to Lambda/SNS/Pinpoint configuration - focused on supply-chain code injection or credential exfiltration\",\n    \"Attacker who has obtained leaked/overly broad IAM credentials for the Lambda execution role (e.g., via SSRF, dependency compromise, or exposed secrets) - focused on lateral movement to DynamoDB, SNS, Pinpoint\",\n    \"Attacker with read access to CloudWatch Logs (via misconfigured IAM policy or log export) - focused on harvesting device tokens or push credentials from logs\",\n    \"External attacker targeting push notification delivery itself (SNS Platform Endpoint enumeration/spoofing, or stolen APNs/FCM credentials) - focused on sending spoofed/phishing push notifications to real users\",\n    \"Attacker abusing the asynchronous Error Queue path - focused on message injection or poisoning to trigger unintended error_lambda behavior or resource exhaustion\"\n  ],\n  \"steps\": [\n    \"1. Analyze the public entry point first: API Gateway authentication/authorization (API keys, usage plans, resource policies, throttling) since it is the only internet-facing boundary and gates everything downstream\",\n    \"2. Analyze notification_lambda's input handling and IAM role scoping, since it is the central component with write access to DynamoDB, SNS, Pinpoint, and SQS - check for injection, over-privileged IAM policy, and SSRF/credential exposure\",\n    \"3. Analyze DynamoDB access controls and data sensitivity (device tokens, PII) - check encryption at rest, least-privilege access, and whether any other principal beyond notification_lambda can read/write\",\n    \"4. Analyze SNS/Pinpoint push credential storage and endpoint management - check how APNs/FCM credentials are stored/rotated and whether endpoint registration can be spoofed or enumerated by unauthorized parties\",\n    \"5. Analyze the asynchronous error path (SQS Error Queue -> error_lambda) - check queue access policy (who can send/receive), message replay/poisoning risks, and error_lambda's own IAM role scope\",\n    \"6. Analyze the Analytics integration for data sensitivity and access control, since it's a secondary data sink that may be less tightly governed\",\n    \"7. Analyze CloudWatch Logs last - review log content for leaked secrets/PII and verify log group access policies, since logging is a cross-cutting concern that touches every other component\",\n    \"8. Finally, review the overall IAM trust boundary across the account - verify no role has broader-than-needed cross-service access and that no single compromised credential enables full compromise of the notification pipeline\"\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 2254,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 1359,
+    "factory_credits": 10672,
+    "thinking_tokens": 0,
+    "ttft_ms": 2740
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated/weak API Gateway authorization allows arbitrary notification requests\", \"components\": [\"API Gateway\", \"Mobile App\", \"Notification Processor Lambda\"], \"description\": \"If API Gateway relies only on a static API key or usage plan rather than a per-user authorizer (Cognito/IAM/Lambda authorizer), an attacker who extracts the API key from the mobile app binary or network traffic can call the '2. Process Request' endpoint directly, impersonating any user. This lets them trigger arbitrary push sends, enumerate or write other users' records in DynamoDB, and run up Pinpoint/SNS costs.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Over-privileged Notification Processor Lambda IAM role enables lateral movement\", \"components\": [\"Notification Processor Lambda\", \"DynamoDB\", \"SNS\", \"Pinpoint\", \"SQS Error Queue\"], \"description\": \"notification_lambda is granted write access to DynamoDB, publish rights to SNS/Pinpoint, and send rights to the Error Queue; if the execution role is scoped broadly (e.g., dynamodb:* or sns:* on all resources instead of specific ARNs) a code-level compromise (vulnerable dependency, injection in the request body) lets an attacker pivot to read/write any table or push arbitrary messages account-wide. This turns a single Lambda compromise into full control of the notification pipeline.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Device token / payload injection via unvalidated API Gateway request body\", \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS\", \"Pinpoint\"], \"description\": \"The Lambda takes the API request body (device token, target user, message content) and forwards it almost directly to SNS Publish / Pinpoint SendMessages; without strict schema validation and allow-listing, an attacker can supply a device token belonging to another user (harvested from logs or endpoint enumeration) to push spoofed or phishing notifications to that victim's device. This abuses the trust between the app and SNS/Pinpoint without ever compromising credentials.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Sensitive data (device tokens, payload content) leaked via CloudWatch Logs\", \"components\": [\"CloudWatch Logs\", \"Notification Processor Lambda\", \"Error Handler Lambda\", \"API Gateway\"], \"description\": \"Default Lambda/API Gateway logging often includes full request/response bodies and stack traces; if notification_lambda or error_lambda logs the raw event (containing device tokens, Pinpoint endpoint IDs, or user identifiers) to CloudWatch (L1/L2/L3 flows), anyone with logs:GetLogEvents/logs:FilterLogEvents on that log group (e.g., a developer with broad IAM, or a misconfigured cross-account log export) can harvest tokens and replay them to send unauthorized pushes or build a user targeting list.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SNS Platform Endpoint / Pinpoint push credential theft or spoofing\", \"components\": [\"SNS\", \"Pinpoint\"], \"description\": \"APNs/FCM server credentials registered as SNS Platform Application settings or Pinpoint push credentials are high-value secrets; if the Lambda's environment variables or the Pinpoint project configuration are exposed (via the over-privileged role above, a misconfigured S3 config bucket, or console access by an over-permissioned IAM user), an attacker can exfiltrate these credentials and send push notifications directly to the app's entire user base outside this architecture entirely, bypassing all AWS-side controls.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"DynamoDB device-token table exposed to unauthorized read/write\", \"components\": [\"DynamoDB\", \"Notification Processor Lambda\"], \"description\": \"DynamoDB stores device tokens and notification state (step 3a); if table-level IAM policy is not scoped with condition keys/least privilege (e.g., any role with dynamodb:Scan on the table, or no encryption-at-rest with customer-managed KMS key), an attacker with any foothold in the account can bulk export all device tokens and user mappings, enabling mass spoofed-notification campaigns or a PII breach disclosure event.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"SQS Error Queue message injection / poisoning\", \"components\": [\"SQS Error Queue\", \"Error Handler Lambda\"], \"description\": \"If the Error Queue's access policy allows any principal in the account (or a misconfigured public resource policy) to call sqs:SendMessage, an attacker can inject crafted messages directly into the queue, bypassing notification_lambda entirely. Depending on how error_lambda parses/deserializes queue messages (e.g., unsafe eval/pickle or SSRF-prone retry logic), this could trigger code execution, resource exhaustion, or corrupted error-handling state.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Denial of service via unthrottled API Gateway -> Lambda -> downstream fan-out\", \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS\", \"Pinpoint\", \"DynamoDB\"], \"description\": \"Without per-key throttling/usage plans and Lambda reserved concurrency limits, a flood of requests to the public API endpoint ('1. API Request') causes notification_lambda to scale out and hammer SNS/Pinpoint publish APIs and DynamoDB writes, exhausting account SNS/Pinpoint send quotas and DynamoDB provisioned capacity. This can both rack up a large AWS bill and cause legitimate notifications to be throttled or dropped, a service-wide outage.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Error Handler Lambda over-permissioned or re-processes sensitive failed payloads insecurely\", \"components\": [\"Error Handler Lambda\", \"SQS Error Queue\", \"CloudWatch Logs\"], \"description\": \"error_lambda consumes failed notification payloads from SQS, which may still contain device tokens and message bodies; if its IAM role is broader than read-from-this-queue-only (e.g., can also write to SNS/Pinpoint for retries) or if it logs the full message to CloudWatch for debugging (E2/L3 flow), a compromise of this lower-visibility component gives an attacker the same push-spoofing and data-disclosure capability as the main Lambda, while receiving less security scrutiny since it is 'just error handling.'\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Analytics data sink lacks equivalent access controls to primary data store\", \"components\": [\"Analytics\"], \"description\": \"Usage/engagement data forwarded from notification_lambda (step 3b) may include user identifiers or device-level metadata; because this is a secondary, often lower-priority sink, it may not receive the same IAM scoping, encryption, or retention review as DynamoDB, making it a softer target for an attacker seeking user behavioral data or a pivot point for re-identifying users whose tokens were already harvested elsewhere.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"CI/CD or console access compromise enabling Lambda code/config tampering\", \"components\": [\"Notification Processor Lambda\", \"Error Handler Lambda\", \"SNS\", \"Pinpoint\"], \"description\": \"Anyone with deploy access to this stack (CI/CD pipeline credentials or an IAM user with lambda:UpdateFunctionCode) can silently modify notification_lambda to exfiltrate device tokens to an external endpoint or redirect SNS/Pinpoint sends to attacker-controlled topics/endpoints. Because this is a backend supply-chain path rather than the public API, it would likely bypass API Gateway-focused monitoring and persist until a code review or drift-detection catches it.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Repudiation\"]}, {\"name\": \"Repudiation of notification send actions due to insufficient audit logging\", \"components\": [\"Notification Processor Lambda\", \"SNS\", \"Pinpoint\", \"CloudWatch Logs\"], \"description\": \"If CloudWatch logs only capture generic success/failure rather than who (which API key/caller identity) triggered each '4. Send Notification' action with what payload, there is no reliable audit trail to attribute abusive or spoofed sends to a specific caller. This weakens incident response after a spoofing or injection attack and could let an insider or compromised key holder deny responsibility for malicious push campaigns.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "output_tokens": 3016,
+    "cache_read_input_tokens": 3682,
+    "cache_creation_input_tokens": 3533,
+    "factory_credits": 15894,
+    "thinking_tokens": 0,
+    "ttft_ms": 2268
+   },
+   "finish": "stop"
+  }
+ ]
+}

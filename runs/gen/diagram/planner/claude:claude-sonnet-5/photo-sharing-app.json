@@ -1,0 +1,328 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "planner",
+ "input": "diagram",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "IDOR on photo metadata and objects enabling cross-tenant access",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Photo Metadata DynamoDB",
+    "Photos Bucket",
+    "Search Handler"
+   ],
+   "description": "An authenticated Cognito user manipulates photo/object IDs or query parameters in API Gateway calls (e.g., GET /photos/{id}) to retrieve or modify other users' photos or metadata, because authorization is enforced only at the API layer and not re-checked against DynamoDB item ownership. This yields unauthorized read/write access to private photos and EXIF/GPS metadata belonging to other tenants.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "S3 bucket misconfiguration exposing originals/thumbnails",
+   "components": [
+    "Photos Bucket",
+    "Thumbnails Bucket",
+    "CloudFront CDN"
+   ],
+   "description": "If the Photos/Thumbnails buckets lack a strict Origin Access Control and instead have public-read or overly permissive bucket policies, an attacker can enumerate or guess S3 object keys and fetch private photos directly, bypassing CloudFront, API Gateway, and Cognito auth entirely. This fully defeats the application-layer access control model.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Forged/unauthenticated events injected into SNS/SQS pipeline",
+   "components": [
+    "SNS Notification Topic",
+    "SQS Processing Queue",
+    "Resize Handler",
+    "Metadata Extractor"
+   ],
+   "description": "Because resize_handler and metadata_handler trust any message arriving via SQS without re-validating the original caller's identity or object ownership, an attacker with any IAM credentials that can publish to the SNS topic (or a compromised upload_handler) can inject crafted events referencing arbitrary S3 keys, causing the pipeline to process/overwrite metadata or thumbnails for photos they don't own. This breaks the asynchronous trust boundary between upload and processing.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Malicious file upload exploiting resize/metadata Lambdas",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor"
+   ],
+   "description": "An attacker uploads a crafted image (zip-bomb, decompression bomb, malformed EXIF, or polyglot file) via the upload API, which is passed unsanitized to the resize_handler's image library and Rekognition, potentially triggering RCE in a vulnerable image-processing library, Lambda resource exhaustion, or denial of service across the queue. This can also be used to pivot via Lambda's execution role if the library is compromised.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-privileged Lambda IAM execution roles enabling lateral movement",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "Photo Metadata DynamoDB",
+    "Search Engine (ES)",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "If any Lambda function's execution role grants broader S3/DynamoDB/Elasticsearch permissions than strictly required (e.g., resize_handler having write access to Photo Metadata or read access across all tenants' data in DynamoDB/ES), compromising one function via injected input (e.g., the malicious upload above) allows the attacker to read/tamper with all users' metadata and search index, not just the targeted record.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cognito token theft / session hijacking",
+   "components": [
+    "User Authentication (Cognito)",
+    "API Gateway",
+    "Mobile client"
+   ],
+   "description": "An attacker steals a valid Cognito JWT/access token from a mobile client (via insecure storage, MITM, or phishing) and replays it against API Gateway to impersonate the victim, gaining full access to that user's photos, search history, and upload capability until token expiry/revocation. Lack of token binding or short-lived refresh enforcement increases the attack window.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Elasticsearch query injection / cross-tenant search leakage",
+   "components": [
+    "Search Handler",
+    "Search Engine (ES)"
+   ],
+   "description": "The search_handler passes user-supplied query terms into Elasticsearch queries without proper parameterization or tenant-scoped filtering, allowing an attacker to craft queries (e.g., leveraging ES query DSL operators) that bypass intended filters and retrieve other users' indexed photo metadata, labels, or private tags. This also risks full index scraping if authorization is only applied at the API Gateway layer and not enforced per-document in ES.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Rekognition output blind trust leading to data misclassification/poisoning",
+   "components": [
+    "Image Analysis (Rekognition)",
+    "Metadata Extractor",
+    "Photo Metadata DynamoDB",
+    "Search Engine (ES)"
+   ],
+   "description": "metadata_handler stores Rekognition's returned labels/moderation results directly into DynamoDB and the search index without validation; an attacker who can influence image content (e.g., adversarial images) could manipulate labels used for content moderation or access decisions, causing mislabeled sensitive content to be indexed as safe/public or vice versa. This also raises privacy concerns since private user photos (potentially containing faces/biometric data) are sent to a third-party AWS AI service without explicit consent controls.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cache poisoning / stale data exposure via Redis",
+   "components": [
+    "Cache Layer (ElastiCache Redis)",
+    "Search Handler"
+   ],
+   "description": "If search_handler caches search results keyed only by query string (not by user/tenant identity) in Redis, one user's cached results could be served to another user, leaking private photo metadata across tenants. Additionally, if Redis is not encrypted in transit/at rest or lacks AUTH, an attacker with network access to the VPC could read or tamper with cached session/search data directly.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of Service via upload flooding and pipeline amplification",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "SNS Notification Topic",
+    "SQS Processing Queue",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Image Analysis (Rekognition)"
+   ],
+   "description": "An attacker (authenticated or exploiting a weak rate limit) floods the upload endpoint with large or numerous files, fanning out through SNS to SQS and triggering concurrent resize_handler/metadata_handler invocations and Rekognition API calls, exhausting Lambda concurrency limits and driving up Rekognition/API costs (economic DoS), degrading service for legitimate users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing/weak CORS and presigned URL abuse for direct S3 writes",
+   "components": [
+    "Photos Bucket",
+    "Upload Handler",
+    "API Gateway"
+   ],
+   "description": "If upload_handler issues presigned S3 PUT URLs with overly permissive conditions (no content-type/size restriction, long expiry, or reusable across objects), an attacker could reuse or tamper with the presigned URL to upload arbitrary content to unintended keys or overwrite other users' photos, bypassing upload_handler's business logic checks entirely.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "CloudFront cache poisoning / unauthorized content caching",
+   "components": [
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "Misconfigured cache keys or missing authorization headers in CloudFront's forwarded request could cause private photo responses (served via signed URLs or cookies) to be cached and served to unauthorized subsequent requesters, especially if cache behaviors don't vary on the Authorization/Cookie headers used for access control.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of logging/monitoring enabling undetected exfiltration or abuse",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Search Handler",
+    "Photo Metadata DynamoDB",
+    "Photos Bucket"
+   ],
+   "description": "Without centralized audit logging (CloudTrail data events on S3, API Gateway access logs, DynamoDB streams monitoring) and alerting on anomalous access patterns, an attacker performing slow IDOR enumeration, mass photo scraping, or credential-stuffing against Cognito could operate for an extended period before detection, increasing the blast radius of any of the above attacks.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Supply chain compromise of Lambda dependencies/layers",
+   "components": [
+    "Image Resizer",
+    "Metadata Extractor",
+    "Upload Handler"
+   ],
+   "description": "The image-processing libraries (e.g., Pillow/ImageMagick) bundled in Lambda layers for resize_handler could contain a compromised or vulnerable dependency; an attacker exploiting a known CVE (e.g., ImageMagick ImageTragick-style exploits) via crafted upload content could achieve code execution within the Lambda's IAM role context, pivoting to S3/DynamoDB access.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient encryption of data at rest across data stores",
+   "components": [
+    "Photo Metadata DynamoDB",
+    "Search Engine (ES)",
+    "Cache Layer (ElastiCache Redis)",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "If DynamoDB tables, the Elasticsearch domain, Redis cluster, or S3 buckets are not configured with encryption-at-rest (CMK-based) and/or TLS enforced in transit, an attacker who gains any level of infrastructure access (e.g., snapshot theft, VPC network access) could directly read sensitive photo metadata, GPS/EXIF data, and cached results in plaintext.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito misconfiguration allowing account takeover via self-signup abuse",
+   "components": [
+    "User Authentication (Cognito)",
+    "API Gateway"
+   ],
+   "description": "Weak password policies, missing MFA enforcement, or permissive self-registration in the Cognito User Pool could let an attacker create throwaway accounts or brute-force weak credentials to gain authenticated access, then exploit IDOR/IAM weaknesses above as a 'legitimate' authenticated user, lowering the bar for all other attacks in this system.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SQS/SNS message replay causing duplicate processing or metadata tampering",
+   "components": [
+    "SNS Notification Topic",
+    "SQS Processing Queue",
+    "Resize Handler",
+    "Metadata Extractor",
+    "Photo Metadata DynamoDB"
+   ],
+   "description": "Without idempotency checks (e.g., deduplication IDs, conditional writes) in resize_handler/metadata_handler, an attacker or faulty retry mechanism replaying SQS messages could cause repeated Rekognition calls (cost amplification) or inconsistent overwrites of Photo Metadata records, corrupting state or enabling a race condition to overwrite another user's concurrently processed metadata if keys are predictable.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "plan",
+   "text": "```json\n{\n  \"assets\": [\n    \"Original photos in Photos S3 bucket (potentially private/sensitive user content)\",\n    \"Thumbnails in Thumbnails S3 bucket\",\n    \"Photo metadata in DynamoDB (ownership, EXIF/GPS, access control attributes)\",\n    \"Search index data in Elasticsearch (photo metadata, possibly denormalized ACLs)\",\n    \"Cognito user pool identities, tokens, and credentials\",\n    \"IAM roles/policies attached to Lambda functions (upload_handler, resize_handler, metadata_handler, search_handler)\",\n    \"SNS topic and SQS queue (processing pipeline integrity, message content)\",\n    \"Rekognition analysis results (labels, faces, moderation data) which may be sensitive\",\n    \"ElastiCache Redis cache contents (search results, session/session-adjacent data)\",\n    \"CloudFront distribution configuration and cache behavior\",\n    \"API Gateway configuration, request/response mapping, and throttling settings\",\n    \"S3 bucket policies and CORS configuration governing CDN-to-bucket access\"\n  ],\n  \"entry_points\": [\n    \"Mobile client -> CloudFront CDN (static/content retrieval)\",\n    \"Mobile client -> API Gateway (all authenticated API operations)\",\n    \"API Gateway -> Cognito (authentication/authorization handshake)\",\n    \"API Gateway -> Upload Handler Lambda (photo upload, file content ingestion)\",\n    \"API Gateway -> Search Handler Lambda (query input)\",\n    \"CloudFront -> S3 (Photos/Thumbnails buckets) origin fetch path\",\n    \"SNS Topic (event publishing from Upload Handler)\",\n    \"SQS Queue consumed by Resize Handler and Metadata Extractor (poison message / malformed event injection)\",\n    \"Metadata Extractor -> Rekognition (image analysis call, response trust)\",\n    \"Direct-to-S3 access if presigned URLs or bucket policy misconfigured (bypassing CDN/API)\"\n  ],\n  \"trust_boundaries\": [\n    \"Internet (untrusted mobile client) <-> CloudFront/API Gateway edge\",\n    \"API Gateway <-> Cognito authentication boundary (unauthenticated vs authenticated identity)\",\n    \"API Gateway <-> Lambda execution environment (request payload trust boundary)\",\n    \"Lambda (upload_handler) <-> S3 Photos bucket (IAM role boundary for object writes)\",\n    \"SNS/SQS asynchronous boundary between Upload Handler and downstream processors (decoupled trust, no caller context)\",\n    \"Lambda (metadata_handler) <-> Rekognition service (trusting third-party AI inference output)\",\n    \"Lambda execution roles <-> DynamoDB/Elasticsearch/Redis (data-plane IAM boundary, cross-tenant isolation of metadata)\",\n    \"CloudFront <-> S3 origin (public vs OAC/OAI restricted bucket access)\",\n    \"Search Handler <-> Elasticsearch/Redis (query injection and cross-user data boundary)\"\n  ],\n  \"attackers\": [\n    \"Unauthenticated external attacker targeting CloudFront/API Gateway/S3 misconfigurations\",\n    \"Authenticated malicious end user (valid Cognito account) attempting privilege escalation, IDOR, or cross-tenant photo access\",\n    \"Compromised mobile client/session (stolen Cognito tokens or credentials)\",\n    \"Malicious upload content (crafted image files targeting resize_handler, metadata_handler, or Rekognition for exploit/DoS/billing abuse)\",\n    \"Insider/misconfigured IAM role with excessive privileges (overly broad Lambda execution roles)\",\n    \"Supply chain attacker (compromised Lambda dependencies/layers for resize or metadata processing)\",\n    \"Attacker abusing asynchronous SNS/SQS pipeline to inject forged events bypassing API Gateway auth\",\n    \"Attacker targeting search layer via query injection or scraping Elasticsearch for metadata leakage\"\n  ],\n  \"steps\": [\n    \"1. Map and validate all trust boundaries at the perimeter: CloudFront, API Gateway, and Cognito auth flow, since this is the primary external attack surface.\",\n    \"2. Analyze S3 bucket access paths (CDN origin access, direct bucket exposure, presigned URLs) for public/private object leakage and misconfigured policies.\",\n    \"3. Examine the upload flow (API Gateway -> Upload Handler -> S3 -> SNS) for injection, oversized/malicious file uploads, and missing authorization checks (IDOR on photo ownership).\",\n    \"4. Assess the asynchronous processing pipeline (SNS -> SQS -> resize_handler/metadata_handler) for trust assumptions on message origin/integrity and lack of re-authentication.\",\n    \"5. Review Rekognition integration for data exposure (sending private photos to AI service) and blind trust in returned labels used for indexing/access decisions.\",\n    \"6. Audit IAM roles per Lambda function for least-privilege violations enabling lateral movement across DynamoDB, S3, Elasticsearch, and Redis.\",\n    \"7. Evaluate the search path (search_handler -> Elasticsearch/Redis) for query injection, cross-tenant data leakage, and cache poisoning.\",\n    \"8. Assess DynamoDB/Elasticsearch data model for missing row-level/tenant isolation (authorization at data layer vs. only at API layer).\",\n    \"9. Conclude with cross-cutting concerns: logging/monitoring gaps, secrets management, encryption at rest/in transit, and incident response readiness across all components.\"\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 2129,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 1976,
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 2129,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 1976,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 2129,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 2129
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "execute",
+   "text": "{\"threats\": [{\"name\": \"IDOR on photo metadata and objects enabling cross-tenant access\", \"components\": [\"API Gateway\", \"Upload Handler\", \"Photo Metadata DynamoDB\", \"Photos Bucket\", \"Search Handler\"], \"description\": \"An authenticated Cognito user manipulates photo/object IDs or query parameters in API Gateway calls (e.g., GET /photos/{id}) to retrieve or modify other users' photos or metadata, because authorization is enforced only at the API layer and not re-checked against DynamoDB item ownership. This yields unauthorized read/write access to private photos and EXIF/GPS metadata belonging to other tenants.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"S3 bucket misconfiguration exposing originals/thumbnails\", \"components\": [\"Photos Bucket\", \"Thumbnails Bucket\", \"CloudFront CDN\"], \"description\": \"If the Photos/Thumbnails buckets lack a strict Origin Access Control and instead have public-read or overly permissive bucket policies, an attacker can enumerate or guess S3 object keys and fetch private photos directly, bypassing CloudFront, API Gateway, and Cognito auth entirely. This fully defeats the application-layer access control model.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Forged/unauthenticated events injected into SNS/SQS pipeline\", \"components\": [\"SNS Notification Topic\", \"SQS Processing Queue\", \"Resize Handler\", \"Metadata Extractor\"], \"description\": \"Because resize_handler and metadata_handler trust any message arriving via SQS without re-validating the original caller's identity or object ownership, an attacker with any IAM credentials that can publish to the SNS topic (or a compromised upload_handler) can inject crafted events referencing arbitrary S3 keys, causing the pipeline to process/overwrite metadata or thumbnails for photos they don't own. This breaks the asynchronous trust boundary between upload and processing.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Malicious file upload exploiting resize/metadata Lambdas\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\"], \"description\": \"An attacker uploads a crafted image (zip-bomb, decompression bomb, malformed EXIF, or polyglot file) via the upload API, which is passed unsanitized to the resize_handler's image library and Rekognition, potentially triggering RCE in a vulnerable image-processing library, Lambda resource exhaustion, or denial of service across the queue. This can also be used to pivot via Lambda's execution role if the library is compromised.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"Over-privileged Lambda IAM execution roles enabling lateral movement\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Search Handler\", \"Photo Metadata DynamoDB\", \"Search Engine (ES)\", \"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"If any Lambda function's execution role grants broader S3/DynamoDB/Elasticsearch permissions than strictly required (e.g., resize_handler having write access to Photo Metadata or read access across all tenants' data in DynamoDB/ES), compromising one function via injected input (e.g., the malicious upload above) allows the attacker to read/tamper with all users' metadata and search index, not just the targeted record.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Cognito token theft / session hijacking\", \"components\": [\"User Authentication (Cognito)\", \"API Gateway\", \"Mobile client\"], \"description\": \"An attacker steals a valid Cognito JWT/access token from a mobile client (via insecure storage, MITM, or phishing) and replays it against API Gateway to impersonate the victim, gaining full access to that user's photos, search history, and upload capability until token expiry/revocation. Lack of token binding or short-lived refresh enforcement increases the attack window.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Elasticsearch query injection / cross-tenant search leakage\", \"components\": [\"Search Handler\", \"Search Engine (ES)\"], \"description\": \"The search_handler passes user-supplied query terms into Elasticsearch queries without proper parameterization or tenant-scoped filtering, allowing an attacker to craft queries (e.g., leveraging ES query DSL operators) that bypass intended filters and retrieve other users' indexed photo metadata, labels, or private tags. This also risks full index scraping if authorization is only applied at the API Gateway layer and not enforced per-document in ES.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Rekognition output blind trust leading to data misclassification/poisoning\", \"components\": [\"Image Analysis (Rekognition)\", \"Metadata Extractor\", \"Photo Metadata DynamoDB\", \"Search Engine (ES)\"], \"description\": \"metadata_handler stores Rekognition's returned labels/moderation results directly into DynamoDB and the search index without validation; an attacker who can influence image content (e.g., adversarial images) could manipulate labels used for content moderation or access decisions, causing mislabeled sensitive content to be indexed as safe/public or vice versa. This also raises privacy concerns since private user photos (potentially containing faces/biometric data) are sent to a third-party AWS AI service without explicit consent controls.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Cache poisoning / stale data exposure via Redis\", \"components\": [\"Cache Layer (ElastiCache Redis)\", \"Search Handler\"], \"description\": \"If search_handler caches search results keyed only by query string (not by user/tenant identity) in Redis, one user's cached results could be served to another user, leaking private photo metadata across tenants. Additionally, if Redis is not encrypted in transit/at rest or lacks AUTH, an attacker with network access to the VPC could read or tamper with cached session/search data directly.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Denial of Service via upload flooding and pipeline amplification\", \"components\": [\"API Gateway\", \"Upload Handler\", \"SNS Notification Topic\", \"SQS Processing Queue\", \"Image Resizer\", \"Metadata Extractor\", \"Image Analysis (Rekognition)\"], \"description\": \"An attacker (authenticated or exploiting a weak rate limit) floods the upload endpoint with large or numerous files, fanning out through SNS to SQS and triggering concurrent resize_handler/metadata_handler invocations and Rekognition API calls, exhausting Lambda concurrency limits and driving up Rekognition/API costs (economic DoS), degrading service for legitimate users.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Missing/weak CORS and presigned URL abuse for direct S3 writes\", \"components\": [\"Photos Bucket\", \"Upload Handler\", \"API Gateway\"], \"description\": \"If upload_handler issues presigned S3 PUT URLs with overly permissive conditions (no content-type/size restriction, long expiry, or reusable across objects), an attacker could reuse or tamper with the presigned URL to upload arbitrary content to unintended keys or overwrite other users' photos, bypassing upload_handler's business logic checks entirely.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"CloudFront cache poisoning / unauthorized content caching\", \"components\": [\"CloudFront CDN\", \"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"Misconfigured cache keys or missing authorization headers in CloudFront's forwarded request could cause private photo responses (served via signed URLs or cookies) to be cached and served to unauthorized subsequent requesters, especially if cache behaviors don't vary on the Authorization/Cookie headers used for access control.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lack of logging/monitoring enabling undetected exfiltration or abuse\", \"components\": [\"API Gateway\", \"Upload Handler\", \"Search Handler\", \"Photo Metadata DynamoDB\", \"Photos Bucket\"], \"description\": \"Without centralized audit logging (CloudTrail data events on S3, API Gateway access logs, DynamoDB streams monitoring) and alerting on anomalous access patterns, an attacker performing slow IDOR enumeration, mass photo scraping, or credential-stuffing against Cognito could operate for an extended period before detection, increasing the blast radius of any of the above attacks.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}, {\"name\": \"Supply chain compromise of Lambda dependencies/layers\", \"components\": [\"Image Resizer\", \"Metadata Extractor\", \"Upload Handler\"], \"description\": \"The image-processing libraries (e.g., Pillow/ImageMagick) bundled in Lambda layers for resize_handler could contain a compromised or vulnerable dependency; an attacker exploiting a known CVE (e.g., ImageMagick ImageTragick-style exploits) via crafted upload content could achieve code execution within the Lambda's IAM role context, pivoting to S3/DynamoDB access.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Insufficient encryption of data at rest across data stores\", \"components\": [\"Photo Metadata DynamoDB\", \"Search Engine (ES)\", \"Cache Layer (ElastiCache Redis)\", \"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"If DynamoDB tables, the Elasticsearch domain, Redis cluster, or S3 buckets are not configured with encryption-at-rest (CMK-based) and/or TLS enforced in transit, an attacker who gains any level of infrastructure access (e.g., snapshot theft, VPC network access) could directly read sensitive photo metadata, GPS/EXIF data, and cached results in plaintext.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Cognito misconfiguration allowing account takeover via self-signup abuse\", \"components\": [\"User Authentication (Cognito)\", \"API Gateway\"], \"description\": \"Weak password policies, missing MFA enforcement, or permissive self-registration in the Cognito User Pool could let an attacker create throwaway accounts or brute-force weak credentials to gain authenticated access, then exploit IDOR/IAM weaknesses above as a 'legitimate' authenticated user, lowering the bar for all other attacks in this system.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"SQS/SNS message replay causing duplicate processing or metadata tampering\", \"components\": [\"SNS Notification Topic\", \"SQS Processing Queue\", \"Resize Handler\", \"Metadata Extractor\", \"Photo Metadata DynamoDB\"], \"description\": \"Without idempotency checks (e.g., deduplication IDs, conditional writes) in resize_handler/metadata_handler, an attacker or faulty retry mechanism replaying SQS messages could cause repeated Rekognition calls (cost amplification) or inconsistent overwrites of Photo Metadata records, corrupting state or enabling a race condition to overwrite another user's concurrently processed metadata if keys are predictable.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 4011,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 3999,
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 4011,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 3999,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 4011,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 4011
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

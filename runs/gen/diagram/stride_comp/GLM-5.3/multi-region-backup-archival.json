@@ -1,0 +1,356 @@
+{
+ "system": "multi-region-backup-archival",
+ "setup": "stride_comp",
+ "input": "diagram",
+ "model": "GLM-5.3",
+ "threats": [
+  {
+   "name": "Cross-region destruction of the S3 backup archive",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket (Replication Target)",
+    "Storage Gateway",
+    "Cloud Resources (EC2)"
+   ],
+   "description": "Any principal that obtains write or delete access to the Primary S3 Bucket, for example via the Storage Gateway's IAM role or the Cloud Resources' EC2 instance profile, can overwrite or mass-delete every backup object: on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups. Without S3 Object Lock or versioning with MFA delete nothing prevents the deletion, and cross-region replication dutifully propagates it to the Secondary S3 Bucket in us-east-1, destroying the last clean copy. The same configuration access can rewrite the lifecycle policy to expire objects after one day, deleting the archive with no object-level delete events to alert on.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "AWS Backup plan tampering and recovery point deletion",
+   "components": [
+    "AWS Backup",
+    "Cloud Resources (EC2)",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table"
+   ],
+   "description": "An attacker with backup:UpdateBackupPlan or backup:DeleteRecoveryPoint shortens retention, removes copy actions, or deletes existing recovery points for the Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table. Without AWS Backup Vault Lock in compliance mode the deletion is immediate and irreversible, so a subsequent ransomware or destructive event in us-west-2 has no recovery path. This pairs naturally with destruction of the S3 archive to eliminate every copy at once.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Ransomware tampering with data before it is backed up",
+   "components": [
+    "On-Premises Servers",
+    "Cloud Resources (EC2)",
+    "Storage Gateway",
+    "Primary S3 Bucket"
+   ],
+   "description": "Ransomware or a malicious insider on the On-Premises Servers encrypts or corrupts payloads before the Storage Gateway uploads them, and the same is possible on Cloud Resources by planting backdoors or altered data before AWS Backup's scheduled job captures the volume. The poisoned objects land in the Primary S3 Bucket and are cross-region replicated to us-east-1, so both regions hold unusable copies that look healthy. The damage is discovered only when a restore fails exactly when it is needed.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Stolen machine-identity credentials impersonate trusted backup writers",
+   "components": [
+    "Storage Gateway",
+    "Cloud Resources (EC2)",
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket (Replication Target)"
+   ],
+   "description": "The Storage Gateway's IAM role and the Cloud Resources' EC2 instance profile both hold write access to the Primary S3 Bucket; an attacker steals these credentials, for example via an SSRF bug on an EC2 instance querying the IMDSv1 metadata endpoint, and then writes to the bucket as a trusted principal from anywhere, overwriting real backup objects with ransomware-encrypted versions that replication propagates to us-east-1. Compromising the S3 replication role similarly lets an attacker upload forged objects into the Secondary S3 Bucket, so disaster-recovery restores pull attacker-controlled data. Any over-scoped permissions on these roles become an escalation path in the account.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Silent backup suppression across the pipeline",
+   "components": [
+    "On-Premises Servers",
+    "Storage Gateway",
+    "Cloud Resources (EC2)",
+    "AWS Backup"
+   ],
+   "description": "An attacker stops the backup agent on the On-Premises Servers, powers off the Storage Gateway VM or fills its cache and upload-buffer disks so uploads stall, or kills the SSM agent and backup hooks on Cloud Resources so AWS Backup jobs fail while looking like routine errors. Backups silently stop while the business believes it is protected, and the shared machine identities make it hard to prove who disabled the agent. The gap is discovered only at restore time.",
+   "stride": [
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Replication retarget exfiltration",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket (Replication Target)"
+   ],
+   "description": "An attacker with s3:PutReplicationConfiguration on the Primary S3 Bucket changes the cross-region replication destination from the Secondary S3 Bucket to a bucket they control. Every subsequently uploaded backup object, including on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups, is silently copied to attacker-controlled storage while the traffic looks like normal replication. This exfiltrates the organization's most sensitive archive in a single configuration change.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Rogue replica enrollment turns replication into an exfiltration feed",
+   "components": [
+    "Aurora Primary Cluster",
+    "Aurora Secondary Cluster",
+    "DynamoDB Primary Table",
+    "DynamoDB Replica Table"
+   ],
+   "description": "An attacker with Aurora global-database permissions attaches their own cluster to the global database alongside the legitimate Aurora Secondary Cluster, or with global-table permissions adds a new DynamoDB replica table in a poorly monitored region. The Aurora Primary Cluster then streams its redo logs and the DynamoDB Primary Table replicates every item-level change to the attacker's resource, providing a continuous real-time copy of production data. The exfiltration never touches the primary endpoints and evades us-west-2 monitoring.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Database tampering propagated to the DR copies by global replication",
+   "components": [
+    "Aurora Primary Cluster",
+    "Aurora Secondary Cluster",
+    "DynamoDB Primary Table",
+    "DynamoDB Replica Table"
+   ],
+   "description": "An attacker with SQL write access to the Aurora Primary Cluster or item write access to the DynamoDB Primary Table corrupts or encrypts data via stolen credentials or injection through Cloud Resources. Aurora Global Database replays the redo stream to the Aurora Secondary Cluster and the DynamoDB global table replicates the item changes to the Replica Table, overwriting the disaster-recovery copies with the corrupted state. Any AWS Backup snapshot taken afterwards captures the tampered data, so every recovery point is poisoned.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Writable secondary replicas bypass primary-region authorization",
+   "components": [
+    "DynamoDB Replica Table",
+    "DynamoDB Primary Table",
+    "Aurora Secondary Cluster",
+    "Aurora Primary Cluster"
+   ],
+   "description": "DynamoDB Global Tables are multi-master, so an attacker with write access in us-east-1 modifies items directly in the DynamoDB Replica Table and last-writer-wins replication propagates the tampered items back to the DynamoDB Primary Table, bypassing every control enforced in us-west-2. Similarly, an attacker with global-cluster permissions can detach or fail over the Aurora Secondary Cluster to make it a writable standalone cluster and tamper with its data before a regional failover makes the poisoned us-east-1 copy authoritative. A read-only principal in the primary region thereby gains effective write access to production data.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Rogue restores and snapshot copies exfiltrate full datasets",
+   "components": [
+    "AWS Backup",
+    "Aurora Primary Cluster",
+    "Aurora Secondary Cluster",
+    "DynamoDB Primary Table",
+    "DynamoDB Replica Table"
+   ],
+   "description": "An attacker with backup:StartRestoreJob, RDS snapshot-sharing permissions, or dynamodb:ExportTableToPointInTime restores or copies recovery points into an account they control, exfiltrating the complete contents of the EC2 instances, Aurora clusters, and DynamoDB tables without ever touching the live systems. The same is possible in us-east-1 by snapshotting the Aurora Secondary Cluster or exporting the DynamoDB Replica Table, a region typically monitored less closely than us-west-2. A restore can also roll the live Aurora Primary Cluster back to an older state the attacker prefers.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "AWS Backup service role impersonation and vault policy escalation",
+   "components": [
+    "AWS Backup",
+    "Cloud Resources (EC2)",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table"
+   ],
+   "description": "An attacker who compromises the AWS Backup service role (e.g., AWSBackupDefaultServiceRole) or who holds only backup:PutBackupVaultAccessPolicy can rewrite the vault policy to gain full control over every recovery point. Because the service role must read the Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table to back them up, impersonating it grants read access to every protected dataset and the ability to run restores into attacker-chosen locations while appearing as the trusted service.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Database credential theft and master password reset",
+   "components": [
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table",
+    "Cloud Resources (EC2)"
+   ],
+   "description": "An attacker who steals application credentials from Cloud Resources connects to the Aurora Primary Cluster's writer endpoint or signs Scan and Query requests against the DynamoDB Primary Table while appearing as a legitimate application, with no anomaly visible in control-plane logs. Alternatively, an attacker with rds:ModifyDBCluster but no database credentials resets the Aurora master password to connect as the superuser, or swaps in a permissive parameter or security group to weaken logging and network controls. Every change they make is treated as authoritative and replicated to the secondary region.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Gateway endpoint spoofing and unauthenticated client writes",
+   "components": [
+    "On-Premises Servers",
+    "Storage Gateway",
+    "Primary S3 Bucket"
+   ],
+   "description": "The On-Premises Servers reach the Storage Gateway over NFS/SMB/iSCSI with no mutual authentication, so an attacker on the segment can ARP-spoof the gateway address to capture backup payloads in transit or acknowledge writes while discarding the data, so backups silently never reach the Primary S3 Bucket. Conversely, any host on the segment can impersonate an On-Premises Server and mount the share, planting malicious objects that the gateway faithfully uploads to the bucket, overwriting legitimate backups by filename.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Gateway VM and backup server compromise pivots into the AWS account",
+   "components": [
+    "Storage Gateway",
+    "On-Premises Servers",
+    "Primary S3 Bucket"
+   ],
+   "description": "The Storage Gateway runs as a VM on the on-premises hypervisor, and anyone with hypervisor or disk-level access can read pending payloads from its cache and upload-buffer disks, modify objects before upload, and extract the gateway's IAM credentials. Compromising an On-Premises Server likewise yields the gateway activation key and any configured transfer credentials, giving the attacker both the backed-up data and an authenticated AWS identity they can use against the Primary S3 Bucket, with any over-scoped role permissions becoming an escalation path.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Public or over-permissive policy on the backup archive",
+   "components": [
+    "Primary S3 Bucket"
+   ],
+   "description": "The Primary S3 Bucket aggregates the organization's most sensitive data in one place: full on-premises backups, EC2/EBS disk images, and Aurora and DynamoDB backups. A public-access misconfiguration or a bucket policy granting broad principals read access exposes the entire archive, and backup buckets often escape the review applied to production data stores. The exposure is visible in CloudTrail only if S3 data events are enabled for the bucket.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shadow copy of instance secrets in backup artifacts",
+   "components": [
+    "Cloud Resources (EC2)",
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket (Replication Target)"
+   ],
+   "description": "The EC2/EBS artifacts stored via the Primary S3 Bucket contain full filesystem contents, including application secrets, keys, and configuration, creating a second, less-monitored copy of this material that is also replicated to us-east-1. Any read compromise of either bucket, or over-broad restore and share permissions, discloses the complete contents of every production instance. Backups thus widen the blast radius of a single secret-handling mistake.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Full production data copy exposed in the secondary region",
+   "components": [
+    "Aurora Secondary Cluster",
+    "DynamoDB Replica Table"
+   ],
+   "description": "The Aurora Secondary Cluster and DynamoDB Replica Table each hold a complete copy of production data in us-east-1, so any identity in the secondary region with read permissions can exfiltrate the entire dataset without ever touching us-west-2, evading primary-region detective controls. Misconfigurations such as a publicly accessible Aurora secondary or an overly broad resource-based policy on the replica table widen this exposure to principals outside the account.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Destruction of production and DR databases and replication severance",
+   "components": [
+    "Aurora Primary Cluster",
+    "Aurora Secondary Cluster",
+    "DynamoDB Primary Table",
+    "DynamoDB Replica Table"
+   ],
+   "description": "An attacker with rds:DeleteDBCluster and dynamodb:DeleteTable destroys the databases in one or both regions, or detaches the Aurora Secondary Cluster and removes the us-east-1 replica from the global table while leaving both regions looking healthy. The secondaries then silently serve increasingly stale data, and a later failover restores an outdated state. Timed alongside deletion of the AWS Backup recovery points and the S3 archive, no intact copy remains from which to recover.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Resource policy rewrite escalation on the bucket and table",
+   "components": [
+    "Primary S3 Bucket",
+    "DynamoDB Primary Table"
+   ],
+   "description": "A principal holding only s3:PutBucketPolicy rewrites the Primary S3 Bucket's policy to grant themselves s3:*, turning a limited backup writer into full read, delete, and configuration control over the archive. The same escalation exists on the DynamoDB Primary Table via dynamodb:PutResourcePolicy, which attaches a policy granting the attacker's principal full table access that is evaluated in addition to identity policies, bypassing the intended least-privilege assignments.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unattributable data-plane actions across the backup pipeline",
+   "components": [
+    "Primary S3 Bucket",
+    "Secondary S3 Bucket (Replication Target)",
+    "Aurora Primary Cluster",
+    "DynamoDB Primary Table",
+    "AWS Backup"
+   ],
+   "description": "Writes into the Primary S3 Bucket are performed by shared machine identities, and S3 and DynamoDB data events, Aurora SQL auditing, and S3 server access logging are per-resource options that are frequently left off, so object overwrites, item tampering, and SQL changes leave no attributable record. An attacker can additionally delete or stop the CloudTrail trail to wipe evidence of destructive AWS Backup and RDS API calls, and on-premises backup job logs are local and mutable. An insider can overwrite or delete backup objects and plausibly deny it because nothing ties the action to a person.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "components",
+   "text": "{\n  \"components\": [\n    {\n      \"name\": \"On-Premises Servers\",\n      \"role\": \"Customer infrastructure outside AWS; originates backup payloads pushed into the AWS environment for archival\"\n    },\n    {\n      \"name\": \"Storage Gateway\",\n      \"role\": \"AWS Storage Gateway in us-west-2; on-premises backup ingestion endpoint that receives backup data and uploads it into S3\"\n    },\n    {\n      \"name\": \"Primary S3 Bucket\",\n      \"role\": \"Central backup archive in us-west-2; receives all backup data (gateway uploads, EC2, Aurora, DynamoDB backups) and enforces lifecycle policy (Standard-IA at 30 days, Glacier at 90 days, deletion at 1 year)\"\n    },\n    {\n      \"name\": \"Cloud Resources (EC2)\",\n      \"role\": \"EC2 compute workloads in us-west-2 that are in scope for AWS Backup jobs and send backup artifacts to S3\"\n    },\n    {\n      \"name\": \"AWS Backup\",\n      \"role\": \"Centralized backup orchestration service in us-west-2; initiates and schedules backup jobs against EC2, Aurora, and DynamoDB\"\n    },\n    {\n      \"name\": \"Aurora Primary Cluster\",\n      \"role\": \"Primary Aurora database cluster in us-west-2; source of database backups and of Aurora Global Database replication to the secondary region\"\n    },\n    {\n      \"name\": \"DynamoDB Primary Table\",\n      \"role\": \"Primary DynamoDB table in us-west-2; source of table backups and of DynamoDB Global Table replication to the secondary region\"\n    },\n    {\n      \"name\": \"Secondary S3 Bucket (Replication Target)\",\n      \"role\": \"Cross-region replication target bucket in us-east-1; holds a second copy of all backup objects for disaster recovery\"\n    },\n    {\n      \"name\": \"Aurora Secondary Cluster\",\n      \"role\": \"Aurora Global Database secondary cluster in us-east-1; receives replicated writes from the primary cluster\"\n    },\n    {\n      \"name\": \"DynamoDB Replica Table\",\n      \"role\": \"DynamoDB Global Table replica in us-east-1; receives replicated item-level changes from the primary table\"\n    }\n  ],\n  \"flows\": [\n    {\n      \"from\": \"On-Premises Servers\",\n      \"to\": \"Storage Gateway\",\n      \"data\": \"Backup data transfer (on-premises backup payloads sent to the gateway endpoint)\"\n    },\n    {\n      \"from\": \"Storage Gateway\",\n      \"to\": \"Primary S3 Bucket\",\n      \"data\": \"Stored backup objects uploaded from the gateway into S3\"\n    },\n    {\n      \"from\": \"Primary S3 Bucket\",\n      \"to\": \"Secondary S3 Bucket (Replication Target)\",\n      \"data\": \"Cross-region replication of backup objects (us-west-2 to us-east-1)\"\n    },\n    {\n      \"from\": \"AWS Backup\",\n      \"to\": \"Cloud Resources (EC2)\",\n      \"data\": \"Backup job initiation (AWS Backup plan invoking EC2/EBS backup)\"\n    },\n    {\n      \"from\": \"AWS Backup\",\n      \"to\": \"Aurora Primary Cluster\",\n      \"data\": \"Backup job initiation (AWS Backup plan invoking Aurora cluster backup)\"\n    },\n    {\n      \"from\": \"AWS Backup\",\n      \"to\": \"DynamoDB Primary Table\",\n      \"data\": \"Backup job initiation (AWS Backup plan invoking DynamoDB table backup)\"\n    },\n    {\n      \"from\": \"Cloud Resources (EC2)\",\n      \"to\": \"Primary S3 Bucket\",\n      \"data\": \"Backup data (EC2/EBS backup artifacts)\"\n    },\n    {\n      \"from\": \"Aurora Primary Cluster\",\n      \"to\": \"Primary S3 Bucket\",\n      \"data\": \"Backup data (Aurora snapshots/backup artifacts)\"\n    },\n    {\n      \"from\": \"DynamoDB Primary Table\",\n      \"to\": \"Primary S3 Bucket\",\n      \"data\": \"Backup data (DynamoDB table backup artifacts)\"\n    },\n    {\n      \"from\": \"Aurora Primary Cluster\",\n      \"to\": \"Aurora Secondary Cluster\",\n      \"data\": \"Aurora Global Database replication stream (ongoing writes/redo shipped to us-east-1)\"\n    },\n    {\n      \"from\": \"DynamoDB Primary Table\",\n      \"to\": \"DynamoDB Replica Table\",\n      \"data\": \"DynamoDB Global Table replication stream (replicated item-level changes to us-east-1)\"\n    },\n    {\n      \"from\": \"Primary S3 Bucket\",\n      \"to\": \"Primary S3 Bucket\",\n      \"data\": \"Lifecycle policy (self-referential, not an inter-component transfer): transition to Standard-IA after 30 days, Glacier after 90 days, delete after 1 year\"\n    }\n  ]\n}",
+   "usage": {
+    "prompt_tokens": 823,
+    "completion_tokens": 5458,
+    "total_tokens": 6281,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 4436
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_0",
+   "text": "{\"threats\": [{\"name\": \"Gateway endpoint spoofing to on-premises clients\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\"], \"description\": \"The On-Premises Servers reach the Storage Gateway by IP/hostname over NFS/SMB/iSCSI with no mutual authentication, so an attacker on the on-premises network segment can ARP-spoof or otherwise hijack the gateway address. Posing as the gateway, they capture backup payloads in transit or acknowledge writes while discarding the data, so backups silently never reach the Primary S3 Bucket.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Unauthenticated client writes to the gateway share\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\"], \"description\": \"The Storage Gateway's file share or iSCSI target authenticates clients by network reachability rather than identity, so any host on the segment can impersonate an On-Premises Server and mount it. The attacker writes arbitrary files that the gateway faithfully uploads to the Primary S3 Bucket, planting malicious 'backup' objects or overwriting legitimate ones by filename.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Backup payload tampering at the source\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\"], \"description\": \"Ransomware or a malicious insider on the On-Premises Servers alters or encrypts backup payloads before they are transferred to the Storage Gateway. The corrupted objects are uploaded to the Primary S3 Bucket and cross-region replicated to the Secondary S3 Bucket, so both regions hold poisoned copies and restores fail exactly when they are needed.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Gateway VM and upload buffer compromise\", \"components\": [\"Storage Gateway\"], \"description\": \"The Storage Gateway runs as a VM on the on-premises hypervisor, and its cache and upload-buffer disks hold pending backup payloads. Anyone with hypervisor or disk-level access can read those payloads, modify objects before they are uploaded to the Primary S3 Bucket, and extract the gateway's IAM credentials, inheriting that role's permissions as an escalation path if it is scoped beyond the backup bucket.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"On-premises backup server compromise pivots into the AWS account\", \"components\": [\"On-Premises Servers\"], \"description\": \"The On-Premises Servers run the backup software and hold long-lived secrets: the Storage Gateway activation key and any IAM credentials configured for the transfer. Compromising one of these servers gives the attacker both the backed-up data itself and an authenticated AWS identity they can use to impersonate the backup pipeline against the Primary S3 Bucket.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Backup flow suppression on-premises and at the gateway\", \"components\": [\"On-Premises Servers\", \"Storage Gateway\"], \"description\": \"An attacker stops the backup agent on the On-Premises Servers, powers off the Storage Gateway VM, or fills its cache and upload-buffer disks so uploads to the Primary S3 Bucket stall. Backups silently stop while the business believes it is protected, and the gap is discovered only at restore time.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Stolen machine-identity credentials impersonate trusted backup writers\", \"components\": [\"Storage Gateway\", \"Cloud Resources (EC2)\", \"Primary S3 Bucket\"], \"description\": \"Both the Storage Gateway's IAM role and the Cloud Resources' EC2 instance profile hold write access to the Primary S3 Bucket. An attacker who steals those credentials can write to the bucket as a trusted principal, overwriting real backup objects with corrupted or ransomware-encrypted versions that cross-region replication then propagates to us-east-1.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Backup object overwrite and mass deletion in the Primary S3 Bucket\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"Without S3 Object Lock or versioning with MFA delete, any principal that obtains write or delete access can overwrite or delete the bucket's contents: on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups. Cross-region replication dutifully copies the destruction to the Secondary S3 Bucket, eliminating the last clean copy.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Backup bucket configuration tampering\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"An attacker with s3:PutLifecycleConfiguration rewrites the lifecycle rules, for example shortening 'delete after 1 year' to expire the archive after one day, and the objects vanish without any object-level delete events to alert on. The same configuration access can disable versioning or remove the replication configuration, silently leaving the Secondary S3 Bucket stale.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Replication retarget exfiltration\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"An attacker with s3:PutReplicationConfiguration changes the cross-region replication destination from the Secondary S3 Bucket to a bucket they control. Every subsequently uploaded backup object, including on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups, is silently copied to attacker-controlled storage, and the traffic looks like normal replication.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Public or over-permissive policy on the backup archive\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"The Primary S3 Bucket aggregates the organization's most sensitive data in one place: full on-premises backups, EC2/EBS disk images, and Aurora and DynamoDB backups. A public-access misconfiguration or a bucket policy granting broad principals read access exposes the entire archive, and backups often escape the review applied to production data stores.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"PutBucketPolicy privilege escalation\", \"components\": [\"Primary S3 Bucket\"], \"description\": \"A principal holding only s3:PutBucketPolicy, or a compromised role such as the gateway's or the EC2 instance profile that includes it, can rewrite the bucket policy to grant itself s3:* on the Primary S3 Bucket. This turns a limited backup writer into full read, delete, and configuration control over the archive.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Unattributable backup writes and deletes\", \"components\": [\"Primary S3 Bucket\", \"Storage Gateway\", \"Cloud Resources (EC2)\", \"On-Premises Servers\"], \"description\": \"Writes into the Primary S3 Bucket are performed by shared machine identities, the Storage Gateway role and the EC2 instance profile, while on-premises backup jobs originate outside AWS where logs are local and mutable. If S3 data events are not enabled in CloudTrail and on-premises logs are not shipped immutably, an insider can overwrite or delete backup objects and plausibly deny it because nothing ties the action to a person.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"IMDSv1 credential theft on Cloud Resources\", \"components\": [\"Cloud Resources (EC2)\"], \"description\": \"An SSRF-vulnerable application on a Cloud Resources instance can query the IMDSv1 metadata endpoint and retrieve the instance profile's temporary credentials. The attacker then impersonates the instance's IAM role from anywhere, using its write access to the Primary S3 Bucket to overwrite backups and any over-scoped permissions to escalate further in the account.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Pre-backup tampering of EC2 state\", \"components\": [\"Cloud Resources (EC2)\"], \"description\": \"AWS Backup's 'Initiate Backup' job captures whatever is on the instance at that moment. An attacker who compromises a Cloud Resources instance can plant backdoors or altered data, or tamper with the backup tooling, before the scheduled job, so the EC2/EBS artifacts landing in the Primary S3 Bucket are clean-looking but poisoned restore points.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Silent backup job failure on Cloud Resources\", \"components\": [\"Cloud Resources (EC2)\"], \"description\": \"An attacker on the instance kills the backup hooks or SSM agent, or blocks the AWS Backup invocation, so backup jobs fail while looking like routine errors. Without alerting on failed jobs, Cloud Resources quietly lose protection, and the shared instance-profile identity makes it hard to prove who disabled the agent.\", \"stride\": [\"Denial of Service\", \"Repudiation\"]}, {\"name\": \"Shadow copy of instance secrets in backup artifacts\", \"components\": [\"Cloud Resources (EC2)\", \"Primary S3 Bucket\"], \"description\": \"The EC2/EBS backup artifacts stored via the Primary S3 Bucket contain full filesystem contents, including application secrets, keys, and configuration. Backing up creates a second, less-monitored copy of this material, so any read compromise of the bucket or over-broad restore and share permissions discloses the complete contents of every production instance.\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "prompt_tokens": 1395,
+    "completion_tokens": 14652,
+    "total_tokens": 16047,
+    "prompt_tokens_details": {
+     "cached_tokens": 768
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 12706
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_1",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"AWS Backup service role impersonation\",\n      \"components\": [\"AWS Backup\"],\n      \"description\": \"An attacker who compromises the credentials of the AWS Backup service role (e.g., AWSBackupDefaultServiceRole) or exploits an over-broad trust policy can invoke StartBackupJob and StartRestoreJob while appearing as the trusted service. Because that role must read the EC2 Cloud Resources, the Aurora Primary Cluster, and the DynamoDB Primary Table to back them up, impersonating it grants read access to every protected dataset and the ability to run restores into attacker-chosen locations.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Backup plan tampering and recovery point deletion\",\n      \"components\": [\"AWS Backup\"],\n      \"description\": \"An attacker with backup:UpdateBackupPlan or backup:DeleteRecoveryPoint edits the plan protecting Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table, shortening retention, removing copy actions, or deleting existing recovery points. Without AWS Backup Vault Lock in compliance mode, deletion is immediate, so a subsequent ransomware or destructive event in us-west-2 has no recovery path.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Rogue restore and snapshot copy exfiltration\",\n      \"components\": [\"AWS Backup\"],\n      \"description\": \"An attacker with backup:StartRestoreJob or snapshot-copy permissions restores the EC2, Aurora, and DynamoDB recovery points into an account or environment they control, exfiltrating full dataset contents without touching the live systems. Alternatively, they restore an old Aurora snapshot over the live cluster to roll production data back to a state they prefer.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Backup audit trail destruction\",\n      \"components\": [\"AWS Backup\"],\n      \"description\": \"AWS Backup API calls (DeleteRecoveryPoint, UpdateBackupPlan, StartRestoreJob) are evidenced only in CloudTrail; an attacker who deletes or stops the trail, or acts where logging is not enabled, can wipe recovery points and later deny any knowledge. Without Vault Lock records and an immutable multi-region trail, there is no tamper-evident log to attribute the deletion.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Backup vault access policy escalation\",\n      \"components\": [\"AWS Backup\"],\n      \"description\": \"An attacker holding a limited write permission such as backup:PutBackupVaultAccessPolicy rewrites the vault policy to grant their own principal backup:* over the vault holding the EC2, Aurora, and DynamoDB recovery points. From there they gain full control, including copy, restore, and delete, over every backup in the vault.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Database credential theft via writer endpoint\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"An attacker who steals the master credentials, an application DB user's password, or an IAM database-auth token connects to the Aurora Primary Cluster's writer endpoint while appearing as a legitimate application session. They gain direct read/write access to production data, and every change they make is treated as authoritative and shipped to the Aurora Secondary Cluster via Global Database replication.\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"SQL data tampering propagated by Aurora Global Database replication\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"Once inside the cluster via stolen credentials or SQL injection through Cloud Resources, an attacker runs UPDATE/DELETE/INSERT statements that corrupt or encrypt table data. Aurora Global Database replays the redo stream to the Aurora Secondary Cluster in us-east-1, so the corrupted state overwrites the disaster-recovery copy, and any AWS Backup snapshot taken afterwards captures the tampered data.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Unaudited database changes on the Aurora writer\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"CloudTrail records RDS API calls but not SQL executed on the cluster; if Aurora advanced auditing or Database Activity Streams are not enabled, an insider or attacker tampering with data via the writer endpoint leaves no query-level record. They can modify or read data and credibly deny the action, since the only evidence is application-side logs.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Aurora snapshot exfiltration\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"Backups of the cluster, including AWS Backup recovery points and artifacts flowing to the Primary S3 Bucket, contain the full database contents. An attacker with rds:ModifyDBClusterSnapshotAttribute shares a snapshot with an external account, or uses backup restore/copy permissions to materialize the data elsewhere, disclosing every table without ever touching the live cluster.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Aurora cluster destruction and replication halt\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"An attacker with rds:DeleteDBCluster, or who corrupts the cluster beyond recovery, destroys the Aurora Primary Cluster and breaks the redo stream to the Aurora Secondary Cluster. If AWS Backup recovery points were deleted in a prior step the database is unrecoverable, and even with backups the failover and restore window creates an extended outage.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Master password reset and parameter group tampering\",\n      \"components\": [\"Aurora Primary Cluster\"],\n      \"description\": \"An attacker with rds:ModifyDBCluster resets the master user password to take full control of the cluster, or swaps in a permissive parameter group or security group that weakens logging and network controls. This escalates from a constrained IAM principal to unrestricted database administration, bypassing the credentials the applications hold.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Stolen application credentials against the DynamoDB table\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"An attacker who steals the application role's long-term keys or session tokens signs GetItem, Scan, and Query requests against the DynamoDB Primary Table, impersonating a legitimate application. They gain the full item-level read access the application has, with no anomaly visible in control-plane logs.\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"Item tampering propagated by DynamoDB Global Table replication\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"An attacker with dynamodb:PutItem, UpdateItem, or DeleteItem corrupts or deletes items in the primary table. The Global Table replication stream copies those item-level changes to the Replica Table in us-east-1, poisoning the disaster-recovery copy, and subsequent AWS Backup recovery points capture the corrupted state.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Missing item-level audit trail on DynamoDB\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"DynamoDB data-plane operations (GetItem, PutItem, UpdateItem, DeleteItem) are not logged unless CloudTrail data events are explicitly enabled for the table. An insider who modifies or reads items can deny the action, since only control-plane calls such as UpdateTable appear in the default trail.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"DynamoDB scan and point-in-time export exfiltration\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"An attacker with dynamodb:Scan or Query reads the full dataset, or uses dynamodb:ExportTableToPointInTime to export the table to an S3 location they control. Backup artifacts in the Primary S3 Bucket and the replicated items in the us-east-1 Replica Table are additional disclosure paths for the same data.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"DynamoDB table deletion and capacity exhaustion\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"An attacker with dynamodb:DeleteTable destroys the primary table and, with equivalent access in us-east-1, the replica, while expensive scans exhaust RCUs and throttle the application. If AWS Backup recovery points were deleted first, the data is permanently lost.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"DynamoDB resource policy escalation\",\n      \"components\": [\"DynamoDB Primary Table\"],\n      \"description\": \"An attacker holding dynamodb:PutResourcePolicy attaches a resource policy on the primary table that grants their own principal full table access. Because the resource policy is evaluated in addition to identity policies, this bypasses the intended least-privilege assignments and escalates a narrow foothold into complete read/write control.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Replication role abuse to forge DR objects\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"The S3 replication role is the principal trusted to write into the Secondary S3 Bucket; an attacker who compromises its credentials, or gets it assumed via a confused-deputy path, uploads forged backup objects while impersonating the replication service. In a disaster-recovery scenario, restores performed from us-east-1 would pull attacker-controlled data.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Deletion of replicated recovery copies in us-east-1\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"An attacker with s3:DeleteObject on the Secondary S3 Bucket, via a compromised replication role or an over-permissive bucket policy, deletes the replicated backup objects that are the last copy if us-west-2 is hit by ransomware. If they first suspend versioning with s3:PutBucketVersioning, the deletion is unrecoverable.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Unaudited access to the secondary bucket\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"CloudTrail data events and S3 server access logs are configured per bucket; if only the Primary S3 Bucket is covered, GetObject and DeleteObject calls against the secondary bucket leave no record. An attacker who exfiltrates or destroys the DR copies can deny the action because no access log ties their identity to it.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Secondary bucket policy exposure of backup contents\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"If the Secondary S3 Bucket's policy or ACLs grant broad principals, or public access blocks are off, the replicated objects containing full EC2, Aurora, and DynamoDB backup payloads are readable by unauthorized parties. A permissive SSE-KMS key policy in us-east-1 widens the same exposure to anyone the key trusts.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Replication configuration hijack\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"An attacker with s3:PutReplicationConfiguration on the Primary S3 Bucket redirects the cross-region replication rule to a bucket they own. The Secondary S3 Bucket silently stops receiving objects, leaving a stale and useless DR copy, while every new backup object is exfiltrated to the attacker's bucket.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Secondary bucket policy rewrite escalation\",\n      \"components\": [\"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"An attacker with s3:PutBucketPolicy on the Secondary S3 Bucket replaces the policy with one granting their own principal s3:* on the bucket and all objects. This escalates a limited foothold into full control of the disaster-recovery data, including the ability to read, replace, or destroy every replicated backup.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1399,
+    "completion_tokens": 11468,
+    "total_tokens": 12867,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 8873
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "stride_2",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Rogue Aurora secondary cluster enrollment\",\n      \"components\": [\"Aurora Secondary Cluster\"],\n      \"description\": \"An attacker who compromises an identity with Aurora global-database permissions (e.g., rds:CreateDBCluster against the global cluster identifier) attaches their own Aurora cluster to the Aurora Global Database alongside the legitimate Aurora Secondary Cluster, spoofing a valid DR replica. The Aurora Primary Cluster then streams its redo logs to the attacker's cluster, providing a continuous, real-time exfiltration feed of every committed write without ever touching the primary's endpoints or triggering us-west-2 monitoring.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Rogue DynamoDB replica region enrollment\",\n      \"components\": [\"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with global-table permissions (UpdateGlobalTable or UpdateTable replica actions) adds a new replica table in a poorly monitored region to the same global table as the DynamoDB Replica Table, spoofing a legitimate replica. Every item-level change written to the DynamoDB Primary Table in us-west-2 then replicates to the attacker's table, giving a silent, continuous copy of production data that can be read out at leisure.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Unauthorized writer promotion and secondary data tampering\",\n      \"components\": [\"Aurora Secondary Cluster\"],\n      \"description\": \"An attacker with global-cluster permissions in us-east-1 detaches the Aurora Secondary Cluster from the global database or triggers failover, making it a writable standalone cluster that spoofs the primary's role; writes made there diverge from the Aurora Primary Cluster and are lost or conflict on re-synchronization. Once writable, the attacker can also modify data so that a subsequent regional failover or restore makes the tampered us-east-1 copy authoritative, silently poisoning the recovery point.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Multi-master write-back tampering via the replica\",\n      \"components\": [\"DynamoDB Replica Table\"],\n      \"description\": \"DynamoDB Global Tables are multi-master, so the DynamoDB Replica Table in us-east-1 accepts writes, not just reads. An attacker with write access through a compromised us-east-1 identity inserts or modifies items directly in the replica, and last-writer-wins replication propagates the tampered items back to the DynamoDB Primary Table in us-west-2, corrupting production data while bypassing every control enforced at the primary.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Unattributable actions against secondary-region data stores\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"DynamoDB data-plane operations (PutItem, UpdateItem, DeleteItem) are not recorded in CloudTrail, so an attacker who tampers with data through the DynamoDB Replica Table leaves no attributable audit record and can plausibly deny the change. Likewise, if Aurora database audit logging is not enabled on the Aurora Secondary Cluster, or the attacker first disables or deletes the CloudTrail trail covering us-east-1, promotions, deletions, and malicious queries against the secondary cluster cannot be tied to any actor.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Full production data copy exposed in the secondary region\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"The Aurora Secondary Cluster and DynamoDB Replica Table each hold a complete copy of production data in us-east-1, so any identity in the secondary region with read permissions can exfiltrate the entire dataset without ever touching us-west-2, evading primary-region detective controls. Misconfigurations such as a publicly accessible Aurora secondary or an overly broad resource-based policy on the replica table widen this exposure to principals outside the account.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Snapshot and backup exfiltration from the secondary region\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with snapshot or backup permissions in us-east-1 takes a manual snapshot of the Aurora Secondary Cluster or an on-demand backup/export of the DynamoDB Replica Table, then shares it with an external account, copies it out, or restores it into a new table with weaker controls. This exfiltrates the full dataset in a single action while looking like routine backup activity in a region that is typically monitored less closely than us-west-2.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Deletion of secondary-region DR resources\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker who compromises an identity in us-east-1 holding rds:DeleteDBCluster and dynamodb:DeleteTable deletes the Aurora Secondary Cluster and the DynamoDB Replica Table, destroying the DR capability that exists only in that region. Timed alongside an attack on the primary region (for example, deleting or encrypting the Aurora Primary Cluster and primary table), this leaves no intact copy from which to recover.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Replication severance leaving stale secondaries\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker detaches the Aurora Secondary Cluster from the global database, removes the us-east-1 replica from the DynamoDB global table, or disables the KMS key the secondary resources depend on, halting replication while both resources remain up. The secondary silently serves increasingly stale data, and a later failover restores an outdated state \u2014 a data-loss outcome that is easy to miss because both regions still appear healthy.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Replica write flooding with cross-region amplification\",\n      \"components\": [\"DynamoDB Replica Table\"],\n      \"description\": \"Because the DynamoDB Replica Table is writable, an attacker floods it with item writes from us-east-1, consuming write-capacity units and driving up on-demand billing costs. Global-table replication then propagates the write flood back to the DynamoDB Primary Table in us-west-2, consuming capacity there and throttling production workloads in the primary region from a single writable replica.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Aurora master credential reset to database superuser\",\n      \"components\": [\"Aurora Secondary Cluster\"],\n      \"description\": \"An attacker with rds:ModifyDBCluster in us-east-1 but no database credentials resets the master password on the Aurora Secondary Cluster and then connects as the master user. This escalates AWS control-plane access into full database-level superuser over a complete copy of production data, bypassing all in-database grants and enabling direct tampering and exfiltration.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Write-privilege bypass through the writable replica\",\n      \"components\": [\"DynamoDB Replica Table\"],\n      \"description\": \"A principal restricted to read-only access on the DynamoDB Primary Table in us-west-2 can gain effective write access to production data by writing to the DynamoDB Replica Table in us-east-1, since multi-master replication applies those writes to the primary. If secondary-region IAM policies are more permissive than primary-region ones, the replica becomes a privilege-elevation path that evades the primary region's authorization model.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 1384,
+    "completion_tokens": 13311,
+    "total_tokens": 14695,
+    "prompt_tokens_details": {
+     "cached_tokens": 768
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 11684
+    }
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "consolidate",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Cross-region destruction of the S3 backup archive\",\n      \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket (Replication Target)\", \"Storage Gateway\", \"Cloud Resources (EC2)\"],\n      \"description\": \"Any principal that obtains write or delete access to the Primary S3 Bucket, for example via the Storage Gateway's IAM role or the Cloud Resources' EC2 instance profile, can overwrite or mass-delete every backup object: on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups. Without S3 Object Lock or versioning with MFA delete nothing prevents the deletion, and cross-region replication dutifully propagates it to the Secondary S3 Bucket in us-east-1, destroying the last clean copy. The same configuration access can rewrite the lifecycle policy to expire objects after one day, deleting the archive with no object-level delete events to alert on.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"AWS Backup plan tampering and recovery point deletion\",\n      \"components\": [\"AWS Backup\", \"Cloud Resources (EC2)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"],\n      \"description\": \"An attacker with backup:UpdateBackupPlan or backup:DeleteRecoveryPoint shortens retention, removes copy actions, or deletes existing recovery points for the Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table. Without AWS Backup Vault Lock in compliance mode the deletion is immediate and irreversible, so a subsequent ransomware or destructive event in us-west-2 has no recovery path. This pairs naturally with destruction of the S3 archive to eliminate every copy at once.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Ransomware tampering with data before it is backed up\",\n      \"components\": [\"On-Premises Servers\", \"Cloud Resources (EC2)\", \"Storage Gateway\", \"Primary S3 Bucket\"],\n      \"description\": \"Ransomware or a malicious insider on the On-Premises Servers encrypts or corrupts payloads before the Storage Gateway uploads them, and the same is possible on Cloud Resources by planting backdoors or altered data before AWS Backup's scheduled job captures the volume. The poisoned objects land in the Primary S3 Bucket and are cross-region replicated to us-east-1, so both regions hold unusable copies that look healthy. The damage is discovered only when a restore fails exactly when it is needed.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Stolen machine-identity credentials impersonate trusted backup writers\",\n      \"components\": [\"Storage Gateway\", \"Cloud Resources (EC2)\", \"Primary S3 Bucket\", \"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"The Storage Gateway's IAM role and the Cloud Resources' EC2 instance profile both hold write access to the Primary S3 Bucket; an attacker steals these credentials, for example via an SSRF bug on an EC2 instance querying the IMDSv1 metadata endpoint, and then writes to the bucket as a trusted principal from anywhere, overwriting real backup objects with ransomware-encrypted versions that replication propagates to us-east-1. Compromising the S3 replication role similarly lets an attacker upload forged objects into the Secondary S3 Bucket, so disaster-recovery restores pull attacker-controlled data. Any over-scoped permissions on these roles become an escalation path in the account.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Silent backup suppression across the pipeline\",\n      \"components\": [\"On-Premises Servers\", \"Storage Gateway\", \"Cloud Resources (EC2)\", \"AWS Backup\"],\n      \"description\": \"An attacker stops the backup agent on the On-Premises Servers, powers off the Storage Gateway VM or fills its cache and upload-buffer disks so uploads stall, or kills the SSM agent and backup hooks on Cloud Resources so AWS Backup jobs fail while looking like routine errors. Backups silently stop while the business believes it is protected, and the shared machine identities make it hard to prove who disabled the agent. The gap is discovered only at restore time.\",\n      \"stride\": [\"Denial of Service\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Replication retarget exfiltration\",\n      \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"An attacker with s3:PutReplicationConfiguration on the Primary S3 Bucket changes the cross-region replication destination from the Secondary S3 Bucket to a bucket they control. Every subsequently uploaded backup object, including on-premises payloads, EC2/EBS artifacts, and Aurora and DynamoDB backups, is silently copied to attacker-controlled storage while the traffic looks like normal replication. This exfiltrates the organization's most sensitive archive in a single configuration change.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Rogue replica enrollment turns replication into an exfiltration feed\",\n      \"components\": [\"Aurora Primary Cluster\", \"Aurora Secondary Cluster\", \"DynamoDB Primary Table\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with Aurora global-database permissions attaches their own cluster to the global database alongside the legitimate Aurora Secondary Cluster, or with global-table permissions adds a new DynamoDB replica table in a poorly monitored region. The Aurora Primary Cluster then streams its redo logs and the DynamoDB Primary Table replicates every item-level change to the attacker's resource, providing a continuous real-time copy of production data. The exfiltration never touches the primary endpoints and evades us-west-2 monitoring.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Database tampering propagated to the DR copies by global replication\",\n      \"components\": [\"Aurora Primary Cluster\", \"Aurora Secondary Cluster\", \"DynamoDB Primary Table\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with SQL write access to the Aurora Primary Cluster or item write access to the DynamoDB Primary Table corrupts or encrypts data via stolen credentials or injection through Cloud Resources. Aurora Global Database replays the redo stream to the Aurora Secondary Cluster and the DynamoDB global table replicates the item changes to the Replica Table, overwriting the disaster-recovery copies with the corrupted state. Any AWS Backup snapshot taken afterwards captures the tampered data, so every recovery point is poisoned.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Writable secondary replicas bypass primary-region authorization\",\n      \"components\": [\"DynamoDB Replica Table\", \"DynamoDB Primary Table\", \"Aurora Secondary Cluster\", \"Aurora Primary Cluster\"],\n      \"description\": \"DynamoDB Global Tables are multi-master, so an attacker with write access in us-east-1 modifies items directly in the DynamoDB Replica Table and last-writer-wins replication propagates the tampered items back to the DynamoDB Primary Table, bypassing every control enforced in us-west-2. Similarly, an attacker with global-cluster permissions can detach or fail over the Aurora Secondary Cluster to make it a writable standalone cluster and tamper with its data before a regional failover makes the poisoned us-east-1 copy authoritative. A read-only principal in the primary region thereby gains effective write access to production data.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Rogue restores and snapshot copies exfiltrate full datasets\",\n      \"components\": [\"AWS Backup\", \"Aurora Primary Cluster\", \"Aurora Secondary Cluster\", \"DynamoDB Primary Table\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with backup:StartRestoreJob, RDS snapshot-sharing permissions, or dynamodb:ExportTableToPointInTime restores or copies recovery points into an account they control, exfiltrating the complete contents of the EC2 instances, Aurora clusters, and DynamoDB tables without ever touching the live systems. The same is possible in us-east-1 by snapshotting the Aurora Secondary Cluster or exporting the DynamoDB Replica Table, a region typically monitored less closely than us-west-2. A restore can also roll the live Aurora Primary Cluster back to an older state the attacker prefers.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"AWS Backup service role impersonation and vault policy escalation\",\n      \"components\": [\"AWS Backup\", \"Cloud Resources (EC2)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\"],\n      \"description\": \"An attacker who compromises the AWS Backup service role (e.g., AWSBackupDefaultServiceRole) or who holds only backup:PutBackupVaultAccessPolicy can rewrite the vault policy to gain full control over every recovery point. Because the service role must read the Cloud Resources, Aurora Primary Cluster, and DynamoDB Primary Table to back them up, impersonating it grants read access to every protected dataset and the ability to run restores into attacker-chosen locations while appearing as the trusted service.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Database credential theft and master password reset\",\n      \"components\": [\"Aurora Primary Cluster\", \"DynamoDB Primary Table\", \"Cloud Resources (EC2)\"],\n      \"description\": \"An attacker who steals application credentials from Cloud Resources connects to the Aurora Primary Cluster's writer endpoint or signs Scan and Query requests against the DynamoDB Primary Table while appearing as a legitimate application, with no anomaly visible in control-plane logs. Alternatively, an attacker with rds:ModifyDBCluster but no database credentials resets the Aurora master password to connect as the superuser, or swaps in a permissive parameter or security group to weaken logging and network controls. Every change they make is treated as authoritative and replicated to the secondary region.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Gateway endpoint spoofing and unauthenticated client writes\",\n      \"components\": [\"On-Premises Servers\", \"Storage Gateway\", \"Primary S3 Bucket\"],\n      \"description\": \"The On-Premises Servers reach the Storage Gateway over NFS/SMB/iSCSI with no mutual authentication, so an attacker on the segment can ARP-spoof the gateway address to capture backup payloads in transit or acknowledge writes while discarding the data, so backups silently never reach the Primary S3 Bucket. Conversely, any host on the segment can impersonate an On-Premises Server and mount the share, planting malicious objects that the gateway faithfully uploads to the bucket, overwriting legitimate backups by filename.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Gateway VM and backup server compromise pivots into the AWS account\",\n      \"components\": [\"Storage Gateway\", \"On-Premises Servers\", \"Primary S3 Bucket\"],\n      \"description\": \"The Storage Gateway runs as a VM on the on-premises hypervisor, and anyone with hypervisor or disk-level access can read pending payloads from its cache and upload-buffer disks, modify objects before upload, and extract the gateway's IAM credentials. Compromising an On-Premises Server likewise yields the gateway activation key and any configured transfer credentials, giving the attacker both the backed-up data and an authenticated AWS identity they can use against the Primary S3 Bucket, with any over-scoped role permissions becoming an escalation path.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Public or over-permissive policy on the backup archive\",\n      \"components\": [\"Primary S3 Bucket\"],\n      \"description\": \"The Primary S3 Bucket aggregates the organization's most sensitive data in one place: full on-premises backups, EC2/EBS disk images, and Aurora and DynamoDB backups. A public-access misconfiguration or a bucket policy granting broad principals read access exposes the entire archive, and backup buckets often escape the review applied to production data stores. The exposure is visible in CloudTrail only if S3 data events are enabled for the bucket.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Shadow copy of instance secrets in backup artifacts\",\n      \"components\": [\"Cloud Resources (EC2)\", \"Primary S3 Bucket\", \"Secondary S3 Bucket (Replication Target)\"],\n      \"description\": \"The EC2/EBS artifacts stored via the Primary S3 Bucket contain full filesystem contents, including application secrets, keys, and configuration, creating a second, less-monitored copy of this material that is also replicated to us-east-1. Any read compromise of either bucket, or over-broad restore and share permissions, discloses the complete contents of every production instance. Backups thus widen the blast radius of a single secret-handling mistake.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Full production data copy exposed in the secondary region\",\n      \"components\": [\"Aurora Secondary Cluster\", \"DynamoDB Replica Table\"],\n      \"description\": \"The Aurora Secondary Cluster and DynamoDB Replica Table each hold a complete copy of production data in us-east-1, so any identity in the secondary region with read permissions can exfiltrate the entire dataset without ever touching us-west-2, evading primary-region detective controls. Misconfigurations such as a publicly accessible Aurora secondary or an overly broad resource-based policy on the replica table widen this exposure to principals outside the account.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Destruction of production and DR databases and replication severance\",\n      \"components\": [\"Aurora Primary Cluster\", \"Aurora Secondary Cluster\", \"DynamoDB Primary Table\", \"DynamoDB Replica Table\"],\n      \"description\": \"An attacker with rds:DeleteDBCluster and dynamodb:DeleteTable destroys the databases in one or both regions, or detaches the Aurora Secondary Cluster and removes the us-east-1 replica from the global table while leaving both regions looking healthy. The secondaries then silently serve increasingly stale data, and a later failover restores an outdated state. Timed alongside deletion of the AWS Backup recovery points and the S3 archive, no intact copy remains from which to recover.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Resource policy rewrite escalation on the bucket and table\",\n      \"components\": [\"Primary S3 Bucket\", \"DynamoDB Primary Table\"],\n      \"description\": \"A principal holding only s3:PutBucketPolicy rewrites the Primary S3 Bucket's policy to grant themselves s3:*, turning a limited backup writer into full read, delete, and configuration control over the archive. The same escalation exists on the DynamoDB Primary Table via dynamodb:PutResourcePolicy, which attaches a policy granting the attacker's principal full table access that is evaluated in addition to identity policies, bypassing the intended least-privilege assignments.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unattributable data-plane actions across the backup pipeline\",\n      \"components\": [\"Primary S3 Bucket\", \"Secondary S3 Bucket (Replication Target)\", \"Aurora Primary Cluster\", \"DynamoDB Primary Table\", \"AWS Backup\"],\n      \"description\": \"Writes into the Primary S3 Bucket are performed by shared machine identities, and S3 and DynamoDB data events, Aurora SQL auditing, and S3 server access logging are per-resource options that are frequently left off, so object overwrites, item tampering, and SQL changes leave no attributable record. An attacker can additionally delete or stop the CloudTrail trail to wipe evidence of destructive AWS Backup and RDS API calls, and on-premises backup job logs are local and mutable. An insider can overwrite or delete backup objects and plausibly deny it because nothing ties the action to a person.\",\n      \"stride\": [\"Repudiation\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "prompt_tokens": 6448,
+    "completion_tokens": 15630,
+    "total_tokens": 22078,
+    "prompt_tokens_details": {
+     "cached_tokens": 768
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 12263
+    }
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,306 @@
+{
+ "system": "flight-information-management",
+ "setup": "single",
+ "input": "anon",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Task-role credential theft from ECS containers via the task metadata endpoint",
+   "components": [
+    "UAS\\nOperator 1 (Users)",
+    "Flight Planning-7 (Microservices)",
+    "ECS Cluster (Application Services)",
+    "IAM Roles (Security)"
+   ],
+   "description": "Any code execution inside a Microservices worker (or a Users operator) reaches http://169.254.170.2/v2/credentials/... and retrieves the IAM Roles session credentials that the task is running under, with no signature or binding to the caller. Because a single IAM Roles also backs ECS Cluster, the stolen keys let the attacker call ECS, SQS, DynamoDB, Aurora, ElastiCache, S3 and LakeFormation APIs directly rather than through the intended ECS Cluster dispatch path. This converts a single container bug into full control of the data plane.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Bulk secret exfiltration from Secrets Manager through an over-scoped task role",
+   "components": [
+    "Secrets Manager (Security)",
+    "IAM Roles (Security)",
+    "ECS Cluster (Application Services)",
+    "Flight Planning-7 (Microservices)"
+   ],
+   "description": "Secrets Manager is attached to ECS Cluster with a broad same-role grant, so any credential lifted from a container can call GetSecretValue on the DB, cache and third-party credentials. The attacker pulls Aurora, ElastiCache and DynamoDB passwords, then uses them from outside the VPC entirely, bypassing security-group controls that assumed only ECS Cluster would connect. There is no per-task scoping, so every worker inherits the full secret-reading surface.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated/cross-tenant ingress path API Gateway to Load Balancer to ECS Cluster",
+   "components": [
+    "API Gateway (API Layer)",
+    "Load Balancer (API Layer)",
+    "ECS Cluster (Application Services)",
+    "UAS\\nOperator 1-3 (Users)"
+   ],
+   "description": "All Users operator containers and FIMS Admin reach API Gateway, which forwards unmodified traffic through Load Balancer into ECS Cluster, with no WAF, authorizer or schema validation visible in the topology. An attacker who spoofs a Users caller (or reuses an operator's API key) can drive arbitrary requests into the orchestrator and from there trigger specific Microservices workers that touch Aurora, DynamoDB and SQS. The same unauthenticated surface is the cheapest entry point for injection into downstream databases.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SQS 1 return-path poisoning into the operator tier",
+   "components": [
+    "SQS Queue",
+    "Telemetry Service (Microservices)",
+    "UAS\\nOperator 1 (Users)"
+   ],
+   "description": "Telemetry Service writes onto SQS Queue, which UAS\\nOperator 1 consumes, forming a loop back into the operator tier that sits in front of API Gateway. Anyone holding the shared IAM Roles credentials, or anyone who can reach the queue endpoint from inside the VPC, can inject crafted messages that the operator container deserializes and acts on, gaining code execution or forged approval actions. Without a DLQ, message signing or payload schema enforcement, the queue is an unauthenticated RPC channel into a privileged consumer.",
+   "stride": [
+    "Tampering",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SSRF to the instance metadata service (IMDS) from ECS workloads",
+   "components": [
+    "UAS\\nOperator 1-7",
+    "API Gateway 1 (API Layer)",
+    "IAM Roles (Security)"
+   ],
+   "description": "A request that reaches API Gateway and is proxied through Load Balancer into ECS Cluster (or any worker that fetches an operator-supplied URL) can be pointed at 169.254.169.254 to read the underlying EC2/ECS host identity and, on IMDSv1, host-level credentials. Those host credentials usually carry broader rights than the task role, giving the attacker a path from an application-layer bug to the ECS agent and to pulling image or task definitions. This is the classic first hop out of a container in this specific topology.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ECS Cluster rejection/compromise fans out to every Microservices worker",
+   "components": [
+    "ECS Cluster (Application Services)",
+    "Flight Planning-8 (Microservices)"
+   ],
+   "description": "ECS Cluster is the single control point that dispatches to children 4, 5, 6 and 7, so whoever controls ECS Cluster controls every worker and therefore the entire write path into Aurora, DynamoDB, ElastiCache and SQS. A compromise of the orchestrator (via the API path or the shared role) lets the attacker redirect database writes, suppress jobs, or select which worker processes which payload. There is no independent trust boundary or mutual authentication between ECS Cluster and its children.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Data-lake poisoning through the worker to LakeFormation to S3 pipeline",
+   "components": [
+    "Approval Service (Microservices)",
+    "Weather Service (Microservices)",
+    "Aurora\\n(Flight Plans & Registration) (Data Storage)",
+    "DynamoDB\\n(Real-time Data) (Data Storage)",
+    "Lake Formation (Data Lake)",
+    "S3 Storage (Data Lake)",
+    "QuickSight (Monitoring & Analytics)"
+   ],
+   "description": "Worker 5 writes to Aurora\\n(Flight Plans & Registration) and worker 7 to DynamoDB 1, and both stores feed Lake Formation, which lands the tables into S3 Storage for QuickSight and Managed Grafana to consume downstream. An attacker with one worker's credentials can insert or overwrite rows that LakeFormation then registers as authoritative table data, so corruption is laundered into the curated lake and inherited by every downstream analytics job. The damage is amplified because the write path is trusted end to end with no integrity check at the S3 or Analytics boundary.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "S3-to-Managed Grafana data flow abused for command execution via SSM Run Command",
+   "components": [
+    "S3 Storage (Data Lake)",
+    "Managed Grafana (Monitoring & Analytics)",
+    "ECS Cluster (Application Services)",
+    "Flight Planning-7 (Microservices)"
+   ],
+   "description": "The diagram routes a data flow from S3 Storage into Managed Grafana, meaning the lake feeds the management plane that also holds the SSM agent relationship to the ECS instances. An attacker who can write to S3 Storage (via the shared task role, a bucket policy gap or a LakeFormation write grant) can place a document or script that SSM subsequently executes on the ECS hosts, turning a data-store write into remote command execution. SSM commands also bypass the container runtime entirely, so they land on the host rather than inside a single task.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Flat-network direct access to Aurora\\n(Flight Plans & Registration), DynamoDB 1 and ElastiCache from any container",
+   "components": [
+    "Aurora\\n(Flight Plans & Registration) (Data Storage)",
+    "DynamoDB\\n(Real-time Data) (Data Storage)",
+    "ElastiCache (Data Storage)",
+    "Approval Service-7 (Microservices)"
+   ],
+   "description": "Workers 5, 6 and 7 connect directly to the datastores with no intervening access broker or per-task scoping, so possessing the shared role or the Secrets Manager values is sufficient to read and rewrite the full production dataset. ElastiCache additionally receives writes from both worker 5 and worker 6, so cache poisoning on one worker silently affects the other's reads. The absence of VPC endpoints and least-privilege DB users means a single container foothold equals full database access.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ElastiCache without in-transit encryption or authentication, cache poisoning and session theft",
+   "components": [
+    "ElastiCache (Data Storage)",
+    "Approval Service (Microservices)",
+    "Telemetry Service (Microservices)"
+   ],
+   "description": "Two independent workers write to ElastiCache, and the topology shows no AUTH token or TLS edge on that connection, so any workload or attacker on the same subnet can read and mutate cache entries. An attacker can poison cached authorization decisions or session state that workers 5 and 6 later trust, escalating from a cache write to application-level privilege. Cached PII read this way is also a direct information disclosure independent of the database controls.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "CloudWatch 1 logging gaps and log tampering across all ECS containers",
+   "components": [
+    "CloudWatch (Monitoring & Analytics)",
+    "Flight Planning-7 (Microservices)",
+    "ECS Cluster (Application Services)"
+   ],
+   "description": "Every Microservices worker ships logs to CloudWatch 1 through the same shared role, and nothing in the graph shows an independent, write-only log sink. An attacker who escalates inside a container can attach a deny policy on the log group or simply stop emitting events, so data-lake tampering and S3 writes go unrecorded, and there is no immutable trail to attribute the change. Detection and forensics both collapse at the moment they matter most.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Resource-exhaustion denial of service on API Gateway, Load Balancer, ECS Cluster and the SQS loop",
+   "components": [
+    "API Gateway (API Layer)",
+    "Load Balancer (API Layer)",
+    "ECS Cluster (Application Services)",
+    "SQS Queue",
+    "UAS\\nOperator 1 (Users)"
+   ],
+   "description": "The unauthenticated ingress path lets an attacker flood API Gateway and Load Balancer, forcing ECS Cluster to scale Microservices tasks that each open connections to Aurora\\n(Flight Plans & Registration) and ElastiCache until those backends exhaust their connection pools. Alternatively, flooding SQS Queue makes Telemetry Service enqueue faster than UAS\\nOperator 1 consumes, growing the backlog and stalling legitimate operator requests. Either variant produces unbounded cost and a hard outage of the processing pipeline.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Container escape and cross-task lateral movement on shared ECS hosts",
+   "components": [
+    "Flight Planning-7 (Microservices)",
+    "ECS Cluster (Application Services)",
+    "UAS\\nOperator 1-3 (Users)"
+   ],
+   "description": "The Microservices workers run as separate tasks but are scheduled by the same ECS Cluster cluster and are likely co-resident on shared EC2 capacity, so a kernel or runtime escape in one worker exposes the Docker socket, the ECS agent and the other tenant's task credentials. The attacker then reads the neighboring task's environment variables (including any inlined Secrets Manager values) and the host-level instance profile. From there they can register rogue tasks under the cluster, bypassing the intended worker boundary entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Secrets embedded in container images or environment variables instead of fetched per-task",
+   "components": [
+    "Secrets Manager (Security)",
+    "Flight Planning-7 (Microservices)",
+    "ECS Cluster (Application Services)"
+   ],
+   "description": "The ECS Cluster-to-Secrets Manager edge concentrates all secret retrieval in the orchestrator, which in practice means the values are injected into task definitions or image layers and inherited by every replicated worker. Anyone who can pull the image (for example via the shared role's ECR read rights) or read a task definition recovers live database credentials without touching Secrets Manager or generating a retrieval audit event. Rotation also becomes ineffective because old credentials persist in cached images and running tasks.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Database and cache traffic egressing through NAT, exposed to interception",
+   "components": [
+    "Aurora\\n(Flight Plans & Registration) (Data Storage)",
+    "DynamoDB\\n(Real-time Data) (Data Storage)",
+    "ElastiCache (Data Storage)",
+    "Approval Service-7 (Microservices)"
+   ],
+   "description": "Aurora\\n(Flight Plans & Registration) and ElastiCache are private services but no VPC endpoints appear in the topology, so any AWS API or cross-AZ traffic from the workers can hairpin through a NAT gateway onto the public network path. An attacker with a foothold on the routing layer, or on a compromised host in the same subnet, can observe or redirect the unencrypted Aurora and ElastiCache flows and capture credentials and query results. This also removes the network-level segmentation that would otherwise contain a compromised worker.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "S3 Storage bucket policy, KMS and LakeFormation grant misconfiguration exposing the curated lake",
+   "components": [
+    "S3 Storage (Data Lake)",
+    "Lake Formation (Data Lake)",
+    "QuickSight (Monitoring & Analytics)"
+   ],
+   "description": "Lake Formation governs access to the tables that land in S3 Storage, but the diagram shows the same shared identity reaching both services, so a permissive LakeFormation table grant or a bucket policy that trusts that role exposes the entire curated dataset. An attacker with any container-level access can then read or overwrite objects in S3 Storage directly, bypassing LakeFormation's column and row filtering altogether. The downstream QuickSight job consumes that data with no integrity verification.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of unsigned container images pulled by ECS Cluster",
+   "components": [
+    "ECS Cluster (Application Services)",
+    "UAS\\nOperator 1-7 (Users, Microservices)"
+   ],
+   "description": "The topology shows seven container roles deployed by ECS Cluster but no image-signing or provenance control between the registry and the task, so a poisoned base image or dependency is pulled with full task privileges at start-up. Because every worker shares IAM Roles and Secrets Manager access, a single malicious layer executes with the union of all pipeline permissions from the first second of runtime. The compromise is also persistent across task restarts because the same image reference is reused.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "QuickSight job credential reuse and output tampering",
+   "components": [
+    "QuickSight (Monitoring & Analytics)",
+    "S3 Storage (Data Lake)",
+    "CloudWatch (Monitoring & Analytics)"
+   ],
+   "description": "QuickSight reads directly from S3 Storage under what is presumably the same broad identity used by the ingestion workers, so compromising the analytics job yields lake-wide read and write access rather than a read-only result-set scope. An attacker can then alter the analytics outputs that downstream consumers rely on, or exfiltrate aggregate data through the job's outbound network access. Because QuickSight also reports to CloudWatch 1, it can suppress the very metrics that would reveal the anomaly.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "No authentication between internal hops, enabling request spoofing into ECS Cluster and Microservices",
+   "components": [
+    "Load Balancer (API Layer)",
+    "ECS Cluster (Application Services)",
+    "Flight Planning-7 (Microservices)",
+    "UAS\\nOperator 1-3 (Users)"
+   ],
+   "description": "The Load Balancer-to-ECS Cluster and ECS Cluster-to-worker edges carry plain internal calls with no mTLS, signed request header or identity assertion, so any workload that can reach the listener IP can impersonate a legitimate Users operator. The attacker skips API Gateway entirely, which means its authorization, rate limiting and logging never see the request. This makes every internal trust assumption in the pipeline forgeable from a single compromised pod on the same network.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Ineffective approval and rotation controls on IAM Roles and Secrets Manager 1",
+   "components": [
+    "IAM Roles (Security)",
+    "Secrets Manager (Security)",
+    "ECS Cluster (Application Services)"
+   ],
+   "description": "IAM Roles and Secrets Manager both hang off ECS Cluster with no separation between who reads secrets, who assumes the role and who executes workloads, so a single principal performs authorization, secret retrieval and data access. There is no evidence of rotation, permission-boundary or approval gating on either resource, so credential changes and role assumption happen silently. An attacker who takes the role can both issue its own approvals and erase the evidence trail needed to prove the change occurred.",
+   "stride": [
+    "Elevation of Privilege",
+    "Repudiation",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Task-role credential theft from ECS containers via the task metadata endpoint\",\n      \"components\": [\n        \"ElasticContainerServiceContainer 1 (Group 1)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\",\n        \"ECS 1 (Group 3)\",\n        \"IAMRole 1 (Group 5)\"\n      ],\n      \"description\": \"Any code execution inside a Group 4 worker (or a Group 1 operator) reaches http://169.254.170.2/v2/credentials/... and retrieves the IAMRole 1 session credentials that the task is running under, with no signature or binding to the caller. Because a single IAMRole 1 also backs ECS 1, the stolen keys let the attacker call ECS, SQS, DynamoDB, Aurora, ElastiCache, S3 and LakeFormation APIs directly rather than through the intended ECS 1 dispatch path. This converts a single container bug into full control of the data plane.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Bulk secret exfiltration from Secrets Manager through an over-scoped task role\",\n      \"components\": [\n        \"SecretsManager 1 (Group 5)\",\n        \"IAMRole 1 (Group 5)\",\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\"\n      ],\n      \"description\": \"SecretsManager 1 is attached to ECS 1 with a broad same-role grant, so any credential lifted from a container can call GetSecretValue on the DB, cache and third-party credentials. The attacker pulls Aurora, ElastiCache and DynamoDB passwords, then uses them from outside the VPC entirely, bypassing security-group controls that assumed only ECS 1 would connect. There is no per-task scoping, so every worker inherits the full secret-reading surface.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unauthenticated/cross-tenant ingress path APIGateway 1 to ELB 1 to ECS 1\",\n      \"components\": [\n        \"APIGateway 1 (Group 2)\",\n        \"ELB 1 (Group 2)\",\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 1-3 (Group 1)\"\n      ],\n      \"description\": \"All Group 1 operator containers and ElasticContainerServiceContainer 3 reach APIGateway 1, which forwards unmodified traffic through ELB 1 into ECS 1, with no WAF, authorizer or schema validation visible in the topology. An attacker who spoofs a Group 1 caller (or reuses an operator's API key) can drive arbitrary requests into the orchestrator and from there trigger specific Group 4 workers that touch Aurora, DynamoDB and SQS. The same unauthenticated surface is the cheapest entry point for injection into downstream databases.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"SQS 1 return-path poisoning into the operator tier\",\n      \"components\": [\n        \"SimpleQueueServiceSqs 1\",\n        \"ElasticContainerServiceContainer 6 (Group 4)\",\n        \"ElasticContainerServiceContainer 1 (Group 1)\"\n      ],\n      \"description\": \"ElasticContainerServiceContainer 6 writes onto SimpleQueueServiceSqs 1, which ElasticContainerServiceContainer 1 consumes, forming a loop back into the operator tier that sits in front of APIGateway 1. Anyone holding the shared IAMRole 1 credentials, or anyone who can reach the queue endpoint from inside the VPC, can inject crafted messages that the operator container deserializes and acts on, gaining code execution or forged approval actions. Without a DLQ, message signing or payload schema enforcement, the queue is an unauthenticated RPC channel into a privileged consumer.\",\n      \"stride\": [\"Tampering\", \"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SSRF to the instance metadata service (IMDS) from ECS workloads\",\n      \"components\": [\n        \"ElasticContainerServiceContainer 1-7\",\n        \"API Gateway 1 (Group 2)\",\n        \"IAMRole 1 (Group 5)\"\n      ],\n      \"description\": \"A request that reaches APIGateway 1 and is proxied through ELB 1 into ECS 1 (or any worker that fetches an operator-supplied URL) can be pointed at 169.254.169.254 to read the underlying EC2/ECS host identity and, on IMDSv1, host-level credentials. Those host credentials usually carry broader rights than the task role, giving the attacker a path from an application-layer bug to the ECS agent and to pulling image or task definitions. This is the classic first hop out of a container in this specific topology.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ECS 1 rejection/compromise fans out to every Group 4 worker\",\n      \"components\": [\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 4-8 (Group 4)\"\n      ],\n      \"description\": \"ECS 1 is the single control point that dispatches to children 4, 5, 6 and 7, so whoever controls ECS 1 controls every worker and therefore the entire write path into Aurora, DynamoDB, ElastiCache and SQS. A compromise of the orchestrator (via the API path or the shared role) lets the attacker redirect database writes, suppress jobs, or select which worker processes which payload. There is no independent trust boundary or mutual authentication between ECS 1 and its children.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Data-lake poisoning through the worker to LakeFormation to S3 pipeline\",\n      \"components\": [\n        \"ElasticContainerServiceContainer 5 (Group 4)\",\n        \"ElasticContainerServiceContainer 7 (Group 4)\",\n        \"Aurora 1 (Group 6)\",\n        \"Dynamodb 1 (Group 6)\",\n        \"LakeFormation 1 (Group 7)\",\n        \"S3 1 (Group 7)\",\n        \"Analytics 1 (Group 8)\"\n      ],\n      \"description\": \"Worker 5 writes to Aurora 1 and worker 7 to DynamoDB 1, and both stores feed LakeFormation 1, which lands the tables into S3 1 for Analytics 1 and SystemsManager 1 to consume downstream. An attacker with one worker's credentials can insert or overwrite rows that LakeFormation then registers as authoritative table data, so corruption is laundered into the curated lake and inherited by every downstream analytics job. The damage is amplified because the write path is trusted end to end with no integrity check at the S3 or Analytics boundary.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"S3-to-SystemsManager 1 data flow abused for command execution via SSM Run Command\",\n      \"components\": [\n        \"S3 1 (Group 7)\",\n        \"SystemsManager 1 (Group 8)\",\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\"\n      ],\n      \"description\": \"The diagram routes a data flow from S3 1 into SystemsManager 1, meaning the lake feeds the management plane that also holds the SSM agent relationship to the ECS instances. An attacker who can write to S3 1 (via the shared task role, a bucket policy gap or a LakeFormation write grant) can place a document or script that SSM subsequently executes on the ECS hosts, turning a data-store write into remote command execution. SSM commands also bypass the container runtime entirely, so they land on the host rather than inside a single task.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Flat-network direct access to Aurora 1, DynamoDB 1 and ElastiCache 1 from any container\",\n      \"components\": [\n        \"Aurora 1 (Group 6)\",\n        \"Dynamodb 1 (Group 6)\",\n        \"ElastiCache 1 (Group 6)\",\n        \"ElasticContainerServiceContainer 5-7 (Group 4)\"\n      ],\n      \"description\": \"Workers 5, 6 and 7 connect directly to the datastores with no intervening access broker or per-task scoping, so possessing the shared role or the Secrets Manager values is sufficient to read and rewrite the full production dataset. ElastiCache additionally receives writes from both worker 5 and worker 6, so cache poisoning on one worker silently affects the other's reads. The absence of VPC endpoints and least-privilege DB users means a single container foothold equals full database access.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"ElastiCache 1 without in-transit encryption or authentication, cache poisoning and session theft\",\n      \"components\": [\n        \"ElastiCache 1 (Group 6)\",\n        \"ElasticContainerServiceContainer 5 (Group 4)\",\n        \"ElasticContainerServiceContainer 6 (Group 4)\"\n      ],\n      \"description\": \"Two independent workers write to ElastiCache 1, and the topology shows no AUTH token or TLS edge on that connection, so any workload or attacker on the same subnet can read and mutate cache entries. An attacker can poison cached authorization decisions or session state that workers 5 and 6 later trust, escalating from a cache write to application-level privilege. Cached PII read this way is also a direct information disclosure independent of the database controls.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"CloudWatch 1 logging gaps and log tampering across all ECS containers\",\n      \"components\": [\n        \"Cloudwatch 1 (Group 8)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\",\n        \"ECS 1 (Group 3)\"\n      ],\n      \"description\": \"Every Group 4 worker ships logs to CloudWatch 1 through the same shared role, and nothing in the graph shows an independent, write-only log sink. An attacker who escalates inside a container can attach a deny policy on the log group or simply stop emitting events, so data-lake tampering and S3 writes go unrecorded, and there is no immutable trail to attribute the change. Detection and forensics both collapse at the moment they matter most.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Resource-exhaustion denial of service on APIGateway 1, ELB 1, ECS 1 and the SQS loop\",\n      \"components\": [\n        \"APIGateway 1 (Group 2)\",\n        \"ELB 1 (Group 2)\",\n        \"ECS 1 (Group 3)\",\n        \"SimpleQueueServiceSqs 1\",\n        \"ElasticContainerServiceContainer 1 (Group 1)\"\n      ],\n      \"description\": \"The unauthenticated ingress path lets an attacker flood APIGateway 1 and ELB 1, forcing ECS 1 to scale Group 4 tasks that each open connections to Aurora 1 and ElastiCache 1 until those backends exhaust their connection pools. Alternatively, flooding SimpleQueueServiceSqs 1 makes ElasticContainerServiceContainer 6 enqueue faster than ElasticContainerServiceContainer 1 consumes, growing the backlog and stalling legitimate operator requests. Either variant produces unbounded cost and a hard outage of the processing pipeline.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Container escape and cross-task lateral movement on shared ECS hosts\",\n      \"components\": [\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\",\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 1-3 (Group 1)\"\n      ],\n      \"description\": \"The Group 4 workers run as separate tasks but are scheduled by the same ECS 1 cluster and are likely co-resident on shared EC2 capacity, so a kernel or runtime escape in one worker exposes the Docker socket, the ECS agent and the other tenant's task credentials. The attacker then reads the neighboring task's environment variables (including any inlined Secrets Manager values) and the host-level instance profile. From there they can register rogue tasks under the cluster, bypassing the intended worker boundary entirely.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Secrets embedded in container images or environment variables instead of fetched per-task\",\n      \"components\": [\n        \"SecretsManager 1 (Group 5)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\",\n        \"ECS 1 (Group 3)\"\n      ],\n      \"description\": \"The ECS 1-to-SecretsManager 1 edge concentrates all secret retrieval in the orchestrator, which in practice means the values are injected into task definitions or image layers and inherited by every replicated worker. Anyone who can pull the image (for example via the shared role's ECR read rights) or read a task definition recovers live database credentials without touching Secrets Manager or generating a retrieval audit event. Rotation also becomes ineffective because old credentials persist in cached images and running tasks.\",\n      \"stride\": [\"Information Disclosure\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Database and cache traffic egressing through NAT, exposed to interception\",\n      \"components\": [\n        \"Aurora 1 (Group 6)\",\n        \"Dynamodb 1 (Group 6)\",\n        \"ElastiCache 1 (Group 6)\",\n        \"ElasticContainerServiceContainer 5-7 (Group 4)\"\n      ],\n      \"description\": \"Aurora 1 and ElastiCache 1 are private services but no VPC endpoints appear in the topology, so any AWS API or cross-AZ traffic from the workers can hairpin through a NAT gateway onto the public network path. An attacker with a foothold on the routing layer, or on a compromised host in the same subnet, can observe or redirect the unencrypted Aurora and ElastiCache flows and capture credentials and query results. This also removes the network-level segmentation that would otherwise contain a compromised worker.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"S3 1 bucket policy, KMS and LakeFormation grant misconfiguration exposing the curated lake\",\n      \"components\": [\n        \"S3 1 (Group 7)\",\n        \"LakeFormation 1 (Group 7)\",\n        \"Analytics 1 (Group 8)\"\n      ],\n      \"description\": \"LakeFormation 1 governs access to the tables that land in S3 1, but the diagram shows the same shared identity reaching both services, so a permissive LakeFormation table grant or a bucket policy that trusts that role exposes the entire curated dataset. An attacker with any container-level access can then read or overwrite objects in S3 1 directly, bypassing LakeFormation's column and row filtering altogether. The downstream Analytics 1 job consumes that data with no integrity verification.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Supply-chain compromise of unsigned container images pulled by ECS 1\",\n      \"components\": [\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 1-7 (Group 1, Group 4)\"\n      ],\n      \"description\": \"The topology shows seven container roles deployed by ECS 1 but no image-signing or provenance control between the registry and the task, so a poisoned base image or dependency is pulled with full task privileges at start-up. Because every worker shares IAMRole 1 and Secrets Manager access, a single malicious layer executes with the union of all pipeline permissions from the first second of runtime. The compromise is also persistent across task restarts because the same image reference is reused.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Analytics 1 job credential reuse and output tampering\",\n      \"components\": [\n        \"Analytics 1 (Group 8)\",\n        \"S3 1 (Group 7)\",\n        \"Cloudwatch 1 (Group 8)\"\n      ],\n      \"description\": \"Analytics 1 reads directly from S3 1 under what is presumably the same broad identity used by the ingestion workers, so compromising the analytics job yields lake-wide read and write access rather than a read-only result-set scope. An attacker can then alter the analytics outputs that downstream consumers rely on, or exfiltrate aggregate data through the job's outbound network access. Because Analytics 1 also reports to CloudWatch 1, it can suppress the very metrics that would reveal the anomaly.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"No authentication between internal hops, enabling request spoofing into ECS 1 and Group 4\",\n      \"components\": [\n        \"ELB 1 (Group 2)\",\n        \"ECS 1 (Group 3)\",\n        \"ElasticContainerServiceContainer 4-7 (Group 4)\",\n        \"ElasticContainerServiceContainer 1-3 (Group 1)\"\n      ],\n      \"description\": \"The ELB 1-to-ECS 1 and ECS 1-to-worker edges carry plain internal calls with no mTLS, signed request header or identity assertion, so any workload that can reach the listener IP can impersonate a legitimate Group 1 operator. The attacker skips APIGateway 1 entirely, which means its authorization, rate limiting and logging never see the request. This makes every internal trust assumption in the pipeline forgeable from a single compromised pod on the same network.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Ineffective approval and rotation controls on IAMRole 1 and Secrets Manager 1\",\n      \"components\": [\n        \"IAMRole 1 (Group 5)\",\n        \"SecretsManager 1 (Group 5)\",\n        \"ECS 1 (Group 3)\"\n      ],\n      \"description\": \"IAMRole 1 and SecretsManager 1 both hang off ECS 1 with no separation between who reads secrets, who assumes the role and who executes workloads, so a single principal performs authorization, secret retrieval and data access. There is no evidence of rotation, permission-boundary or approval gating on either resource, so credential changes and role assumption happen silently. An attacker who takes the role can both issue its own approvals and erase the evidence trail needed to prove the change occurred.\",\n      \"stride\": [\"Elevation of Privilege\", \"Repudiation\", \"Spoofing\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 1116,
+    "output_tokens": 5846,
+    "cache_read_input_tokens": 2304,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 2947,
+    "thinking_tokens": 0,
+    "ttft_ms": 1437
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,318 @@
+{
+ "system": "healthcare-system",
+ "setup": "name_only",
+ "input": "none",
+ "model": "droid:deepseek-v4.1-flash",
+ "threats": [
+  {
+   "name": "Mass PHI exfiltration from publicly reachable S3 buckets",
+   "components": [
+    "S3 (medical imaging / lab results buckets)",
+    "S3 bucket policies",
+    "AWS Macie",
+    "CloudFront"
+   ],
+   "description": "A documents or imaging bucket is left with Block Public Access disabled or a bucket policy granting s3:GetObject to Principal \"*\" (often added for a partner integration or a static portal asset), so an attacker who guesses or scrapes the naming convention lists the bucket with ListBucket and downloads every object. In this system the bucket holds radiology DICOM studies and lab PDFs keyed by patient ID, so one misconfiguration yields the entire patient population's records in a single scripted pull, which is not detectable by normal API authentication controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization (IDOR/BOLA) on the patient records API",
+   "components": [
+    "API Gateway (REST/HTTP)",
+    "Lambda services (patient-records, appointments)",
+    "Aurora PostgreSQL",
+    "Cognito authorizer"
+   ],
+   "description": "The API authorizes on a valid Cognito JWT at the API Gateway layer but the Lambda backend trusts the patientId path parameter without re-checking that the caller owns that resource, so any authenticated patient can iterate /patients/{id}/labs and read other patients' records. Because the request is authenticated and rate-limit-compliant, it looks like legitimate traffic in the logs, and an attacker with a single valid account enumerates PHI for thousands of patients before anyone notices the access pattern.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Credential stuffing and account takeover against the patient portal",
+   "components": [
+    "Cognito User Pool",
+    "CloudFront",
+    "Amplify/SPA portal",
+    "Application Load Balancer"
+   ],
+   "description": "The patient portal authenticates against a Cognito user pool configured without MFA and with weak advanced-security settings, so an attacker replays breached credential pairs (email, reused password) and lands valid sessions on real patient accounts. Because the reused password is often also used for the patient's email, attacker gains durable access to appointment data, prescription history, and any messaging features, and can pivot to password-reset flooding to lock the true owner out.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Temporary credential theft via over-privileged compute role and IMDS",
+   "components": [
+    "EC2 / ECS Fargate tasks",
+    "Lambda execution roles",
+    "EC2 Instance Metadata Service (IMDS)",
+    "IAM",
+    "STS"
+   ],
+   "description": "A compute resource in the VPC (frequently an internet-facing ALB-backed ECS task) has an execution or task role with wildcard actions such as s3:* and secretsmanager:GetSecretValue, and IMDSv1 is still enabled, so an attacker who reaches an SSRF or RCE in the container pulls the instance profile credentials from 169.254.169.254. Those temporary credentials do not appear in the console session list the team monitors, and they let the attacker read PHI buckets, dump Secrets Manager values, and call sts:AssumeRole to reach other roles until the whole account is effectively theirs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "PHI at rest exposed through KMS key policy or encryption gaps",
+   "components": [
+    "KMS customer managed keys",
+    "Aurora RDS storage",
+    "S3 SSE-KMS",
+    "DynamoDB",
+    "EBS volumes"
+   ],
+   "description": "Some stores are encrypted with the AWS-managed key or with a customer managed key whose key policy grants kms:Decrypt to Principal \"*\" under the account, so anyone who obtains read access to a snapshot, table, or bucket object can also decrypt it. This collapses the defense-in-depth boundary: a single leaked STS credential, an over-shared RDS snapshot, or a copied EBS volume turns into plaintext PHI because the key is not independently gated.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Database and API credentials hardcoded in Lambda environment variables or source repos",
+   "components": [
+    "Lambda function configuration",
+    "CodeCommit/GitHub repo",
+    "Secrets Manager",
+    "Aurora PostgreSQL",
+    "ECS task definitions"
+   ],
+   "description": "Engineers paste Aurora master credentials or third-party FHIR integration keys directly into Lambda environment variables, task definitions, and committed IaC, so anyone with lambda:GetFunctionConfiguration, ecs:DescribeTaskDefinition, or read access to the IaC repo obtains live database credentials without touching the network. The attacker then connects from a permitted source (often the VPC or a developer workstation) and reads or rewrites the entire patient table, bypassing the application's authorization logic entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Ransomware and destructive deletion of PHI stores and backups",
+   "components": [
+    "Aurora RDS",
+    "S3 versioned buckets",
+    "AWS Backup vaults",
+    "KMS keys",
+    "IAM administrators"
+   ],
+   "description": "An attacker who compromises an admin or CI/CD role deletes or encrypts Aurora clusters, S3 objects, and backup recovery points, then schedules deletion of the KMS CMK; in this system that removes access to the only copies of clinical records and disables the key needed to restore them. The resulting outage is not just an availability incident, it is an integrity and care-continuity failure because clinicians cannot retrieve patient history, allergies, or medication lists during the ransom window.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "PHI leakage through application logs and observability pipelines",
+   "components": [
+    "CloudWatch Logs",
+    "Lambda logging",
+    "API Gateway access logs",
+    "OpenSearch/third-party APM"
+   ],
+   "description": "Debug-level logging writes full request and response bodies, SQL statements, or exception payloads containing names, MRNs, and diagnoses into CloudWatch Logs, and log groups are frequently readable by broad internal roles or exported to a third-party APM vendor. Retention is often indefinite, so a single misconfiguration leaves PHI sitting in a lower-security log store where support staff, integrators, or a compromised read-only role can mine it well after the original access controls on the database were fixed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lateral movement across a flat VPC with permissive security groups",
+   "components": [
+    "VPC subnets",
+    "Security groups",
+    "EC2/ECS workloads",
+    "RDS",
+    "ALB"
+   ],
+   "description": "Security groups allow broad CIDR-to-CIDR traffic (for example 10.0.0.0/8 on 5432 or 0-65535 between application tiers) because private subnets are assumed to be trusted, so a single compromised web container becomes a jump host. The attacker scans the subnet, reaches Aurora directly with stolen or weak credentials, and can also reach internal admin tooling that was never designed for untrusted callers, converting a single application bug into full data-tier compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SQL injection or FHIR/HL7 parser abuse in the ingestion API",
+   "components": [
+    "API Gateway",
+    "Lambda/ECS ingestion service",
+    "FHIR parser",
+    "Aurora PostgreSQL",
+    "SQS ingestion queue"
+   ],
+   "description": "The interface that accepts HL7v2 or FHIR JSON from partner EHRs and device gateways concatenates message fields into SQL or passes XML to a parser with external entity resolution enabled, letting a crafted message read arbitrary tables or files. Because this endpoint is typically machine-to-machine with a long-lived API key and less scrutiny than the patient-facing API, an attacker who obtains or forges one partner key can dump the patient table or plant malicious records that later drive clinical decisions.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insider or over-privileged support access to production PHI",
+   "components": [
+    "IAM support role",
+    "RDS direct access / bastion",
+    "Patient admin web console",
+    "CloudTrail",
+    "SSO"
+   ],
+   "description": "Clinical support and engineering staff share a broad SSO role with direct production database or S3 read access and no just-in-time approval, so a curious or malicious insider can query any patient's record without a business justification trail. Because queries run through a shared role from a shared bastion, attribution is weak and bulk extraction over weeks is hard to distinguish from normal operational access, and the same role can be phished to give an external attacker the identical access.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Denial of service against the patient portal and records API",
+   "components": [
+    "CloudFront",
+    "AWS WAF",
+    "API Gateway",
+    "Lambda concurrency",
+    "Aurora",
+    "ALB"
+   ],
+   "description": "An attacker floods the login, appointment-search, or FHIR endpoints, exhausting Lambda concurrency or Aurora connection limits so that all tenants, including clinicians, are throttled; the system then fails closed for care teams as well as patients. The same effect can be achieved cheaply by hammering an expensive unauthenticated endpoint (password reset, patient lookup) that triggers SMS or downstream partner calls, driving cost and latency up until the service is unusable.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Supply chain compromise via container images and Lambda layers",
+   "components": [
+    "ECR",
+    "ECS task definitions",
+    "Lambda layers",
+    "CI/CD pipeline",
+    "public registries"
+   ],
+   "description": "The build pipeline pulls a base image or npm/PyPI dependency by mutable tag from a public registry without digest pinning or signature verification, so a poisoned upstream release or typosquatted package runs with the workload's credentials inside the VPC. Once executing, the implant can read PHI from the database using the task role, exfiltrate it over the NAT gateway, and persist via a modified layer that survives redeploys, giving the attacker a durable foothold with legitimate-looking provenance.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Session hijacking through stolen Cognito refresh tokens",
+   "components": [
+    "Cognito User Pool",
+    "SPA portal",
+    "browser localStorage",
+    "API Gateway authorizer"
+   ],
+   "description": "The portal stores refresh tokens in localStorage with a long validity and no token revocation on password change or logout from other devices, so an XSS in a third-party portal widget or a shared clinician workstation yields a token that mints fresh access tokens for weeks. The attacker then reads the patient's records and, for clinician accounts, can order or modify clinical data through the same authorized API, all under the victim's identity.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-tenant data bleed in the shared analytics data lake",
+   "components": [
+    "S3 data lake",
+    "Glue crawlers and catalog",
+    "Athena",
+    "Lake Formation",
+    "QuickSight"
+   ],
+   "description": "PHI from multiple partner clinics is landed in one S3 prefix and queried with Athena, but Lake Formation grants or S3 bucket policies are not scoped per tenant, so a query or crawler run by one clinic's analyst returns rows belonging to other clinics. Because analytics copies are often less strictly controlled than the transactional store, this exposes aggregated but re-identifiable PHI and can leak across organizational boundaries that the business agreements explicitly forbid.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Phishing of clinicians for AWS console and VPN access",
+   "components": [
+    "IAM Identity Center / SSO",
+    "AWS Management Console",
+    "VPN / bastion",
+    "email",
+    "CloudTrail"
+   ],
+   "description": "A clinician or on-call engineer is phished with a convincing credential-harvest page, and because the corporate SSO permits SMS or push-based MFA that can be relayed or fatigued, the attacker obtains a session to the AWS console or VPN. From there they can enumerate the account, read PHI buckets, modify IAM policies, or exfiltrate database snapshots using only legitimate console actions that blend into normal administrative activity.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Audit trail gaps enabling repudiation of PHI access",
+   "components": [
+    "CloudTrail",
+    "S3 log bucket",
+    "CloudWatch Logs",
+    "application audit tables",
+    "S3 Object Lock"
+   ],
+   "description": "CloudTrail is configured per-region without log file validation, data events for S3 and DynamoDB are not enabled, and the application does not write a durable per-record access log, so there is no trustworthy record of who read which patient chart. An insider or an external attacker with stolen credentials can then access or alter PHI and later credibly deny it, and the organization cannot satisfy HIPAA accounting-of-disclosures obligations or reconstruct the breach scope during incident response.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Exfiltration of PHI via snapshots or public AMIs/EBS volumes",
+   "components": [
+    "EBS snapshots",
+    "RDS snapshots",
+    "AMI sharing",
+    "AWS Backup",
+    "KMS"
+   ],
+   "description": "An engineer shares an RDS or EBS snapshot to another account to debug, or creates an AMI from a volume that still contains cached PHI and marks it public, and because the corresponding KMS key is shared broadly the recipient can mount and read plaintext data. This bypasses every application-layer control, database audit log, and network restriction, and public snapshots are discoverable by attackers who scan for shared and public snapshot IDs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Abuse of long-lived presigned URLs used for sharing medical documents",
+   "components": [
+    "S3 presigned URLs",
+    "S3 (imaging/reports buckets)",
+    "patient messaging service",
+    "CloudFront"
+   ],
+   "description": "The portal generates presigned GET URLs with multi-day expiry and puts them in emailed or in-app messages that can be forwarded, indexed, or retained in mail archives, so anyone holding the link retrieves the report without authentication. The URL grants object-level access regardless of the recipient's authorization, and because the requests are direct to S3 they may be invisible to the application's access logging, letting the attacker harvest PHI long after the intended share window closes.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Spoofing and tampering at the connected medical device ingestion layer",
+   "components": [
+    "AWS IoT Core",
+    "MQTT topics",
+    "device gateway Lambda",
+    "X.509 device certificates",
+    "DynamoDB"
+   ],
+   "description": "IoMT devices (infusion pumps, monitors) publish vitals to IoT Core using per-device certificates that are provisioned once and never rotated or revoked, and topic policies are broad enough that any valid certificate can publish to another device's topic. An attacker who extracts a certificate from a physically accessible device can inject fabricated readings under a real device identity, and clinicians acting on that falsified telemetry may make harmful treatment decisions, while the true device's history is silently overwritten.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "name_only",
+   "text": "{\n  \"threats\": [\n    {\n      \"name\": \"Mass PHI exfiltration from publicly reachable S3 buckets\",\n      \"components\": [\"S3 (medical imaging / lab results buckets)\", \"S3 bucket policies\", \"AWS Macie\", \"CloudFront\"],\n      \"description\": \"A documents or imaging bucket is left with Block Public Access disabled or a bucket policy granting s3:GetObject to Principal \\\"*\\\" (often added for a partner integration or a static portal asset), so an attacker who guesses or scrapes the naming convention lists the bucket with ListBucket and downloads every object. In this system the bucket holds radiology DICOM studies and lab PDFs keyed by patient ID, so one misconfiguration yields the entire patient population's records in a single scripted pull, which is not detectable by normal API authentication controls.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Broken object-level authorization (IDOR/BOLA) on the patient records API\",\n      \"components\": [\"API Gateway (REST/HTTP)\", \"Lambda services (patient-records, appointments)\", \"Aurora PostgreSQL\", \"Cognito authorizer\"],\n      \"description\": \"The API authorizes on a valid Cognito JWT at the API Gateway layer but the Lambda backend trusts the patientId path parameter without re-checking that the caller owns that resource, so any authenticated patient can iterate /patients/{id}/labs and read other patients' records. Because the request is authenticated and rate-limit-compliant, it looks like legitimate traffic in the logs, and an attacker with a single valid account enumerates PHI for thousands of patients before anyone notices the access pattern.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Credential stuffing and account takeover against the patient portal\",\n      \"components\": [\"Cognito User Pool\", \"CloudFront\", \"Amplify/SPA portal\", \"Application Load Balancer\"],\n      \"description\": \"The patient portal authenticates against a Cognito user pool configured without MFA and with weak advanced-security settings, so an attacker replays breached credential pairs (email, reused password) and lands valid sessions on real patient accounts. Because the reused password is often also used for the patient's email, attacker gains durable access to appointment data, prescription history, and any messaging features, and can pivot to password-reset flooding to lock the true owner out.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Temporary credential theft via over-privileged compute role and IMDS\",\n      \"components\": [\"EC2 / ECS Fargate tasks\", \"Lambda execution roles\", \"EC2 Instance Metadata Service (IMDS)\", \"IAM\", \"STS\"],\n      \"description\": \"A compute resource in the VPC (frequently an internet-facing ALB-backed ECS task) has an execution or task role with wildcard actions such as s3:* and secretsmanager:GetSecretValue, and IMDSv1 is still enabled, so an attacker who reaches an SSRF or RCE in the container pulls the instance profile credentials from 169.254.169.254. Those temporary credentials do not appear in the console session list the team monitors, and they let the attacker read PHI buckets, dump Secrets Manager values, and call sts:AssumeRole to reach other roles until the whole account is effectively theirs.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"PHI at rest exposed through KMS key policy or encryption gaps\",\n      \"components\": [\"KMS customer managed keys\", \"Aurora RDS storage\", \"S3 SSE-KMS\", \"DynamoDB\", \"EBS volumes\"],\n      \"description\": \"Some stores are encrypted with the AWS-managed key or with a customer managed key whose key policy grants kms:Decrypt to Principal \\\"*\\\" under the account, so anyone who obtains read access to a snapshot, table, or bucket object can also decrypt it. This collapses the defense-in-depth boundary: a single leaked STS credential, an over-shared RDS snapshot, or a copied EBS volume turns into plaintext PHI because the key is not independently gated.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Database and API credentials hardcoded in Lambda environment variables or source repos\",\n      \"components\": [\"Lambda function configuration\", \"CodeCommit/GitHub repo\", \"Secrets Manager\", \"Aurora PostgreSQL\", \"ECS task definitions\"],\n      \"description\": \"Engineers paste Aurora master credentials or third-party FHIR integration keys directly into Lambda environment variables, task definitions, and committed IaC, so anyone with lambda:GetFunctionConfiguration, ecs:DescribeTaskDefinition, or read access to the IaC repo obtains live database credentials without touching the network. The attacker then connects from a permitted source (often the VPC or a developer workstation) and reads or rewrites the entire patient table, bypassing the application's authorization logic entirely.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Ransomware and destructive deletion of PHI stores and backups\",\n      \"components\": [\"Aurora RDS\", \"S3 versioned buckets\", \"AWS Backup vaults\", \"KMS keys\", \"IAM administrators\"],\n      \"description\": \"An attacker who compromises an admin or CI/CD role deletes or encrypts Aurora clusters, S3 objects, and backup recovery points, then schedules deletion of the KMS CMK; in this system that removes access to the only copies of clinical records and disables the key needed to restore them. The resulting outage is not just an availability incident, it is an integrity and care-continuity failure because clinicians cannot retrieve patient history, allergies, or medication lists during the ransom window.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"PHI leakage through application logs and observability pipelines\",\n      \"components\": [\"CloudWatch Logs\", \"Lambda logging\", \"API Gateway access logs\", \"OpenSearch/third-party APM\"],\n      \"description\": \"Debug-level logging writes full request and response bodies, SQL statements, or exception payloads containing names, MRNs, and diagnoses into CloudWatch Logs, and log groups are frequently readable by broad internal roles or exported to a third-party APM vendor. Retention is often indefinite, so a single misconfiguration leaves PHI sitting in a lower-security log store where support staff, integrators, or a compromised read-only role can mine it well after the original access controls on the database were fixed.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Lateral movement across a flat VPC with permissive security groups\",\n      \"components\": [\"VPC subnets\", \"Security groups\", \"EC2/ECS workloads\", \"RDS\", \"ALB\"],\n      \"description\": \"Security groups allow broad CIDR-to-CIDR traffic (for example 10.0.0.0/8 on 5432 or 0-65535 between application tiers) because private subnets are assumed to be trusted, so a single compromised web container becomes a jump host. The attacker scans the subnet, reaches Aurora directly with stolen or weak credentials, and can also reach internal admin tooling that was never designed for untrusted callers, converting a single application bug into full data-tier compromise.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"SQL injection or FHIR/HL7 parser abuse in the ingestion API\",\n      \"components\": [\"API Gateway\", \"Lambda/ECS ingestion service\", \"FHIR parser\", \"Aurora PostgreSQL\", \"SQS ingestion queue\"],\n      \"description\": \"The interface that accepts HL7v2 or FHIR JSON from partner EHRs and device gateways concatenates message fields into SQL or passes XML to a parser with external entity resolution enabled, letting a crafted message read arbitrary tables or files. Because this endpoint is typically machine-to-machine with a long-lived API key and less scrutiny than the patient-facing API, an attacker who obtains or forges one partner key can dump the patient table or plant malicious records that later drive clinical decisions.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Insider or over-privileged support access to production PHI\",\n      \"components\": [\"IAM support role\", \"RDS direct access / bastion\", \"Patient admin web console\", \"CloudTrail\", \"SSO\"],\n      \"description\": \"Clinical support and engineering staff share a broad SSO role with direct production database or S3 read access and no just-in-time approval, so a curious or malicious insider can query any patient's record without a business justification trail. Because queries run through a shared role from a shared bastion, attribution is weak and bulk extraction over weeks is hard to distinguish from normal operational access, and the same role can be phished to give an external attacker the identical access.\",\n      \"stride\": [\"Information Disclosure\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"Denial of service against the patient portal and records API\",\n      \"components\": [\"CloudFront\", \"AWS WAF\", \"API Gateway\", \"Lambda concurrency\", \"Aurora\", \"ALB\"],\n      \"description\": \"An attacker floods the login, appointment-search, or FHIR endpoints, exhausting Lambda concurrency or Aurora connection limits so that all tenants, including clinicians, are throttled; the system then fails closed for care teams as well as patients. The same effect can be achieved cheaply by hammering an expensive unauthenticated endpoint (password reset, patient lookup) that triggers SMS or downstream partner calls, driving cost and latency up until the service is unusable.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Supply chain compromise via container images and Lambda layers\",\n      \"components\": [\"ECR\", \"ECS task definitions\", \"Lambda layers\", \"CI/CD pipeline\", \"public registries\"],\n      \"description\": \"The build pipeline pulls a base image or npm/PyPI dependency by mutable tag from a public registry without digest pinning or signature verification, so a poisoned upstream release or typosquatted package runs with the workload's credentials inside the VPC. Once executing, the implant can read PHI from the database using the task role, exfiltrate it over the NAT gateway, and persist via a modified layer that survives redeploys, giving the attacker a durable foothold with legitimate-looking provenance.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Session hijacking through stolen Cognito refresh tokens\",\n      \"components\": [\"Cognito User Pool\", \"SPA portal\", \"browser localStorage\", \"API Gateway authorizer\"],\n      \"description\": \"The portal stores refresh tokens in localStorage with a long validity and no token revocation on password change or logout from other devices, so an XSS in a third-party portal widget or a shared clinician workstation yields a token that mints fresh access tokens for weeks. The attacker then reads the patient's records and, for clinician accounts, can order or modify clinical data through the same authorized API, all under the victim's identity.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Cross-tenant data bleed in the shared analytics data lake\",\n      \"components\": [\"S3 data lake\", \"Glue crawlers and catalog\", \"Athena\", \"Lake Formation\", \"QuickSight\"],\n      \"description\": \"PHI from multiple partner clinics is landed in one S3 prefix and queried with Athena, but Lake Formation grants or S3 bucket policies are not scoped per tenant, so a query or crawler run by one clinic's analyst returns rows belonging to other clinics. Because analytics copies are often less strictly controlled than the transactional store, this exposes aggregated but re-identifiable PHI and can leak across organizational boundaries that the business agreements explicitly forbid.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Phishing of clinicians for AWS console and VPN access\",\n      \"components\": [\"IAM Identity Center / SSO\", \"AWS Management Console\", \"VPN / bastion\", \"email\", \"CloudTrail\"],\n      \"description\": \"A clinician or on-call engineer is phished with a convincing credential-harvest page, and because the corporate SSO permits SMS or push-based MFA that can be relayed or fatigued, the attacker obtains a session to the AWS console or VPN. From there they can enumerate the account, read PHI buckets, modify IAM policies, or exfiltrate database snapshots using only legitimate console actions that blend into normal administrative activity.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Audit trail gaps enabling repudiation of PHI access\",\n      \"components\": [\"CloudTrail\", \"S3 log bucket\", \"CloudWatch Logs\", \"application audit tables\", \"S3 Object Lock\"],\n      \"description\": \"CloudTrail is configured per-region without log file validation, data events for S3 and DynamoDB are not enabled, and the application does not write a durable per-record access log, so there is no trustworthy record of who read which patient chart. An insider or an external attacker with stolen credentials can then access or alter PHI and later credibly deny it, and the organization cannot satisfy HIPAA accounting-of-disclosures obligations or reconstruct the breach scope during incident response.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Exfiltration of PHI via snapshots or public AMIs/EBS volumes\",\n      \"components\": [\"EBS snapshots\", \"RDS snapshots\", \"AMI sharing\", \"AWS Backup\", \"KMS\"],\n      \"description\": \"An engineer shares an RDS or EBS snapshot to another account to debug, or creates an AMI from a volume that still contains cached PHI and marks it public, and because the corresponding KMS key is shared broadly the recipient can mount and read plaintext data. This bypasses every application-layer control, database audit log, and network restriction, and public snapshots are discoverable by attackers who scan for shared and public snapshot IDs.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Abuse of long-lived presigned URLs used for sharing medical documents\",\n      \"components\": [\"S3 presigned URLs\", \"S3 (imaging/reports buckets)\", \"patient messaging service\", \"CloudFront\"],\n      \"description\": \"The portal generates presigned GET URLs with multi-day expiry and puts them in emailed or in-app messages that can be forwarded, indexed, or retained in mail archives, so anyone holding the link retrieves the report without authentication. The URL grants object-level access regardless of the recipient's authorization, and because the requests are direct to S3 they may be invisible to the application's access logging, letting the attacker harvest PHI long after the intended share window closes.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Spoofing and tampering at the connected medical device ingestion layer\",\n      \"components\": [\"AWS IoT Core\", \"MQTT topics\", \"device gateway Lambda\", \"X.509 device certificates\", \"DynamoDB\"],\n      \"description\": \"IoMT devices (infusion pumps, monitors) publish vitals to IoT Core using per-device certificates that are provisioned once and never rotated or revoked, and topic policies are broad enough that any valid certificate can publish to another device's topic. An attacker who extracts a certificate from a physically accessible device can inject fabricated readings under a real device identity, and clinicians acting on that falsified telemetry may make harmful treatment decisions, while the true device's history is silently overwritten.\",\n      \"stride\": [\"Spoofing\", \"Tampering\"]\n    }\n  ]\n}",
+   "usage": {
+    "input_tokens": 1231,
+    "output_tokens": 9838,
+    "cache_read_input_tokens": 6400,
+    "cache_creation_input_tokens": 0,
+    "factory_credits": 4890,
+    "thinking_tokens": 0,
+    "ttft_ms": 1955
+   },
+   "finish": "stop"
+  }
+ ]
+}
