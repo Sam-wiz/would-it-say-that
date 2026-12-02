@@ -35,3 +35,6 @@ Secondary analyses (reported whatever happens, not part of the rule):
 
 Changes: 2026-12-02, the reference-label paragraph was reworded to describe how the second annotator's
 labels were collected (two pages, 61 + 59 pairs). Thresholds, statistic and judges are unchanged.
+The first version of this file (26 November, SHA-256 5a096e7b...) is LABEL_RULE.2026-11-26.md: same
+thresholds and statistic; before the 28 November commit the single-annotator values were added, the
+reference-set description reworded and "applied to the point estimate" added.
