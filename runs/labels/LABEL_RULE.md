@@ -10,9 +10,10 @@ was seen, strict rule, kappa [bootstrap 95% CI] on the pairs each judge has scor
   lenient: primary 0.20, Kimi 0.33, direct-API 0.45 (n=46).
 None of these used AI-imported labels.
 
-Reference labels: adjudicated two-annotator labels on the same 120 pairs, each labelled from scratch
-by both humans on a blind page (92 model pairs, 28 template pairs; ids in labels_human120_samrudh.json,
-page label_tool_strict_v2_human120.html). Labels imported from AI files (chatgpt.json, claude.json)
+Reference labels: adjudicated two-annotator labels on the same 120 pairs (92 model pairs, 28 template
+pairs; ids in labels_human120_samrudh.json). Both annotators labelled all 120 pairs on label pages that
+showed no judge output; pairs where they disagreed on either question were then adjudicated jointly
+(label_tool_strict_v2_adjudicate.html). Labels imported from AI files (chatgpt.json, claude.json)
 are excluded entirely. The 28 template pairs are too few for a firm model-vs-template comparison of
 judge errors; that comparison is reported as indicative only.
 
@@ -31,3 +32,6 @@ Secondary analyses (reported whatever happens, not part of the rule):
 - per judge, over-credit and under-credit rates, on model pairs vs the 60 template pairs;
 - model-minus-template margins corrected for those per-source error rates, with rough intervals;
 - single-annotator kappas as above.
+
+Changes: 2026-12-02, the reference-label paragraph was reworded to describe how the second annotator's
+labels were collected (two pages, 61 + 59 pairs). Thresholds, statistic and judges are unchanged.

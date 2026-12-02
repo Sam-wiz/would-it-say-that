@@ -34,4 +34,5 @@ python3 src/validation_report.py > out/validation.md
   python3 src/judge_agreement.py --a $KP --b $K --only /GLM-5.3/         # two Kimi endpoints
   TM_DATASET=cncf python3 src/judge_agreement.py --a $K --b $G           # CNCF
 } > out/judge_agreement.md
+python3 src/label_report.py > out/labels.md
 echo "done -> out/"
