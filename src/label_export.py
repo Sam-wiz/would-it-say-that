@@ -8,7 +8,7 @@ labels: same mechanism+target (compare with strict_v2) and same broad concern (c
 The key file stores, for every judge directory and mode that scored the same generation file, that
 judge's label for the pair (None if it did not score it), so kappa can be computed per judge/mode.
 
-  python3 src/label_export.py --jid 'droid:gpt-5.4-mini__r-low' --mode strict_v2 --n 200
+  python3 src/label_export.py --jid 'droid__gpt-5.4-mini__r-low' --mode strict_v2 --n 200
   python3 src/label_export.py --score runs/labels/pairs_strict_v2_labelled.csv   # kappa per judge
   python3 src/label_export.py --score labels_strict_v2_sam.json labels_strict_v2_pranav.json  # + inter-annotator
 """
@@ -24,7 +24,7 @@ from data import load  # noqa: E402
 from run import RUNS  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--jid", default="droid:gpt-5.4-mini__r-low", help="judge directory under runs/judge/")
+ap.add_argument("--jid", default="droid__gpt-5.4-mini__r-low", help="judge directory under runs/judge/")
 ap.add_argument("--mode", default="strict_v2")
 ap.add_argument("--n", type=int, default=200)
 ap.add_argument("--seed", type=int, default=7)

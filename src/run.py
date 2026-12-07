@@ -28,7 +28,7 @@ from llm import River, Router  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 from data import DATASET  # noqa: E402
 RUNS = ROOT / ("runs" if DATASET == "acse" else f"runs_{DATASET}")
-slug = lambda m: m.replace("/", "__")
+slug = lambda m: m.replace("/", "__").replace(":", "__")  # ids like "droid:x" -> directory "droid__x" (no colons on disk, for Windows)
 def judge_extra(a):
     e = dict(J.NO_THINK) if a.no_think else {}
     if getattr(a, "reasoning", None):

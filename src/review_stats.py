@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from run import RUNS, systems  # noqa: E402
 from tables import boot  # noqa: E402
 
-JUDGES = {"primary GPT-5.4 mini": "droid:gpt-5.4-mini__r-low", "second judge (Kimi K3.1 Pro)": "nvidia:moonshotai__kimi-k3.1-pro__nothink"}
+JUDGES = {"primary GPT-5.4 mini": "droid__gpt-5.4-mini__r-low", "second judge (Kimi K3.1 Pro)": "nvidia__moonshotai__kimi-k3.1-pro__nothink"}
 S = systems(20)
 
 
@@ -30,7 +30,7 @@ def cov(j, mode, rel, s, kind):
 print("## H3 as a paired contrast: change in random-swap coverage vs single prompt (strict; > 0 supports H3)\n")
 print("| Judge | Generator | Setup | n | Δown | Δswap = Δown − Δspec | [95% CI] |")
 print("|---|---|---|---|---|---|---|")
-KEEP = ("droid:", "claude:", "codex:", "agy:")  # the paper's rows; River-served development generators excluded
+KEEP = ("droid__", "claude__", "codex__", "agy__")  # the paper's rows; River-served development generators excluded
 gens = sorted(p.name for p in (RUNS / "gen" / "diagram" / "critic").iterdir() if p.name.startswith(KEEP))
 for jn, j in JUDGES.items():
     for g in gens:
@@ -60,7 +60,7 @@ print("|---|---|---|---|")
 for jn, j in JUDGES.items():
     for mode in ("strict_v2", "lenient"):
         own, spec = [], []
-        for g in sorted(q for q in (RUNS / "gen" / "diagram" / "single").iterdir() if q.name.startswith("droid:")):
+        for g in sorted(q for q in (RUNS / "gen" / "diagram" / "single").iterdir() if q.name.startswith("droid__")):
             xs = [(cov(j, mode, f"diagram/single/{g.name}", s, "own"), cov(j, mode, f"diagram/single/{g.name}", s, "random")) for s in S]
             xs = [x for x in xs if None not in x]
             if len(xs) == len(S):

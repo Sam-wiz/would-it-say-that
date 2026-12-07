@@ -20,8 +20,8 @@ from llm import Router  # noqa: E402
 from run import RUNS, pmap, systems  # noqa: E402
 from tables import boot  # noqa: E402
 
-JUDGE, JID, MODE = "nvidia:moonshotai/kimi-k3.1-pro", "nvidia:moonshotai__kimi-k3.1-pro__nothink", "strict_v2"
-ROWS = {"claude:claude-sonnet-5": "diagram/single/claude:claude-sonnet-5",
+JUDGE, JID, MODE = "nvidia:moonshotai/kimi-k3.1-pro", "nvidia__moonshotai__kimi-k3.1-pro__nothink", "strict_v2"
+ROWS = {"claude__claude-sonnet-5": "diagram/single/claude__claude-sonnet-5",
         "comp_stride": "diagram/template/comp_stride", "checklist_inst": "diagram/template/checklist_inst"}
 
 
@@ -81,7 +81,7 @@ def cmd_report(a):
         ks = [st.mean(spec[name][k].values()) for k in seeds if spec[name][k]]
         print(f"| {name} | " + " | ".join(cells) + f" | {st.mean(ks):.3f} |" if ks else f"| {name} | |")
     print("\n### Paired margin of each model row over comp_stride and checklist_inst (mean [95% CI] over systems)\n")
-    for m in ("claude:claude-sonnet-5",):
+    for m in ("claude__claude-sonnet-5",):
         for base in ("comp_stride", "checklist_inst"):
             cells = []
             for k in seeds:

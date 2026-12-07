@@ -1,5 +1,5 @@
-## nvidia:moonshotai__kimi-k3.1-pro__nothink strict_v2
-## nvidia:moonshotai__kimi-k3.1-pro__nothink strict_v2 (n<= 20)
+## nvidia__moonshotai__kimi-k3.1-pro__nothink strict_v2
+## nvidia__moonshotai__kimi-k3.1-pro__nothink strict_v2 (n<= 20)
 | Row | n | own | generic | naming | beyond [95% CI] | beyond / own | baselines' union |
 |---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.75 | 0.45 | 0.15 | 0.15 [0.07, 0.23] | 0.19 | 0.71 |
@@ -14,7 +14,7 @@
 | checklist_inst | 20 | 0.52 | 0.44 | 0.08 | 0.00 [0.00, 0.00] | 0.00 | 0.71 |
 | comp_stride | 20 | 0.47 | 0.33 | 0.14 | 0.00 [0.00, 0.00] | 0.00 | 0.71 |
 
-## nvidia:moonshotai__kimi-k3.1-pro__nothink strict_v2 (n<= 20), beyond split by name-only outputs
+## nvidia__moonshotai__kimi-k3.1-pro__nothink strict_v2 (n<= 20), beyond split by name-only outputs
 | Row | n | own | generic | naming | beyond | of which name-inferable (same model) | beyond, not name-inferable [95% CI] | beyond, not reached by any model's name-only [95% CI] |
 |---|---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.75 | 0.45 | 0.15 | 0.15 | 0.09 | 0.05 [0.02, 0.09] | 0.03 [0.00, 0.06] |
@@ -27,8 +27,8 @@
 | GPT-5.4 mini | 20 | 0.61 | 0.34 | 0.15 | 0.12 | 0.05 | 0.08 [0.04, 0.13] | 0.04 [0.00, 0.08] |
 | Claude Haiku 4.5 | 20 | 0.71 | 0.40 | 0.15 | 0.16 | 0.03 | 0.12 [0.07, 0.19] | 0.03 [0.01, 0.06] |
 
-## nvidia:moonshotai__kimi-k3.1-pro__nothink lenient
-## nvidia:moonshotai__kimi-k3.1-pro__nothink lenient (n<= 20)
+## nvidia__moonshotai__kimi-k3.1-pro__nothink lenient
+## nvidia__moonshotai__kimi-k3.1-pro__nothink lenient (n<= 20)
 | Row | n | own | generic | naming | beyond [95% CI] | beyond / own | baselines' union |
 |---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.91 | 0.83 | 0.04 | 0.04 [0.01, 0.08] | 0.05 | 0.91 |
@@ -43,7 +43,7 @@
 | checklist_inst | 20 | 0.89 | 0.85 | 0.04 | 0.00 [0.00, 0.00] | 0.00 | 0.91 |
 | comp_stride | 20 | 0.71 | 0.68 | 0.03 | 0.00 [0.00, 0.00] | 0.00 | 0.91 |
 
-## nvidia:moonshotai__kimi-k3.1-pro__nothink lenient (n<= 20), beyond split by name-only outputs
+## nvidia__moonshotai__kimi-k3.1-pro__nothink lenient (n<= 20), beyond split by name-only outputs
 | Row | n | own | generic | naming | beyond | of which name-inferable (same model) | beyond, not name-inferable [95% CI] | beyond, not reached by any model's name-only [95% CI] |
 |---|---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.91 | 0.83 | 0.04 | 0.04 | 0.04 | 0.01 [0.00, 0.02] | 0.00 [0.00, 0.00] |
@@ -56,8 +56,8 @@
 | GPT-5.4 mini | 20 | 0.80 | 0.74 | 0.03 | 0.03 | 0.03 | 0.00 [0.00, 0.00] | 0.00 [0.00, 0.00] |
 | Claude Haiku 4.5 | 20 | 0.87 | 0.79 | 0.04 | 0.05 | 0.02 | 0.03 [0.01, 0.06] | 0.01 [0.00, 0.02] |
 
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low strict_v2
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low strict_v2 (n<= 20)
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low strict_v2
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low strict_v2 (n<= 20)
 | Row | n | own | generic | naming | beyond [95% CI] | beyond / own | baselines' union |
 |---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.78 | 0.46 | 0.13 | 0.18 [0.12, 0.25] | 0.24 | 0.68 |
@@ -72,7 +72,7 @@
 | checklist_inst | 20 | 0.47 | 0.41 | 0.06 | 0.00 [0.00, 0.00] | 0.00 | 0.68 |
 | comp_stride | 20 | 0.44 | 0.32 | 0.12 | 0.00 [0.00, 0.00] | 0.00 | 0.68 |
 
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low strict_v2 (n<= 20), beyond split by name-only outputs
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low strict_v2 (n<= 20), beyond split by name-only outputs
 | Row | n | own | generic | naming | beyond | of which name-inferable (same model) | beyond, not name-inferable [95% CI] | beyond, not reached by any model's name-only [95% CI] |
 |---|---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.78 | 0.46 | 0.13 | 0.18 | 0.09 | 0.09 [0.04, 0.16] | 0.03 [0.00, 0.06] |
@@ -85,8 +85,8 @@
 | GPT-5.4 mini | 20 | 0.64 | 0.37 | 0.10 | 0.16 | 0.07 | 0.10 [0.05, 0.14] | 0.03 [0.00, 0.06] |
 | Claude Haiku 4.5 | 20 | 0.66 | 0.39 | 0.11 | 0.16 | 0.04 | 0.11 [0.05, 0.18] | 0.03 [0.01, 0.06] |
 
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low lenient
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low lenient (n<= 20)
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low lenient
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low lenient (n<= 20)
 | Row | n | own | generic | naming | beyond [95% CI] | beyond / own | baselines' union |
 |---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 20 | 0.85 | 0.76 | 0.03 | 0.06 [0.02, 0.10] | 0.07 | 0.88 |
@@ -101,7 +101,7 @@
 | checklist_inst | 20 | 0.80 | 0.78 | 0.02 | 0.00 [0.00, 0.00] | 0.00 | 0.88 |
 | comp_stride | 20 | 0.59 | 0.56 | 0.02 | 0.00 [0.00, 0.00] | 0.00 | 0.88 |
 
-## kaggle:openai__gpt-5.4-mini-2026-03-17__r-low lenient (n<= 20), beyond split by name-only outputs
+## kaggle__openai__gpt-5.4-mini-2026-03-17__r-low lenient (n<= 20), beyond split by name-only outputs
 | Row | n | own | generic | naming | beyond | of which name-inferable (same model) | beyond, not name-inferable [95% CI] | beyond, not reached by any model's name-only [95% CI] |
 |---|---|---|---|---|---|---|---|---|
 | Claude Sonnet 5 | 1 | 1.00 | 0.80 | 0.00 | 0.20 | 0.00 | 0.20 [0.20, 0.20] | 0.20 [0.20, 0.20] |

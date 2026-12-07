@@ -2,7 +2,7 @@
 
   python3 src/tables.py                      # ACSE, primary judge -> paper/tables_acse.md
   TM_DATASET=cncf python3 src/tables.py      # CNCF               -> paper/tables_cncf.md
-  python3 src/tables.py --jid 'droid:kimi-k3' # any judge directory under runs*/judge/
+  python3 src/tables.py --jid 'droid__kimi-k3' # any judge directory under runs*/judge/
 """
 from __future__ import annotations
 
@@ -19,16 +19,16 @@ from run import RUNS, DATASET, recall  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 NICE = {
-    "droid:claude-sonnet-5": "Claude Sonnet 5", "droid:gpt-6.1-sol": "GPT-6.1 Sol",
-    "droid:gemini-3.1-pro-preview": "Gemini 3.1 Pro", "droid:kimi-k3": "Kimi K3",
-    "droid:qwen3.8-max": "Qwen3.8 Max", "droid:glm-5.3": "GLM-5.3",
-    "droid:deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "droid:gpt-5.4-mini": "GPT-5.4 mini",
-    "droid:claude-haiku-4-5-20251001": "Claude Haiku 4.5",
-    "claude:claude-sonnet-5": "Claude Sonnet 5 (Claude Code)",
-    "claude:claude-haiku-4-5-20251001": "Claude Haiku 4.5 (Claude Code)",
-    "codex:gpt-6.1-sol": "GPT-6.1 Sol (Codex)",
-    "agy:gemini-4-neon-high": "Gemini 4 Neon (Antigravity)", "agy:gemini-4-carbon-high": "Gemini 4 Carbon (Antigravity)",
-    "agy:gemini-4-argon-high": "Gemini 4 Argon (Antigravity)", "fixed": "Fixed checklist (no model)",
+    "droid__claude-sonnet-5": "Claude Sonnet 5", "droid__gpt-6.1-sol": "GPT-6.1 Sol",
+    "droid__gemini-3.1-pro-preview": "Gemini 3.1 Pro", "droid__kimi-k3": "Kimi K3",
+    "droid__qwen3.8-max": "Qwen3.8 Max", "droid__glm-5.3": "GLM-5.3",
+    "droid__deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "droid__gpt-5.4-mini": "GPT-5.4 mini",
+    "droid__claude-haiku-4-5-20251001": "Claude Haiku 4.5",
+    "claude__claude-sonnet-5": "Claude Sonnet 5 (Claude Code)",
+    "claude__claude-haiku-4-5-20251001": "Claude Haiku 4.5 (Claude Code)",
+    "codex__gpt-6.1-sol": "GPT-6.1 Sol (Codex)",
+    "agy__gemini-4-neon-high": "Gemini 4 Neon (Antigravity)", "agy__gemini-4-carbon-high": "Gemini 4 Carbon (Antigravity)",
+    "agy__gemini-4-argon-high": "Gemini 4 Argon (Antigravity)", "fixed": "Fixed checklist (no model)",
 }
 MODELS = [m for m in NICE if m != "fixed"]
 
@@ -83,7 +83,7 @@ def ci(t):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--jid", default="droid:gpt-5.4-mini__r-low")
+    ap.add_argument("--jid", default="droid__gpt-5.4-mini__r-low")
     ap.add_argument("--out", default=None, help="default paper/tables_<dataset>.md")
     a = ap.parse_args()
     J = a.jid
@@ -176,9 +176,9 @@ def main():
               f"{ci(paired(c, base, 'own@k'))} | {ci(paired(c, base, 'spec'))} |")
 
     # ---- Table 5: same model, different agent wrapper (paired over shared systems) ----
-    pairs = [("droid:claude-sonnet-5", "claude:claude-sonnet-5"),
-             ("droid:claude-haiku-4-5-20251001", "claude:claude-haiku-4-5-20251001"),
-             ("droid:gpt-6.1-sol", "codex:gpt-6.1-sol")]
+    pairs = [("droid__claude-sonnet-5", "claude__claude-sonnet-5"),
+             ("droid__claude-haiku-4-5-20251001", "claude__claude-haiku-4-5-20251001"),
+             ("droid__gpt-6.1-sol", "codex__gpt-6.1-sol")]
     rows5 = []
     for old, new in pairs:
         A = per_system(J, "strict_v2", "diagram", "single", old)

@@ -22,11 +22,11 @@ from data import load  # noqa: E402
 from run import RUNS, systems  # noqa: E402
 from tables import NICE, boot  # noqa: E402
 
-JUDGES = {"Second judge (Kimi K3.1 Pro)": "nvidia:moonshotai__kimi-k3.1-pro__nothink",
-          "GPT-5.4 mini, direct API": "kaggle:openai__gpt-5.4-mini-2026-03-17__r-low"}
-VENDOR = ["claude:claude-sonnet-5", "claude:claude-haiku-4-5-20251001", "codex:gpt-6.1-sol",
-          "agy:gemini-4-neon-high", "agy:gemini-4-carbon-high", "agy:gemini-4-argon-high"]
-PILOT = [m for m in NICE if m.startswith("droid:")]
+JUDGES = {"Second judge (Kimi K3.1 Pro)": "nvidia__moonshotai__kimi-k3.1-pro__nothink",
+          "GPT-5.4 mini, direct API": "kaggle__openai__gpt-5.4-mini-2026-03-17__r-low"}
+VENDOR = ["claude__claude-sonnet-5", "claude__claude-haiku-4-5-20251001", "codex__gpt-6.1-sol",
+          "agy__gemini-4-neon-high", "agy__gemini-4-carbon-high", "agy__gemini-4-argon-high"]
+PILOT = [m for m in NICE if m.startswith("droid__")]
 BASE = {"fixed": "none/generic/fixed", "checklist_inst": "diagram/template/checklist_inst",
         "comp_stride": "diagram/template/comp_stride"}
 ALL100, P20 = systems(100), systems(20)

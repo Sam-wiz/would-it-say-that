@@ -1,6 +1,6 @@
 """Agreement between two judges on reference-level coverage decisions (Table tab:judges and Section 3.3).
 
-  python3 src/judge_agreement.py --a droid:gpt-5.4-mini__r-low --b moonshotai__Kimi-K3.1-Pro__nothink
+  python3 src/judge_agreement.py --a droid__gpt-5.4-mini__r-low --b moonshotai__Kimi-K3.1-Pro__nothink
   TM_DATASET=cncf python3 src/judge_agreement.py --a ... --b ...
 
 A decision is (output file, swap kind, reference index) -> covered or not. Only outputs both judges scored
@@ -18,7 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--a", required=True)
 ap.add_argument("--b", required=True)
 ap.add_argument("--modes", default="lenient,strict_v2")
-ap.add_argument("--only", default="", help="restrict to output paths containing this substring, e.g. diagram/single/droid:")
+ap.add_argument("--only", default="", help="restrict to output paths containing this substring, e.g. diagram/single/droid__")
 a = ap.parse_args()
 
 

@@ -4,9 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p out
-P=droid:gpt-5.4-mini__r-low                        # primary judge
-K=nvidia:moonshotai__kimi-k3.1-pro__nothink         # second judge
-G=kaggle:openai__gpt-5.4-mini-2026-03-17__r-low     # GPT-5.4 mini, direct API
+P=droid__gpt-5.4-mini__r-low                        # primary judge
+K=nvidia__moonshotai__kimi-k3.1-pro__nothink         # second judge
+G=kaggle__openai__gpt-5.4-mini-2026-03-17__r-low     # GPT-5.4 mini, direct API
 KP=moonshotai__Kimi-K3.1-Pro__nothink               # second judge, paid endpoint (pilot appendix)
 
 echo "ACSE-Eval tables (Tables 1-2, 4-5, appendix setups) per judge"

@@ -1,13 +1,13 @@
-## nvidia:moonshotai__kimi-k3.1-pro__nothink strict_v2
+## nvidia__moonshotai__kimi-k3.1-pro__nothink strict_v2
 
 | Row | n | own | swap rand | swap near | spec | share | spec@k |
 |---|---|---|---|---|---|---|---|
-| claude:claude-sonnet-5 | 100 | 0.73 | 0.17 | 0.30 | 0.57 | 0.77 | 0.32 |
-| claude:claude-haiku-4-5-20251001 | 100 | 0.70 | 0.18 | 0.30 | 0.52 | 0.74 | 0.25 |
-| codex:gpt-6.1-sol | 100 | 0.66 | 0.09 | 0.23 | 0.57 | 0.86 | 0.31 |
-| agy:gemini-4-neon-high | 100 | 0.74 | 0.16 | 0.32 | 0.58 | 0.78 | 0.35 |
-| agy:gemini-4-carbon-high | 100 | 0.72 | 0.15 | 0.31 | 0.57 | 0.79 | 0.37 |
-| agy:gemini-4-argon-high | 100 | 0.73 | 0.14 | 0.31 | 0.58 | 0.81 | 0.35 |
+| claude__claude-sonnet-5 | 100 | 0.73 | 0.17 | 0.30 | 0.57 | 0.77 | 0.32 |
+| claude__claude-haiku-4-5-20251001 | 100 | 0.70 | 0.18 | 0.30 | 0.52 | 0.74 | 0.25 |
+| codex__gpt-6.1-sol | 100 | 0.66 | 0.09 | 0.23 | 0.57 | 0.86 | 0.31 |
+| agy__gemini-4-neon-high | 100 | 0.74 | 0.16 | 0.32 | 0.58 | 0.78 | 0.35 |
+| agy__gemini-4-carbon-high | 100 | 0.72 | 0.15 | 0.31 | 0.57 | 0.79 | 0.37 |
+| agy__gemini-4-argon-high | 100 | 0.73 | 0.14 | 0.31 | 0.58 | 0.81 | 0.35 |
 | fixed | 100 | 0.51 | 0.52 | 0.55 | -0.01 | -0.01 | -0.00 |
 | checklist_inst | 100 | 0.48 | 0.15 | 0.29 | 0.33 | 0.68 | 0.16 |
 | comp_stride | 99 | 0.44 | 0.09 | 0.18 | 0.35 | 0.80 | 0.18 |
@@ -37,7 +37,7 @@
 | B2 nn1 | 0.12 | 0.19 | 0.19 |
 | B2 nn3 | 0.27 | 0.36 | 0.43 |
 | comp_stride | 0.38 | 0.45 | 0.46 |
-| claude:claude-sonnet-5 | 0.69 | 0.73 | 0.77 |
+| claude__claude-sonnet-5 | 0.69 | 0.73 | 0.77 |
 
 ### B2 nearest-swap check (swap partner is a system B2 copied from)
 
@@ -49,11 +49,11 @@
 
 | Row | own | generic (fixed) | naming (templates) | mined (B1/B2) | beyond [95% CI] | union of all baselines |
 |---|---|---|---|---|---|---|
-| claude:claude-sonnet-5 (n=99) | 0.74 | 0.43 | 0.13 | 0.05 | 0.12 [0.09, 0.16] | 0.75 |
-| claude:claude-haiku-4-5-20251001 (n=99) | 0.70 | 0.42 | 0.13 | 0.05 | 0.11 [0.09, 0.14] | 0.75 |
-| codex:gpt-6.1-sol (n=99) | 0.67 | 0.37 | 0.13 | 0.04 | 0.13 [0.10, 0.16] | 0.75 |
-| agy:gemini-4-neon-high (n=99) | 0.74 | 0.43 | 0.13 | 0.06 | 0.13 [0.10, 0.16] | 0.75 |
-| agy:gemini-4-carbon-high (n=99) | 0.72 | 0.41 | 0.13 | 0.05 | 0.14 [0.11, 0.17] | 0.75 |
-| agy:gemini-4-argon-high (n=99) | 0.73 | 0.41 | 0.13 | 0.05 | 0.14 [0.11, 0.18] | 0.75 |
+| claude__claude-sonnet-5 (n=99) | 0.74 | 0.43 | 0.13 | 0.05 | 0.12 [0.09, 0.16] | 0.75 |
+| claude__claude-haiku-4-5-20251001 (n=99) | 0.70 | 0.42 | 0.13 | 0.05 | 0.11 [0.09, 0.14] | 0.75 |
+| codex__gpt-6.1-sol (n=99) | 0.67 | 0.37 | 0.13 | 0.04 | 0.13 [0.10, 0.16] | 0.75 |
+| agy__gemini-4-neon-high (n=99) | 0.74 | 0.43 | 0.13 | 0.06 | 0.13 [0.10, 0.16] | 0.75 |
+| agy__gemini-4-carbon-high (n=99) | 0.72 | 0.41 | 0.13 | 0.05 | 0.14 [0.11, 0.17] | 0.75 |
+| agy__gemini-4-argon-high (n=99) | 0.73 | 0.41 | 0.13 | 0.05 | 0.14 [0.11, 0.18] | 0.75 |
 
 Name-inferable (name-only outputs) is not split out: no model has name-only runs on all 100 systems.

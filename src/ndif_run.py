@@ -1,7 +1,7 @@
 """Run the existing judge / validation commands with an NDIF-served open-weight judge, without editing the pipeline.
 
   NDIF_API_KEY=... python3.12 src/ndif_run.py run.py judge --judge ndif:google/gemma-4-26B-A4B-it --modes strict_v2 \
-      --n 20 --glob "diagram/single/droid:*/*.json" --workers 1
+      --n 20 --glob "diagram/single/droid__*/*.json" --workers 1
   NDIF_SHARD=0/2 ...   # this process takes shard 0 of 2 (NDIF serves a model on 2 replicas, one job each)
 
 Patches Router.chat for models named "ndif:<repo>" (white-box service, free; nnsight remote generation, greedy,

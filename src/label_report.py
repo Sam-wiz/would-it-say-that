@@ -18,9 +18,9 @@ from run import RUNS  # noqa: E402
 
 LAB = RUNS / "labels"
 OUT = LAB / "label_out"
-JUDGES = {"primary GPT-5.4 mini": "droid:gpt-5.4-mini__r-low",
-          "Kimi K3.1 Pro": "nvidia:moonshotai__kimi-k3.1-pro__nothink",
-          "direct-API GPT-5.4 mini": "kaggle:openai__gpt-5.4-mini-2026-03-17__r-low"}
+JUDGES = {"primary GPT-5.4 mini": "droid__gpt-5.4-mini__r-low",
+          "Kimi K3.1 Pro": "nvidia__moonshotai__kimi-k3.1-pro__nothink",
+          "direct-API GPT-5.4 mini": "kaggle__openai__gpt-5.4-mini-2026-03-17__r-low"}
 RULES = {"strict": ("strict_v2", "same_mechanism_and_target"), "lenient": ("lenient", "same_broad_concern")}
 
 

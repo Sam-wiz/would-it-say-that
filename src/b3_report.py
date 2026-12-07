@@ -11,10 +11,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from run import RUNS, systems  # noqa: E402
 from tables import boot  # noqa: E402
 
-J = RUNS / "judge" / "nvidia:moonshotai__kimi-k3.1-pro__nothink" / "strict_v2"
+J = RUNS / "judge" / "nvidia__moonshotai__kimi-k3.1-pro__nothink" / "strict_v2"
 S = systems(100)
-MODELS = ["claude:claude-sonnet-5", "claude:claude-haiku-4-5-20251001", "codex:gpt-6.1-sol",
-          "agy:gemini-4-neon-high", "agy:gemini-4-carbon-high", "agy:gemini-4-argon-high"]
+MODELS = ["claude__claude-sonnet-5", "claude__claude-haiku-4-5-20251001", "codex__gpt-6.1-sol",
+          "agy__gemini-4-neon-high", "agy__gemini-4-carbon-high", "agy__gemini-4-argon-high"]
 BASE = {"fixed": "none/generic/fixed", "checklist_inst": "diagram/template/checklist_inst",
         "comp_stride": "diagram/template/comp_stride", "B1 library": "diagram/baseline/b1_library",
         "B2 nn1": "diagram/baseline/b2_nn1", "B2 nn2": "diagram/baseline/b2_nn2", "B2 nn3": "diagram/baseline/b2_nn3"}

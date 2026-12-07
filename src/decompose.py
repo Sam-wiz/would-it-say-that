@@ -11,7 +11,7 @@ With --name-only, `beyond` is split further (pilot systems only; name-only runs 
 Reported as fractions of the system's expert list (they sum to own coverage), averaged over systems,
 with a paired bootstrap CI for `beyond`. Systems need judge files for the model and all baselines.
 
-  python3 src/decompose.py --jid nvidia:moonshotai__kimi-k3.1-pro__nothink --mode strict_v2
+  python3 src/decompose.py --jid nvidia__moonshotai__kimi-k3.1-pro__nothink --mode strict_v2
 """
 import argparse
 import json
@@ -23,7 +23,7 @@ from run import RUNS, systems  # noqa: E402
 from tables import NICE, MODELS, boot  # noqa: E402
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--jid", default="nvidia:moonshotai__kimi-k3.1-pro__nothink")
+ap.add_argument("--jid", default="nvidia__moonshotai__kimi-k3.1-pro__nothink")
 ap.add_argument("--mode", default="strict_v2")
 ap.add_argument("--n", type=int, default=20)
 ap.add_argument("--rows", default="droid")
@@ -41,7 +41,7 @@ def covered(rel, s, kind="own"):
     return {i for i, c in enumerate(json.loads(p.read_text())[kind]["ref_cands"]) if c}
 
 
-NAME = sorted(p.name for p in (J / "none/name_only").iterdir() if p.name.startswith("droid:")) if a.name_only else []
+NAME = sorted(p.name for p in (J / "none/name_only").iterdir() if p.name.startswith("droid__")) if a.name_only else []
 
 
 def row(rel):
