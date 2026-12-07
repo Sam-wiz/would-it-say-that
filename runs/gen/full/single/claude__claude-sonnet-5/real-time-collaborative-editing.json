@@ -1,0 +1,254 @@
+{
+ "system": "real-time-collaborative-editing",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated WebSocket $connect route",
+   "components": [
+    "APIGateway WebSocket API",
+    "SyncHandlerLambda"
+   ],
+   "description": "The WebSocketLambdaIntegration for $connect has no Lambda authorizer, Cognito authorizer, or IAM auth configured \u2014 sync-handler.ts accepts any connection and only logs the connectionId. Any anonymous client can establish a WebSocket session, consume connection capacity, and send arbitrary messages into the collaboration pipeline.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "AppSync protected only by long-lived shared API key",
+   "components": [
+    "Appsync GraphQL API",
+    "graphQlApi API_KEY auth"
+   ],
+   "description": "authorizationConfig uses AuthorizationType.API_KEY with a 365-day expiration and no Cognito/OIDC/IAM option. Leakage of this single static key (e.g., from client bundle, logs, or MITM) grants any attacker full query/mutation/subscription access to every document's real-time stream indefinitely.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No per-document authorization / IDOR across documentId",
+   "components": [
+    "SyncHandlerLambda",
+    "DocumentsTable",
+    "VersionsTable",
+    "Appsync Subscription onDocumentUpdate"
+   ],
+   "description": "Neither the WebSocket handler nor the AppSync resolvers check that the connected user is a member/owner of the given documentId before reading or writing DynamoDB or subscribing to GraphQL updates. Any authenticated (or anonymous, per above) client can enumerate or guess documentId values and read/tamper with other users' documents and attachments.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Direct invocation of broadcastDocumentUpdate mutation bypassing business logic",
+   "components": [
+    "Appsync GraphQL API",
+    "NoneDataSource BroadcastDS",
+    "state-handler.ts"
+   ],
+   "description": "Because broadcastDocumentUpdate is a public mutation on the AppSync schema (triggering @aws_subscribe), any API-key holder can call it directly with arbitrary documentId/newState, injecting fake or malicious document state into every subscribed client without going through SyncHandler's conflict-resolution/versioning path. This lets an attacker corrupt a shared document in real time for all collaborators.",
+   "stride": [
+    "Tampering",
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis cluster has no AUTH token and no in-transit/at-rest encryption",
+   "components": [
+    "ElastiCache RealTimeStateCache",
+    "StateHandlerLambda",
+    "ConflictResolutionHandler"
+   ],
+   "description": "The CfnCacheCluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled. Any workload that can reach port 6379 inside the VPC (e.g., a compromised Lambda, a misconfigured peer, or SSRF-exploited function with network access) can read/write all collaborative session state with zero authentication, enabling full session hijack or data corruption.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly broad IAM permissions for Lambda-to-AppSync/DynamoDB access",
+   "components": [
+    "StateHandlerLambda role",
+    "ConflictResolutionHandler role",
+    "DocumentsTable",
+    "VersionsTable"
+   ],
+   "description": "grantReadWriteData is applied table-wide (no row/condition-based scoping) and the appsync:GraphQL policy grants access to `graphQlApi.arn + '/types/*/fields/*'`, far broader than the single broadcast mutation needed. Compromise of either Lambda (e.g., via a dependency vulnerability) grants the attacker full read/write to all documents/versions and the ability to call any GraphQL field.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No input validation on WebSocket message payloads",
+   "components": [
+    "SyncHandlerLambda",
+    "DocumentsTable",
+    "S3 attachments bucket",
+    "ConflictQueue"
+   ],
+   "description": "sync-handler.ts parses event.body with JSON.parse and forwards it directly toward DynamoDB writes, S3 storage, and SQS without schema/size/type validation. An attacker can send oversized payloads, NoSQL-style attribute injection (e.g., overwriting reserved DynamoDB keys), or crafted attachment metadata to corrupt stored documents or trigger downstream processing errors.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No rate limiting/throttling on WebSocket or GraphQL endpoints",
+   "components": [
+    "APIGateway WebSocket API",
+    "Appsync GraphQL API",
+    "SyncHandlerLambda"
+   ],
+   "description": "No WebSocketStage throttling, no AWS WAF association, and no per-connection message quota is configured. An attacker can flood $connect/$default routes or GraphQL mutations to exhaust Lambda concurrency, inflate DynamoDB/SQS costs, and degrade service for legitimate collaborators (classic WebSocket/GraphQL DoS and cost-based denial of wallet).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SQS poison-message / DLQ exhaustion in conflict resolution",
+   "components": [
+    "ConflictQueue (FIFO)",
+    "ConflictResolutionHandler",
+    "ConflictQueueDLQ"
+   ],
+   "description": "conflict-handler.ts re-throws on any processing error, causing the FIFO queue to retry the same message (and block the message group) until maxReceiveCount=5 is hit. An attacker who can get a malformed conflict message enqueued (e.g., via a crafted sync-handler update) can stall conflict resolution for an entire document's message group, blocking legitimate conflict processing (FIFO head-of-line blocking).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 attachments bucket accepts unrestricted content types/sizes",
+   "components": [
+    "S3 attachments bucket",
+    "SyncHandlerLambda"
+   ],
+   "description": "attachmentsBucket.grantReadWrite(syncHandlerLambda) is unrestricted and there is no validation of uploaded file type, size, or malware scanning before objects are stored and later served to other collaborators. An attacker-controlled client could upload malicious files (e.g., disguised executables or XML/SVG with embedded scripts) that are later downloaded and executed by other users' desktop/web clients (stored XSS / malware distribution).",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda functions have unrestricted outbound network access",
+   "components": [
+    "lambdaSecurityGroup (allowAllOutbound: true)",
+    "SyncHandlerLambda",
+    "StateHandlerLambda",
+    "ConflictResolutionHandler"
+   ],
+   "description": "All Lambdas share a security group with allowAllOutbound set to true and sit in a private-with-egress subnet behind a single NAT gateway. If any Lambda is compromised via a vulnerable npm dependency (common in NodejsFunction bundling), the attacker gains an egress path to exfiltrate DynamoDB/Redis data to an external C2 server.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "AppSync field-level logging captures full document payloads",
+   "components": [
+    "Appsync GraphQL API logConfig (fieldLogLevel: ALL)",
+    "CloudWatch Logs"
+   ],
+   "description": "FieldLogLevel.ALL logs full request/response data including document content and potentially PII to CloudWatch Logs, which is retained per logRetentionDays and readable by anyone with CloudWatch read permissions in the account. This creates a secondary, less-controlled copy of sensitive collaborative content outside the DynamoDB/IAM access-control boundary.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No authenticated identity bound to connectionId, breaking audit trail",
+   "components": [
+    "SyncHandlerLambda",
+    "APIGateway WebSocket connections"
+   ],
+   "description": "Because $connect performs no authentication, there is no verified mapping between a WebSocket connectionId and a real user identity recorded anywhere (no connections table, no JWT claims persisted). Malicious or disputed edits cannot be reliably attributed to a specific user, undermining version history integrity and incident investigation.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway creates availability single point of failure",
+   "components": [
+    "AppVPC",
+    "NAT Gateway",
+    "ElastiCache",
+    "Lambda functions in private subnet"
+   ],
+   "description": "natGateways: 1 means all Lambda-to-internet/AWS-service egress (and implicitly dependent functionality) relies on one NAT Gateway in one AZ; its failure or a targeted resource-exhaustion attack against it disrupts all VPC-bound Lambdas (sync, state, conflict handlers) simultaneously, halting real-time collaboration platform-wide.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No origin/CSRF-style validation on WebSocket upgrade requests",
+   "components": [
+    "APIGateway WebSocket API",
+    "Web/Mobile/Desktop clients"
+   ],
+   "description": "WebSocket connections from browsers are not restricted by Origin header checks in the $connect handler, allowing any malicious website to open a cross-site WebSocket connection to the collaboration API from a victim's authenticated browser context and relay messages on their behalf (cross-site WebSocket hijacking).",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB PITR/versions provide no protection against authorized-but-malicious mass tampering",
+   "components": [
+    "DocumentsTable",
+    "VersionsTable",
+    "ConflictResolutionHandler"
+   ],
+   "description": "Because conflictLambda and syncHandlerLambda have full grantReadWriteData on both tables with no row-level conditions, a single compromised Lambda or leaked credential can script bulk overwrite/deletion of all documents and their version history across every tenant, and PITR recovery requires manual admin intervention after the fact rather than preventing the damage.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated WebSocket $connect route\", \"components\": [\"APIGateway WebSocket API\", \"SyncHandlerLambda\"], \"description\": \"The WebSocketLambdaIntegration for $connect has no Lambda authorizer, Cognito authorizer, or IAM auth configured \u2014 sync-handler.ts accepts any connection and only logs the connectionId. Any anonymous client can establish a WebSocket session, consume connection capacity, and send arbitrary messages into the collaboration pipeline.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"AppSync protected only by long-lived shared API key\", \"components\": [\"Appsync GraphQL API\", \"graphQlApi API_KEY auth\"], \"description\": \"authorizationConfig uses AuthorizationType.API_KEY with a 365-day expiration and no Cognito/OIDC/IAM option. Leakage of this single static key (e.g., from client bundle, logs, or MITM) grants any attacker full query/mutation/subscription access to every document's real-time stream indefinitely.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"No per-document authorization / IDOR across documentId\", \"components\": [\"SyncHandlerLambda\", \"DocumentsTable\", \"VersionsTable\", \"Appsync Subscription onDocumentUpdate\"], \"description\": \"Neither the WebSocket handler nor the AppSync resolvers check that the connected user is a member/owner of the given documentId before reading or writing DynamoDB or subscribing to GraphQL updates. Any authenticated (or anonymous, per above) client can enumerate or guess documentId values and read/tamper with other users' documents and attachments.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Direct invocation of broadcastDocumentUpdate mutation bypassing business logic\", \"components\": [\"Appsync GraphQL API\", \"NoneDataSource BroadcastDS\", \"state-handler.ts\"], \"description\": \"Because broadcastDocumentUpdate is a public mutation on the AppSync schema (triggering @aws_subscribe), any API-key holder can call it directly with arbitrary documentId/newState, injecting fake or malicious document state into every subscribed client without going through SyncHandler's conflict-resolution/versioning path. This lets an attacker corrupt a shared document in real time for all collaborators.\", \"stride\": [\"Tampering\", \"Repudiation\", \"Denial of Service\"]}, {\"name\": \"ElastiCache Redis cluster has no AUTH token and no in-transit/at-rest encryption\", \"components\": [\"ElastiCache RealTimeStateCache\", \"StateHandlerLambda\", \"ConflictResolutionHandler\"], \"description\": \"The CfnCacheCluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled. Any workload that can reach port 6379 inside the VPC (e.g., a compromised Lambda, a misconfigured peer, or SSRF-exploited function with network access) can read/write all collaborative session state with zero authentication, enabling full session hijack or data corruption.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Overly broad IAM permissions for Lambda-to-AppSync/DynamoDB access\", \"components\": [\"StateHandlerLambda role\", \"ConflictResolutionHandler role\", \"DocumentsTable\", \"VersionsTable\"], \"description\": \"grantReadWriteData is applied table-wide (no row/condition-based scoping) and the appsync:GraphQL policy grants access to `graphQlApi.arn + '/types/*/fields/*'`, far broader than the single broadcast mutation needed. Compromise of either Lambda (e.g., via a dependency vulnerability) grants the attacker full read/write to all documents/versions and the ability to call any GraphQL field.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"No input validation on WebSocket message payloads\", \"components\": [\"SyncHandlerLambda\", \"DocumentsTable\", \"S3 attachments bucket\", \"ConflictQueue\"], \"description\": \"sync-handler.ts parses event.body with JSON.parse and forwards it directly toward DynamoDB writes, S3 storage, and SQS without schema/size/type validation. An attacker can send oversized payloads, NoSQL-style attribute injection (e.g., overwriting reserved DynamoDB keys), or crafted attachment metadata to corrupt stored documents or trigger downstream processing errors.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"No rate limiting/throttling on WebSocket or GraphQL endpoints\", \"components\": [\"APIGateway WebSocket API\", \"Appsync GraphQL API\", \"SyncHandlerLambda\"], \"description\": \"No WebSocketStage throttling, no AWS WAF association, and no per-connection message quota is configured. An attacker can flood $connect/$default routes or GraphQL mutations to exhaust Lambda concurrency, inflate DynamoDB/SQS costs, and degrade service for legitimate collaborators (classic WebSocket/GraphQL DoS and cost-based denial of wallet).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"SQS poison-message / DLQ exhaustion in conflict resolution\", \"components\": [\"ConflictQueue (FIFO)\", \"ConflictResolutionHandler\", \"ConflictQueueDLQ\"], \"description\": \"conflict-handler.ts re-throws on any processing error, causing the FIFO queue to retry the same message (and block the message group) until maxReceiveCount=5 is hit. An attacker who can get a malformed conflict message enqueued (e.g., via a crafted sync-handler update) can stall conflict resolution for an entire document's message group, blocking legitimate conflict processing (FIFO head-of-line blocking).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"S3 attachments bucket accepts unrestricted content types/sizes\", \"components\": [\"S3 attachments bucket\", \"SyncHandlerLambda\"], \"description\": \"attachmentsBucket.grantReadWrite(syncHandlerLambda) is unrestricted and there is no validation of uploaded file type, size, or malware scanning before objects are stored and later served to other collaborators. An attacker-controlled client could upload malicious files (e.g., disguised executables or XML/SVG with embedded scripts) that are later downloaded and executed by other users' desktop/web clients (stored XSS / malware distribution).\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lambda functions have unrestricted outbound network access\", \"components\": [\"lambdaSecurityGroup (allowAllOutbound: true)\", \"SyncHandlerLambda\", \"StateHandlerLambda\", \"ConflictResolutionHandler\"], \"description\": \"All Lambdas share a security group with allowAllOutbound set to true and sit in a private-with-egress subnet behind a single NAT gateway. If any Lambda is compromised via a vulnerable npm dependency (common in NodejsFunction bundling), the attacker gains an egress path to exfiltrate DynamoDB/Redis data to an external C2 server.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"AppSync field-level logging captures full document payloads\", \"components\": [\"Appsync GraphQL API logConfig (fieldLogLevel: ALL)\", \"CloudWatch Logs\"], \"description\": \"FieldLogLevel.ALL logs full request/response data including document content and potentially PII to CloudWatch Logs, which is retained per logRetentionDays and readable by anyone with CloudWatch read permissions in the account. This creates a secondary, less-controlled copy of sensitive collaborative content outside the DynamoDB/IAM access-control boundary.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No authenticated identity bound to connectionId, breaking audit trail\", \"components\": [\"SyncHandlerLambda\", \"APIGateway WebSocket connections\"], \"description\": \"Because $connect performs no authentication, there is no verified mapping between a WebSocket connectionId and a real user identity recorded anywhere (no connections table, no JWT claims persisted). Malicious or disputed edits cannot be reliably attributed to a specific user, undermining version history integrity and incident investigation.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Single NAT Gateway creates availability single point of failure\", \"components\": [\"AppVPC\", \"NAT Gateway\", \"ElastiCache\", \"Lambda functions in private subnet\"], \"description\": \"natGateways: 1 means all Lambda-to-internet/AWS-service egress (and implicitly dependent functionality) relies on one NAT Gateway in one AZ; its failure or a targeted resource-exhaustion attack against it disrupts all VPC-bound Lambdas (sync, state, conflict handlers) simultaneously, halting real-time collaboration platform-wide.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"No origin/CSRF-style validation on WebSocket upgrade requests\", \"components\": [\"APIGateway WebSocket API\", \"Web/Mobile/Desktop clients\"], \"description\": \"WebSocket connections from browsers are not restricted by Origin header checks in the $connect handler, allowing any malicious website to open a cross-site WebSocket connection to the collaboration API from a victim's authenticated browser context and relay messages on their behalf (cross-site WebSocket hijacking).\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"DynamoDB PITR/versions provide no protection against authorized-but-malicious mass tampering\", \"components\": [\"DocumentsTable\", \"VersionsTable\", \"ConflictResolutionHandler\"], \"description\": \"Because conflictLambda and syncHandlerLambda have full grantReadWriteData on both tables with no row-level conditions, a single compromised Lambda or leaked credential can script bulk overwrite/deletion of all documents and their version history across every tenant, and PITR recovery requires manual admin intervention after the fact rather than preventing the damage.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14993,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5465,
+    "output_tokens_details": {
+     "thinking_tokens": 1915
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14993,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5465,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14993,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14993
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

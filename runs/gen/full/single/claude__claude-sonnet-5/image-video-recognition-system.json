@@ -1,0 +1,308 @@
+{
+ "system": "image-video-recognition-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "SageMaker Notebook Instance as Privilege Escalation Path",
+   "components": [
+    "SagemakerNotebook (DevelopmentNotebook)",
+    "SageMakerExecutionRole",
+    "RawDataLakeBucket"
+   ],
+   "description": "The DevelopmentNotebook has directInternetAccess='Enabled', rootAccess='Enabled', and runs with sagemakerExecutionRole which holds the AmazonSageMakerFullAccess managed policy plus read/write on the raw data lake. A malicious notebook kernel, poisoned pip/conda package, or jupyter RCE lets an attacker get root, query the instance metadata service for the role's temporary credentials, and pivot to full control of all SageMaker resources, training data, and model artifacts.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unrestricted Egress Enables Data Exfiltration",
+   "components": [
+    "internalAccessSG",
+    "ProcessingFunction (Lambda)",
+    "ECSService (Fargate)",
+    "NAT Gateway"
+   ],
+   "description": "internalAccessSG is created with allowAllOutbound:true and there are no VPC endpoints for S3/DynamoDB/SageMaker/Rekognition, so all egress from the private subnets flows through a single NAT Gateway to the open internet. A compromised Lambda or ECS task (e.g., via a malicious image payload) can freely exfiltrate recognition results, training data, or Redis contents to an attacker-controlled host.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Wildcard Rekognition/SageMaker IAM Permissions Enable Lateral Movement",
+   "components": [
+    "processingLambdaRole",
+    "ecsTaskRole",
+    "rekognitionPolicyStatement",
+    "sagemakerInvokePolicy"
+   ],
+   "description": "Both the Lambda role and ECS task role are granted rekognition:* actions and sagemaker:InvokeEndpoint on resources:['*'], far beyond what either workload individually needs. Compromising the lower-trust component (e.g., the Fargate task pulling an unverified public image) grants the attacker the same broad Rekognition/SageMaker invoke capability as every other processing path, enabling cost abuse and cross-service pivoting.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated ElastiCache Redis Compromise",
+   "components": [
+    "RedisSearchService (ElastiCache)",
+    "elastiCacheSG",
+    "ProcessingFunction",
+    "ECSService"
+   ],
+   "description": "The CfnCacheCluster is deployed without AUTH token or in-transit/at-rest encryption, relying solely on security-group reachability from internalAccessSG. Any compromised workload inside that security group (Lambda, ECS, or even the notebook if attached) can read, tamper with, or flush all cached recognition 'Search Service' results with no credential check.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ML Model Supply-Chain Poisoning via Raw Data Lake",
+   "components": [
+    "RawDataLakeBucket (S3)",
+    "CustomSagemakerModel",
+    "InferenceEndpoint",
+    "sagemakerExecutionRole",
+    "ProcessingLambdaRole/ecsTaskRole (grantWrite)"
+   ],
+   "description": "rawDataLakeBucket.grantWrite() is given to the Lambda and ECS roles (for Kinesis archival) and grantReadWrite to the SageMaker execution role, yet the same bucket stores the model artifact referenced by CfnModel's modelDataUrl (s3://raw-data-lake/models/my-model.tar.gz). An attacker who compromises any of these write-capable identities can overwrite the model tarball, causing the InferenceEndpoint to load a backdoored model that mis-classifies content or exfiltrates inference inputs.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Untrusted Public Container Image in ECS Task",
+   "components": [
+    "ECSTaskDefinition",
+    "AppContainer (amazon/amazon-ecs-sample)",
+    "ECSService"
+   ],
+   "description": "The Fargate task definition pulls 'amazon/amazon-ecs-sample' directly from a public registry with no image digest pinning, signature verification, or private ECR scanning. A registry-level attack (tag mutation, typosquat, or compromised upstream image) would run arbitrary code inside the VPC with ecsTaskRole's SQS/S3/Rekognition/SageMaker permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Malicious Media Upload Exploiting Processing Pipeline",
+   "components": [
+    "InputStorageBucket (S3)",
+    "MessageQueue (SQS)",
+    "ProcessingFunction",
+    "ECSService",
+    "Rekognition"
+   ],
+   "description": "Objects placed under the 'uploads/' prefix of inputStorageBucket automatically fan out via S3 event notification to the FIFO SQS queue and trigger the Lambda/ECS consumers. An attacker able to write to this prefix (e.g., stolen presigned URL or weak upload-broker auth, not modeled here) can submit crafted images/videos (decompression bombs, malformed codecs, or adversarial inputs) to exploit parsing libraries in the Lambda/container or to manipulate Rekognition/SageMaker inference outcomes.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Edge Device / Kinesis Producer Spoofing",
+   "components": [
+    "Edge Devices",
+    "RealTimeStream (Kinesis)",
+    "ProcessingFunction"
+   ],
+   "description": "The diagram shows Edge Devices streaming directly into the Kinesis Data Stream with no producer authentication or data-schema validation modeled at the CDK layer beyond stream-level IAM. An attacker who obtains or spoofs producer credentials (or exploits a weakly secured edge device) can inject poisoned or flooding records that propagate to raw_data_lake, training pipelines, and real-time Lambda processing.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Abuse of sagemaker:CreateTrainingJob Wildcard for Cost/Exfiltration Attack",
+   "components": [
+    "sagemakerExecutionRole",
+    "SagemakerTrainingJob",
+    "gpu_cluster (EC2)"
+   ],
+   "description": "sagemakerExecutionRole is granted sagemaker:CreateTrainingJob/DescribeTrainingJob on resources:['*'] plus a scoped iam:PassRole to itself. If an attacker obtains this role's credentials (e.g., via the internet-connected notebook), they can launch arbitrary, expensive GPU training jobs whose custom training script reads rawDataLakeBucket training data and ships it to an external endpoint, achieving both data exfiltration and a costly denial-of-wallet attack.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No Dead-Letter Queue Enables Processing Pipeline DoS",
+   "components": [
+    "MessageQueue (SQS FIFO)",
+    "ProcessingFunction",
+    "ECSService"
+   ],
+   "description": "The FIFO queue has no redrive/DLQ policy configured (explicitly suppressed via cdk-nag AwsSolutions-SQS3). A single malformed or adversarial message (e.g., from a poisoned upload) that repeatedly fails Lambda/ECS processing will cycle through the visibility timeout indefinitely, consuming concurrency and blocking the FIFO message group for legitimate traffic.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Custom Inference Endpoint Processes Untrusted Adversarial Input",
+   "components": [
+    "InferenceEndpoint",
+    "CustomSagemakerModel",
+    "Rekognition (Complex Cases path)"
+   ],
+   "description": "Images/videos that Rekognition routes as 'Complex Cases' flow into the custom SageMaker inference container (an arbitrary ECR image referenced by modelDataUrl/primaryContainer) with no input sanitization. An attacker can craft adversarial examples to cause misclassification, or exploit a deserialization/parsing bug in the custom inference code to achieve remote code execution inside the private-isolated subnet, pivoting toward ElastiCache and DynamoDB.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overbroad DynamoDB Grants Expose All Recognition Results",
+   "components": [
+    "ResultsStorageTable (DynamoDB)",
+    "processingLambdaRole",
+    "ecsTaskRole"
+   ],
+   "description": "resultsTable.grantReadWriteData() is applied broadly to both the Lambda and ECS roles (and even attempted on a security-group object, indicating a design error), with no per-record authorization or encryption-context scoping. Compromise of either compute path grants full read/write over every user's stored recognition results, including any PII such as detected faces, enabling mass data theft or silent falsification of results.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing Access Logging Undermines Forensics and Repudiation Defense",
+   "components": [
+    "InputStorageBucket",
+    "RawDataLakeBucket",
+    "CloudTrail (absent)"
+   ],
+   "description": "S3 server access logging is explicitly disabled (cdk-nag AwsSolutions-S1 suppressed) and no CloudTrail data-event logging is configured for the buckets or DynamoDB table. After an incident (e.g., unauthorized upload, model tampering, or data exfiltration) investigators cannot reliably attribute which principal or IP performed which action, letting an attacker plausibly deny involvement.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as Availability Chokepoint",
+   "components": [
+    "AppVPC",
+    "NAT Gateway",
+    "ProcessingFunction",
+    "ECSService",
+    "SagemakerNotebook"
+   ],
+   "description": "The VPC is configured with natGateways:1, so all egress-dependent services (Lambda in VPC mode, Fargate tasks, SageMaker notebook egress) share a single NAT Gateway. An attacker causing resource exhaustion (e.g., flooding outbound calls, or an AZ failure) takes down connectivity for the entire processing and ML pipeline simultaneously.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Rekognition/Media Pipeline Cost-Amplification DoS",
+   "components": [
+    "Rekognition",
+    "InputStorageBucket",
+    "MessageQueue",
+    "InferenceEndpoint"
+   ],
+   "description": "There is no WAF, rate limiting, or quota enforcement on the upload path feeding S3 \u2192 SQS \u2192 Lambda/ECS \u2192 Rekognition/SageMaker. An attacker able to upload large volumes of media (via a compromised or weakly-authenticated upload client) can drive massive Rekognition API and SageMaker endpoint invocation costs and saturate Lambda concurrency / Fargate task capacity.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Notebook-to-Training-Data Internet Exfiltration",
+   "components": [
+    "SagemakerNotebook",
+    "RawDataLakeBucket"
+   ],
+   "description": "Because directInternetAccess is 'Enabled' on the notebook and it holds read/write access to rawDataLakeBucket, any code run in the notebook (including a supply-chain-compromised Jupyter extension) can directly upload the entire training dataset to an external internet destination without traversing any VPC egress control or DLP inspection point.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "IAM PassRole Misconfiguration via Non-Identity Grant",
+   "components": [
+    "ResultsStorageTable.grantReadWriteData(elastiCacheSG)",
+    "elastiCacheSG"
+   ],
+   "description": "The code calls resultsTable.grantReadWriteData(elastiCacheSG), attempting to grant DynamoDB permissions to a Security Group construct rather than an IAM principal; this reflects a broader pattern of unclear trust boundaries between ElastiCache, Lambda, and ECS. If later 'fixed' naively (e.g., by attaching the policy to whichever role manages the SG), it risks granting DynamoDB read/write to an overly broad or unintended principal.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Kinesis Stream Using AWS-Managed KMS Key Limits Key Control",
+   "components": [
+    "RealTimeStream (Kinesis)"
+   ],
+   "description": "StreamEncryption.MANAGED relies on an AWS-owned/managed KMS key rather than a customer-managed key, so the application team cannot enforce fine-grained key policies, rotation schedules, or detect anomalous Decrypt calls via dedicated CloudTrail key usage monitoring. This weakens the ability to detect or restrict cross-account/cross-role access to streamed video/image data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient Network Segmentation Between Compute Tiers and Isolated Resources",
+   "components": [
+    "internalAccessSG",
+    "elastiCacheSG",
+    "private-isolated subnet",
+    "CustomSagemakerModel VPC config"
+   ],
+   "description": "Both the Lambda/ECS processing tier and the SageMaker model's VPC config share the same internalAccessSG for reaching ElastiCache and the inference endpoint in private-isolated subnets, with no distinct security groups per trust tier. Compromising any single component (notebook, Lambda, ECS) grants network-layer reachability to all 'isolated' resources, defeating the purpose of the isolated subnet tier.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SQS/Lambda Environment Variables Leak Internal Topology",
+   "components": [
+    "ProcessingFunction environment variables",
+    "ECS container environment variables"
+   ],
+   "description": "Queue URLs, DynamoDB table name, Redis endpoint, and SageMaker endpoint name are all stored in plaintext Lambda/ECS environment variables rather than Secrets Manager/Parameter Store with access control. Anyone with lambda:GetFunctionConfiguration or ecs:DescribeTaskDefinition read access (e.g., via an overly broad IAM policy elsewhere) can enumerate the entire internal architecture to plan further attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"SageMaker Notebook Instance as Privilege Escalation Path\", \"components\": [\"SagemakerNotebook (DevelopmentNotebook)\", \"SageMakerExecutionRole\", \"RawDataLakeBucket\"], \"description\": \"The DevelopmentNotebook has directInternetAccess='Enabled', rootAccess='Enabled', and runs with sagemakerExecutionRole which holds the AmazonSageMakerFullAccess managed policy plus read/write on the raw data lake. A malicious notebook kernel, poisoned pip/conda package, or jupyter RCE lets an attacker get root, query the instance metadata service for the role's temporary credentials, and pivot to full control of all SageMaker resources, training data, and model artifacts.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unrestricted Egress Enables Data Exfiltration\", \"components\": [\"internalAccessSG\", \"ProcessingFunction (Lambda)\", \"ECSService (Fargate)\", \"NAT Gateway\"], \"description\": \"internalAccessSG is created with allowAllOutbound:true and there are no VPC endpoints for S3/DynamoDB/SageMaker/Rekognition, so all egress from the private subnets flows through a single NAT Gateway to the open internet. A compromised Lambda or ECS task (e.g., via a malicious image payload) can freely exfiltrate recognition results, training data, or Redis contents to an attacker-controlled host.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Wildcard Rekognition/SageMaker IAM Permissions Enable Lateral Movement\", \"components\": [\"processingLambdaRole\", \"ecsTaskRole\", \"rekognitionPolicyStatement\", \"sagemakerInvokePolicy\"], \"description\": \"Both the Lambda role and ECS task role are granted rekognition:* actions and sagemaker:InvokeEndpoint on resources:['*'], far beyond what either workload individually needs. Compromising the lower-trust component (e.g., the Fargate task pulling an unverified public image) grants the attacker the same broad Rekognition/SageMaker invoke capability as every other processing path, enabling cost abuse and cross-service pivoting.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated ElastiCache Redis Compromise\", \"components\": [\"RedisSearchService (ElastiCache)\", \"elastiCacheSG\", \"ProcessingFunction\", \"ECSService\"], \"description\": \"The CfnCacheCluster is deployed without AUTH token or in-transit/at-rest encryption, relying solely on security-group reachability from internalAccessSG. Any compromised workload inside that security group (Lambda, ECS, or even the notebook if attached) can read, tamper with, or flush all cached recognition 'Search Service' results with no credential check.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"ML Model Supply-Chain Poisoning via Raw Data Lake\", \"components\": [\"RawDataLakeBucket (S3)\", \"CustomSagemakerModel\", \"InferenceEndpoint\", \"sagemakerExecutionRole\", \"ProcessingLambdaRole/ecsTaskRole (grantWrite)\"], \"description\": \"rawDataLakeBucket.grantWrite() is given to the Lambda and ECS roles (for Kinesis archival) and grantReadWrite to the SageMaker execution role, yet the same bucket stores the model artifact referenced by CfnModel's modelDataUrl (s3://raw-data-lake/models/my-model.tar.gz). An attacker who compromises any of these write-capable identities can overwrite the model tarball, causing the InferenceEndpoint to load a backdoored model that mis-classifies content or exfiltrates inference inputs.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Untrusted Public Container Image in ECS Task\", \"components\": [\"ECSTaskDefinition\", \"AppContainer (amazon/amazon-ecs-sample)\", \"ECSService\"], \"description\": \"The Fargate task definition pulls 'amazon/amazon-ecs-sample' directly from a public registry with no image digest pinning, signature verification, or private ECR scanning. A registry-level attack (tag mutation, typosquat, or compromised upstream image) would run arbitrary code inside the VPC with ecsTaskRole's SQS/S3/Rekognition/SageMaker permissions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Malicious Media Upload Exploiting Processing Pipeline\", \"components\": [\"InputStorageBucket (S3)\", \"MessageQueue (SQS)\", \"ProcessingFunction\", \"ECSService\", \"Rekognition\"], \"description\": \"Objects placed under the 'uploads/' prefix of inputStorageBucket automatically fan out via S3 event notification to the FIFO SQS queue and trigger the Lambda/ECS consumers. An attacker able to write to this prefix (e.g., stolen presigned URL or weak upload-broker auth, not modeled here) can submit crafted images/videos (decompression bombs, malformed codecs, or adversarial inputs) to exploit parsing libraries in the Lambda/container or to manipulate Rekognition/SageMaker inference outcomes.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Edge Device / Kinesis Producer Spoofing\", \"components\": [\"Edge Devices\", \"RealTimeStream (Kinesis)\", \"ProcessingFunction\"], \"description\": \"The diagram shows Edge Devices streaming directly into the Kinesis Data Stream with no producer authentication or data-schema validation modeled at the CDK layer beyond stream-level IAM. An attacker who obtains or spoofs producer credentials (or exploits a weakly secured edge device) can inject poisoned or flooding records that propagate to raw_data_lake, training pipelines, and real-time Lambda processing.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Abuse of sagemaker:CreateTrainingJob Wildcard for Cost/Exfiltration Attack\", \"components\": [\"sagemakerExecutionRole\", \"SagemakerTrainingJob\", \"gpu_cluster (EC2)\"], \"description\": \"sagemakerExecutionRole is granted sagemaker:CreateTrainingJob/DescribeTrainingJob on resources:['*'] plus a scoped iam:PassRole to itself. If an attacker obtains this role's credentials (e.g., via the internet-connected notebook), they can launch arbitrary, expensive GPU training jobs whose custom training script reads rawDataLakeBucket training data and ships it to an external endpoint, achieving both data exfiltration and a costly denial-of-wallet attack.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"No Dead-Letter Queue Enables Processing Pipeline DoS\", \"components\": [\"MessageQueue (SQS FIFO)\", \"ProcessingFunction\", \"ECSService\"], \"description\": \"The FIFO queue has no redrive/DLQ policy configured (explicitly suppressed via cdk-nag AwsSolutions-SQS3). A single malformed or adversarial message (e.g., from a poisoned upload) that repeatedly fails Lambda/ECS processing will cycle through the visibility timeout indefinitely, consuming concurrency and blocking the FIFO message group for legitimate traffic.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Custom Inference Endpoint Processes Untrusted Adversarial Input\", \"components\": [\"InferenceEndpoint\", \"CustomSagemakerModel\", \"Rekognition (Complex Cases path)\"], \"description\": \"Images/videos that Rekognition routes as 'Complex Cases' flow into the custom SageMaker inference container (an arbitrary ECR image referenced by modelDataUrl/primaryContainer) with no input sanitization. An attacker can craft adversarial examples to cause misclassification, or exploit a deserialization/parsing bug in the custom inference code to achieve remote code execution inside the private-isolated subnet, pivoting toward ElastiCache and DynamoDB.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Overbroad DynamoDB Grants Expose All Recognition Results\", \"components\": [\"ResultsStorageTable (DynamoDB)\", \"processingLambdaRole\", \"ecsTaskRole\"], \"description\": \"resultsTable.grantReadWriteData() is applied broadly to both the Lambda and ECS roles (and even attempted on a security-group object, indicating a design error), with no per-record authorization or encryption-context scoping. Compromise of either compute path grants full read/write over every user's stored recognition results, including any PII such as detected faces, enabling mass data theft or silent falsification of results.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Missing Access Logging Undermines Forensics and Repudiation Defense\", \"components\": [\"InputStorageBucket\", \"RawDataLakeBucket\", \"CloudTrail (absent)\"], \"description\": \"S3 server access logging is explicitly disabled (cdk-nag AwsSolutions-S1 suppressed) and no CloudTrail data-event logging is configured for the buckets or DynamoDB table. After an incident (e.g., unauthorized upload, model tampering, or data exfiltration) investigators cannot reliably attribute which principal or IP performed which action, letting an attacker plausibly deny involvement.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Single NAT Gateway as Availability Chokepoint\", \"components\": [\"AppVPC\", \"NAT Gateway\", \"ProcessingFunction\", \"ECSService\", \"SagemakerNotebook\"], \"description\": \"The VPC is configured with natGateways:1, so all egress-dependent services (Lambda in VPC mode, Fargate tasks, SageMaker notebook egress) share a single NAT Gateway. An attacker causing resource exhaustion (e.g., flooding outbound calls, or an AZ failure) takes down connectivity for the entire processing and ML pipeline simultaneously.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Rekognition/Media Pipeline Cost-Amplification DoS\", \"components\": [\"Rekognition\", \"InputStorageBucket\", \"MessageQueue\", \"InferenceEndpoint\"], \"description\": \"There is no WAF, rate limiting, or quota enforcement on the upload path feeding S3 \u2192 SQS \u2192 Lambda/ECS \u2192 Rekognition/SageMaker. An attacker able to upload large volumes of media (via a compromised or weakly-authenticated upload client) can drive massive Rekognition API and SageMaker endpoint invocation costs and saturate Lambda concurrency / Fargate task capacity.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Notebook-to-Training-Data Internet Exfiltration\", \"components\": [\"SagemakerNotebook\", \"RawDataLakeBucket\"], \"description\": \"Because directInternetAccess is 'Enabled' on the notebook and it holds read/write access to rawDataLakeBucket, any code run in the notebook (including a supply-chain-compromised Jupyter extension) can directly upload the entire training dataset to an external internet destination without traversing any VPC egress control or DLP inspection point.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"IAM PassRole Misconfiguration via Non-Identity Grant\", \"components\": [\"ResultsStorageTable.grantReadWriteData(elastiCacheSG)\", \"elastiCacheSG\"], \"description\": \"The code calls resultsTable.grantReadWriteData(elastiCacheSG), attempting to grant DynamoDB permissions to a Security Group construct rather than an IAM principal; this reflects a broader pattern of unclear trust boundaries between ElastiCache, Lambda, and ECS. If later 'fixed' naively (e.g., by attaching the policy to whichever role manages the SG), it risks granting DynamoDB read/write to an overly broad or unintended principal.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Kinesis Stream Using AWS-Managed KMS Key Limits Key Control\", \"components\": [\"RealTimeStream (Kinesis)\"], \"description\": \"StreamEncryption.MANAGED relies on an AWS-owned/managed KMS key rather than a customer-managed key, so the application team cannot enforce fine-grained key policies, rotation schedules, or detect anomalous Decrypt calls via dedicated CloudTrail key usage monitoring. This weakens the ability to detect or restrict cross-account/cross-role access to streamed video/image data.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Insufficient Network Segmentation Between Compute Tiers and Isolated Resources\", \"components\": [\"internalAccessSG\", \"elastiCacheSG\", \"private-isolated subnet\", \"CustomSagemakerModel VPC config\"], \"description\": \"Both the Lambda/ECS processing tier and the SageMaker model's VPC config share the same internalAccessSG for reaching ElastiCache and the inference endpoint in private-isolated subnets, with no distinct security groups per trust tier. Compromising any single component (notebook, Lambda, ECS) grants network-layer reachability to all 'isolated' resources, defeating the purpose of the isolated subnet tier.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"SQS/Lambda Environment Variables Leak Internal Topology\", \"components\": [\"ProcessingFunction environment variables\", \"ECS container environment variables\"], \"description\": \"Queue URLs, DynamoDB table name, Redis endpoint, and SageMaker endpoint name are all stored in plaintext Lambda/ECS environment variables rather than Secrets Manager/Parameter Store with access control. Anyone with lambda:GetFunctionConfiguration or ecs:DescribeTaskDefinition read access (e.g., via an overly broad IAM policy elsewhere) can enumerate the entire internal architecture to plan further attacks.\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13105,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8729,
+    "output_tokens_details": {
+     "thinking_tokens": 3762
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13105,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8729,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13105,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13105
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

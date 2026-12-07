@@ -1,0 +1,297 @@
+{
+ "system": "photo-sharing-app",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Shared over-privileged Lambda execution role across all functions",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "OpenSearchAccessRole (IAM)"
+   ],
+   "description": "All four Lambda functions (createLambdaFunction) are assigned the exact same IAM role, openSearchAccessRole, which also carries full read/write to both S3 buckets, DynamoDB table, SNS publish, and Rekognition. Compromising the least-trusted function (e.g., Search Handler via an injection bug) gives an attacker the ability to delete/overwrite any user's photos, tamper with all metadata, and publish forged SNS events.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "OpenSearch fine-grained access control master user is the shared Lambda role",
+   "components": [
+    "SearchDomain (OpenSearch)",
+    "OpenSearchAccessRole",
+    "Metadata Extractor",
+    "Search Handler"
+   ],
+   "description": "fineGrainedAccessControl.masterUserArn is set to the same Lambda execution role used by every function, making any compromised Lambda a full cluster administrator on OpenSearch (not just an indexer). An attacker could read/alter/delete the entire search index, including other users' photo metadata, or modify cluster security settings.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing tenant/ownership authorization (IDOR) on photo metadata and search",
+   "components": [
+    "Photo Metadata (DynamoDB)",
+    "Search Engine (OpenSearch)",
+    "Search Handler",
+    "API Gateway"
+   ],
+   "description": "DynamoDB's only key is photoId with no userId/ownerId enforcement and no GSI for per-user queries; the Search Handler returns results from OpenSearch without filtering by requester identity. Any authenticated Cognito user can query /search or guess/enumerate photoId values to view or infer other users' private photo metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated access to original photos/thumbnails via CloudFront/S3 OAI",
+   "components": [
+    "CloudFront CDN",
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "The /images/* and /thumbnails/* CloudFront behaviors serve S3 objects through an Origin Access Identity with no Lambda@Edge/Cognito check and no signed URLs/cookies. If an attacker learns or brute-forces an S3 object key (e.g., sequential or UUID photoId used as key), they can retrieve any user's private photo directly, bypassing the Cognito authorizer entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Cross-user cache poisoning via CloudFront default behavior on API Gateway",
+   "components": [
+    "CloudFront CDN",
+    "API Gateway",
+    "CACHING_OPTIMIZED cache policy"
+   ],
+   "description": "The default CloudFront behavior forwards to API Gateway using CachePolicy.CACHING_OPTIMIZED, which does not include the Authorization header or user identity in the cache key. A cached GET response containing one user's photos/search results could be served to a different user who hits the same cached path, leaking private data.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SNS/SQS event injection to trigger processing on arbitrary S3 keys",
+   "components": [
+    "Notification Topic (SNS)",
+    "Processing Queue (SQS)",
+    "Image Resizer",
+    "Metadata Extractor"
+   ],
+   "description": "No explicit resource policy is shown restricting who can publish to PhotoEventsTopic or send to ProcessingQueue; any principal in the account (or a compromised function) could publish a crafted event referencing another user's or an attacker-controlled S3 object key. This forces resize/metadata Lambdas to process, index, and overwrite DynamoDB metadata for objects the attacker does not own.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Malicious image upload leading to resource exhaustion or parser exploitation",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Rekognition"
+   ],
+   "description": "No file-type/size/content validation is evident before storage and downstream processing; an attacker can upload a decompression bomb, oversized image, or malformed file crafted to exploit image-parsing libraries used in the resize/metadata Lambdas. This can cause Lambda timeouts/costs (DoS) or, in a worse case, code execution if a vulnerable parsing library is used.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Wildcard Rekognition IAM permissions",
+   "components": [
+    "Metadata Extractor",
+    "Rekognition"
+   ],
+   "description": "The Lambda policy grants rekognition:DetectLabels/DetectFaces on resources: ['*'] instead of scoping to specific collections/resources. Combined with the shared over-privileged role, this widens the blast radius if the function or its credentials are compromised, allowing arbitrary Rekognition API usage/cost abuse.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via verbose API Gateway/CloudWatch logging",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "deployOptions sets loggingLevel: INFO and dataTraceEnabled: true, causing full request/response bodies (potentially including Cognito JWTs, photo metadata, PII) to be written to CloudWatch Logs. Anyone with CloudWatch read access (or who compromises an over-permissioned Lambda role) can harvest tokens or private data from logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No WAF or throttling on API Gateway/CloudFront",
+   "components": [
+    "API Gateway",
+    "CloudFront CDN",
+    "Cognito User Pool"
+   ],
+   "description": "There is no AWS WAF, usage plan, or throttling configuration on the API Gateway or CloudFront distribution. This leaves the /photos and /search endpoints open to credential-stuffing against Cognito-authorized calls, scraping of search results, and volumetric DoS that cascades into SQS/Lambda/Rekognition cost amplification.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis deployed without encryption or AUTH",
+   "components": [
+    "Cache Layer (ElastiCache Redis)",
+    "Search Handler"
+   ],
+   "description": "The CfnCacheCluster does not enable transitEncryptionEnabled, atRestEncryptionEnabled, or an AUTH token. An attacker who gains network access inside the VPC (e.g., via SSRF from a Lambda or a misconfigured security group) can sniff or directly read/write cached search results and session-related data in plaintext.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Use of default VPC via Vpc.fromLookup",
+   "components": [
+    "Default VPC",
+    "Lambda Security Group",
+    "OpenSearch Security Group",
+    "Cache Security Group"
+   ],
+   "description": "The stack imports the account's default VPC rather than a dedicated, hardened VPC, which often has permissive default security groups and may be shared with other unrelated workloads in the account. This increases the risk of lateral movement or unintended network exposure between unrelated resources and this sensitive data pipeline.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito self-signup without MFA enforcement",
+   "components": [
+    "User Authentication (Cognito User Pool)"
+   ],
+   "description": "selfSignUpEnabled is true with only email-based auto-verification and no MFA requirement configured. Attackers can perform credential stuffing or automated account creation, and account recovery relies solely on email (EMAIL_ONLY), making account takeover easier if the victim's email is compromised.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS configuration on API Gateway",
+   "components": [
+    "API Gateway"
+   ],
+   "description": "defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS while permitting the Authorization header to be sent cross-origin. A malicious website can craft JavaScript that, if a victim's browser holds a valid Cognito token (e.g., in a misconfigured client-side store), issues cross-origin authenticated requests to upload or search endpoints on the victim's behalf.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive infrastructure endpoints exposed as plaintext Lambda environment variables",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler",
+    "ElastiCache Redis",
+    "OpenSearch"
+   ],
+   "description": "CACHE_CLUSTER_ENDPOINT, SEARCH_DOMAIN_ENDPOINT, and table/bucket names are passed as plain Lambda environment variables rather than via Secrets Manager/SSM with KMS. Anyone with lambda:GetFunctionConfiguration (or who exploits an over-privileged role, per Threat #1) can enumerate internal datastore endpoints to pivot further.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit enforcement (aws:SecureTransport) on S3 bucket policies",
+   "components": [
+    "Photos Bucket",
+    "Thumbnails Bucket"
+   ],
+   "description": "The buckets rely on S3-managed encryption at rest but no bucket policy denies non-TLS requests. If a client or internal tool is misconfigured to use HTTP, photo data could be transmitted and intercepted unencrypted within the AWS network path.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of per-user rate limiting enables Rekognition/OpenSearch cost and quota exhaustion",
+   "components": [
+    "Metadata Extractor",
+    "Rekognition",
+    "Search Engine (OpenSearch)"
+   ],
+   "description": "A single authenticated (or spoofed, per Threat #6) user can repeatedly trigger the upload pipeline, causing unbounded Rekognition API calls and OpenSearch indexing operations with no per-user quota. This can exhaust service limits/budget and degrade availability for all tenants (noisy-neighbor DoS).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Weak repudiation controls for administrative and data-plane actions",
+   "components": [
+    "DynamoDB (Photo Metadata)",
+    "OpenSearch",
+    "S3 Buckets"
+   ],
+   "description": "No CloudTrail data-events, OpenSearch audit logging, or DynamoDB Streams-based audit trail is configured for sensitive read/write/delete operations on photo metadata and the search index. In the event of insider misuse or a compromised Lambda (Threat #1), there is insufficient forensic evidence to attribute who deleted or altered specific records.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Placeholder/empty Lambda code deployed to production path",
+   "components": [
+    "Upload Handler",
+    "Image Resizer",
+    "Metadata Extractor",
+    "Search Handler"
+   ],
+   "description": "All Lambda functions are wired to a generic './lambda-placeholders' asset with handler 'index.handler', meaning if this stack is deployed as-is (e.g., in a misconfigured CI/CD pipeline) it could expose a non-functional or default handler publicly, or an attacker who can write to the deployment artifact path could substitute malicious code that runs with the shared over-privileged role.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Shared over-privileged Lambda execution role across all functions\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Search Handler\", \"OpenSearchAccessRole (IAM)\"], \"description\": \"All four Lambda functions (createLambdaFunction) are assigned the exact same IAM role, openSearchAccessRole, which also carries full read/write to both S3 buckets, DynamoDB table, SNS publish, and Rekognition. Compromising the least-trusted function (e.g., Search Handler via an injection bug) gives an attacker the ability to delete/overwrite any user's photos, tamper with all metadata, and publish forged SNS events.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"OpenSearch fine-grained access control master user is the shared Lambda role\", \"components\": [\"SearchDomain (OpenSearch)\", \"OpenSearchAccessRole\", \"Metadata Extractor\", \"Search Handler\"], \"description\": \"fineGrainedAccessControl.masterUserArn is set to the same Lambda execution role used by every function, making any compromised Lambda a full cluster administrator on OpenSearch (not just an indexer). An attacker could read/alter/delete the entire search index, including other users' photo metadata, or modify cluster security settings.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Missing tenant/ownership authorization (IDOR) on photo metadata and search\", \"components\": [\"Photo Metadata (DynamoDB)\", \"Search Engine (OpenSearch)\", \"Search Handler\", \"API Gateway\"], \"description\": \"DynamoDB's only key is photoId with no userId/ownerId enforcement and no GSI for per-user queries; the Search Handler returns results from OpenSearch without filtering by requester identity. Any authenticated Cognito user can query /search or guess/enumerate photoId values to view or infer other users' private photo metadata.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated access to original photos/thumbnails via CloudFront/S3 OAI\", \"components\": [\"CloudFront CDN\", \"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"The /images/* and /thumbnails/* CloudFront behaviors serve S3 objects through an Origin Access Identity with no Lambda@Edge/Cognito check and no signed URLs/cookies. If an attacker learns or brute-forces an S3 object key (e.g., sequential or UUID photoId used as key), they can retrieve any user's private photo directly, bypassing the Cognito authorizer entirely.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Cross-user cache poisoning via CloudFront default behavior on API Gateway\", \"components\": [\"CloudFront CDN\", \"API Gateway\", \"CACHING_OPTIMIZED cache policy\"], \"description\": \"The default CloudFront behavior forwards to API Gateway using CachePolicy.CACHING_OPTIMIZED, which does not include the Authorization header or user identity in the cache key. A cached GET response containing one user's photos/search results could be served to a different user who hits the same cached path, leaking private data.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"SNS/SQS event injection to trigger processing on arbitrary S3 keys\", \"components\": [\"Notification Topic (SNS)\", \"Processing Queue (SQS)\", \"Image Resizer\", \"Metadata Extractor\"], \"description\": \"No explicit resource policy is shown restricting who can publish to PhotoEventsTopic or send to ProcessingQueue; any principal in the account (or a compromised function) could publish a crafted event referencing another user's or an attacker-controlled S3 object key. This forces resize/metadata Lambdas to process, index, and overwrite DynamoDB metadata for objects the attacker does not own.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Malicious image upload leading to resource exhaustion or parser exploitation\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Rekognition\"], \"description\": \"No file-type/size/content validation is evident before storage and downstream processing; an attacker can upload a decompression bomb, oversized image, or malformed file crafted to exploit image-parsing libraries used in the resize/metadata Lambdas. This can cause Lambda timeouts/costs (DoS) or, in a worse case, code execution if a vulnerable parsing library is used.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Wildcard Rekognition IAM permissions\", \"components\": [\"Metadata Extractor\", \"Rekognition\"], \"description\": \"The Lambda policy grants rekognition:DetectLabels/DetectFaces on resources: ['*'] instead of scoping to specific collections/resources. Combined with the shared over-privileged role, this widens the blast radius if the function or its credentials are compromised, allowing arbitrary Rekognition API usage/cost abuse.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Sensitive data exposure via verbose API Gateway/CloudWatch logging\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"deployOptions sets loggingLevel: INFO and dataTraceEnabled: true, causing full request/response bodies (potentially including Cognito JWTs, photo metadata, PII) to be written to CloudWatch Logs. Anyone with CloudWatch read access (or who compromises an over-permissioned Lambda role) can harvest tokens or private data from logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No WAF or throttling on API Gateway/CloudFront\", \"components\": [\"API Gateway\", \"CloudFront CDN\", \"Cognito User Pool\"], \"description\": \"There is no AWS WAF, usage plan, or throttling configuration on the API Gateway or CloudFront distribution. This leaves the /photos and /search endpoints open to credential-stuffing against Cognito-authorized calls, scraping of search results, and volumetric DoS that cascades into SQS/Lambda/Rekognition cost amplification.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"ElastiCache Redis deployed without encryption or AUTH\", \"components\": [\"Cache Layer (ElastiCache Redis)\", \"Search Handler\"], \"description\": \"The CfnCacheCluster does not enable transitEncryptionEnabled, atRestEncryptionEnabled, or an AUTH token. An attacker who gains network access inside the VPC (e.g., via SSRF from a Lambda or a misconfigured security group) can sniff or directly read/write cached search results and session-related data in plaintext.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Use of default VPC via Vpc.fromLookup\", \"components\": [\"Default VPC\", \"Lambda Security Group\", \"OpenSearch Security Group\", \"Cache Security Group\"], \"description\": \"The stack imports the account's default VPC rather than a dedicated, hardened VPC, which often has permissive default security groups and may be shared with other unrelated workloads in the account. This increases the risk of lateral movement or unintended network exposure between unrelated resources and this sensitive data pipeline.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Cognito self-signup without MFA enforcement\", \"components\": [\"User Authentication (Cognito User Pool)\"], \"description\": \"selfSignUpEnabled is true with only email-based auto-verification and no MFA requirement configured. Attackers can perform credential stuffing or automated account creation, and account recovery relies solely on email (EMAIL_ONLY), making account takeover easier if the victim's email is compromised.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Overly permissive CORS configuration on API Gateway\", \"components\": [\"API Gateway\"], \"description\": \"defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS while permitting the Authorization header to be sent cross-origin. A malicious website can craft JavaScript that, if a victim's browser holds a valid Cognito token (e.g., in a misconfigured client-side store), issues cross-origin authenticated requests to upload or search endpoints on the victim's behalf.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Sensitive infrastructure endpoints exposed as plaintext Lambda environment variables\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Search Handler\", \"ElastiCache Redis\", \"OpenSearch\"], \"description\": \"CACHE_CLUSTER_ENDPOINT, SEARCH_DOMAIN_ENDPOINT, and table/bucket names are passed as plain Lambda environment variables rather than via Secrets Manager/SSM with KMS. Anyone with lambda:GetFunctionConfiguration (or who exploits an over-privileged role, per Threat #1) can enumerate internal datastore endpoints to pivot further.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No encryption-in-transit enforcement (aws:SecureTransport) on S3 bucket policies\", \"components\": [\"Photos Bucket\", \"Thumbnails Bucket\"], \"description\": \"The buckets rely on S3-managed encryption at rest but no bucket policy denies non-TLS requests. If a client or internal tool is misconfigured to use HTTP, photo data could be transmitted and intercepted unencrypted within the AWS network path.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Lack of per-user rate limiting enables Rekognition/OpenSearch cost and quota exhaustion\", \"components\": [\"Metadata Extractor\", \"Rekognition\", \"Search Engine (OpenSearch)\"], \"description\": \"A single authenticated (or spoofed, per Threat #6) user can repeatedly trigger the upload pipeline, causing unbounded Rekognition API calls and OpenSearch indexing operations with no per-user quota. This can exhaust service limits/budget and degrade availability for all tenants (noisy-neighbor DoS).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Weak repudiation controls for administrative and data-plane actions\", \"components\": [\"DynamoDB (Photo Metadata)\", \"OpenSearch\", \"S3 Buckets\"], \"description\": \"No CloudTrail data-events, OpenSearch audit logging, or DynamoDB Streams-based audit trail is configured for sensitive read/write/delete operations on photo metadata and the search index. In the event of insider misuse or a compromised Lambda (Threat #1), there is insufficient forensic evidence to attribute who deleted or altered specific records.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Placeholder/empty Lambda code deployed to production path\", \"components\": [\"Upload Handler\", \"Image Resizer\", \"Metadata Extractor\", \"Search Handler\"], \"description\": \"All Lambda functions are wired to a generic './lambda-placeholders' asset with handler 'index.handler', meaning if this stack is deployed as-is (e.g., in a misconfigured CI/CD pipeline) it could expose a non-functional or default handler publicly, or an attacker who can write to the deployment artifact path could substitute malicious code that runs with the shared over-privileged role.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12033,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7586,
+    "output_tokens_details": {
+     "thinking_tokens": 3556
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12033,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7586,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12033,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12033
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

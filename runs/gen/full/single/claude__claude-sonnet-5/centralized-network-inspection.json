@@ -1,0 +1,264 @@
+{
+ "system": "centralized-network-inspection",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "TGW route tables not enforcing inspection path (centralized inspection bypass)",
+   "components": [
+    "TransitGateway",
+    "Inspection VPC",
+    "Spoke VPC 1",
+    "Spoke VPC 2",
+    "CfnRoute"
+   ],
+   "description": "The CDK leaves TGW with defaultRouteTableAssociation/defaultRouteTablePropagation enabled and explicitly skips creating segregated TGW route tables (code comment admits this). This means spoke-to-spoke or spoke-to-internet traffic can propagate directly through the TGW default route table without being forced through the Inspection VPC/AWS Network Firewall, completely defeating the centralized inspection architecture.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Empty/ineffective Network Firewall policy",
+   "components": [
+    "AWS Network Firewall",
+    "CfnFirewallPolicy"
+   ],
+   "description": "The deployed firewallPolicy only sets statelessDefaultActions to forward_to_sfe with no statefulRuleGroupReferences or stateless rule groups attached, meaning the firewall is provisioned but enforces no actual filtering rules. Malicious or exfiltrating traffic transiting the inspection VPC would pass uninspected until the pipeline deploys real rules, and any gap in that deployment is a silent fail-open.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive CodeBuild deploy role (wildcard network-firewall actions)",
+   "components": [
+    "firewallDeployRole",
+    "DeployProject",
+    "AWS Network Firewall"
+   ],
+   "description": "The IAM role used by the Deploy CodeBuild project grants network-firewall:UpdateFirewallPolicy/UpdateRuleGroup on resources:['*'], not scoped to the specific firewall/policy ARN. A compromised build (via a poisoned buildspec or dependency) can modify or disable any Network Firewall policy or rule group in the account, not just the intended one.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unprotected firewall policy/firewall mutation and deletion",
+   "components": [
+    "AWS Network Firewall",
+    "CfnFirewallPolicy"
+   ],
+   "description": "firewallPolicyChangeProtection and deleteProtection are both set to false. Any principal (or the overly broad CodeBuild role above) with network-firewall permissions can delete the firewall or swap its policy, instantly removing inspection for all spoke VPC traffic with no safeguard.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Supply-chain injection via S3 config bucket source",
+   "components": [
+    "Config Bucket",
+    "CodePipeline",
+    "S3SourceAction"
+   ],
+   "description": "CodePipeline sources firewall-config.zip directly from an S3 bucket via S3SourceAction with no code signing, checksum validation, or manual approval gate. Any principal able to PutObject to that bucket (compromised CI credential, misconfigured bucket policy, or an insider) can inject malicious firewall rules that get auto-built and auto-deployed to production.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No manual approval stage before production firewall deployment",
+   "components": [
+    "CodePipeline",
+    "Deploy_InspectionVPC stage",
+    "DeployProject"
+   ],
+   "description": "The pipeline goes Source\u2192Build\u2192Deploy with no ManualApprovalAction, so any change that reaches the config bucket is automatically pushed to the live Network Firewall policy protecting all spoke VPC traffic. This removes the human review checkpoint that would catch malicious or erroneous rule changes before they go live.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Build/deploy command injection via buildspec",
+   "components": [
+    "Codebuild (BuildProject)",
+    "Codebuild (DeployProject)",
+    "firewallDeployRole"
+   ],
+   "description": "The build and deploy CodeBuild projects execute shell commands sourced from the pipeline artifact; if the upstream S3 source or artifact bucket is tampered with, arbitrary commands execute under the DeployProject's IAM role, which holds firewall-modifying permissions. This gives an attacker code execution with elevated network-firewall privileges inside the build environment.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Transit Gateway auto-accept shared attachments",
+   "components": [
+    "TransitGateway (CfnTransitGateway)"
+   ],
+   "description": "autoAcceptSharedAttachments is set to 'enable', meaning any VPC shared to this TGW via AWS RAM (including from other accounts in an organization or by mistake) is automatically attached without review. An attacker who can share a VPC via RAM (e.g., compromised account in the org) could attach a rogue network directly into the TGW routing domain.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Spoke VPC NAT Gateways bypass centralized egress inspection",
+   "components": [
+    "Spoke VPC 1",
+    "Spoke VPC 2",
+    "NAT Gateway",
+    "Transit Gateway"
+   ],
+   "description": "Each spoke VPC provisions its own NAT Gateway (natGateways:1) for internet egress rather than routing all egress through the Inspection VPC/Network Firewall. This lets workloads in spoke VPCs reach the internet directly, bypassing firewall inspection entirely for egress-based data exfiltration or C2 callbacks.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Artifact bucket tampering / build output poisoning",
+   "components": [
+    "Artifact Bucket",
+    "CodeBuild",
+    "CodePipeline"
+   ],
+   "description": "The artifact bucket stores build output consumed by the Deploy stage; while versioned and private, there is no artifact signing or hash verification between Build and Deploy stages. An attacker with write access to this bucket (via IAM misconfiguration or a compromised build) can substitute the artifact with a malicious firewall configuration that the deploy stage will apply unchecked.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "S3-managed (non-CMK) encryption on all buckets",
+   "components": [
+    "Config Bucket",
+    "Artifact Bucket",
+    "Firewall Logs bucket"
+   ],
+   "description": "All buckets (config, artifact, firewall logs) use S3-managed (SSE-S3) encryption instead of customer-managed KMS keys. This removes the ability to enforce key-level access policies, CloudTrail-based key-usage auditing, or cross-account key restrictions, weakening defense-in-depth if bucket policies are ever loosened.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Incomplete/single-destination firewall logging",
+   "components": [
+    "CfnLoggingConfiguration",
+    "Firewall Logs (S3)",
+    "CloudWatch Logs"
+   ],
+   "description": "The logging configuration sends only FLOW logs to S3 and only ALERT logs to CloudWatch rather than both log types to both destinations. This creates blind spots (e.g., no ALERT logs in S3 for long-term forensic retention, no FLOW logs in CloudWatch for real-time alerting), degrading incident detection and response for traffic traversing the inspection VPC.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Log tampering/deletion to cover tracks",
+   "components": [
+    "Firewall Logs bucket",
+    "CloudWatch Logs (FirewallLogGroup)"
+   ],
+   "description": "While buckets block public access and the log group has retention, there is no S3 Object Lock/WORM configuration and no explicit deny-delete bucket policy. A principal with sufficient IAM permissions (e.g., the broadly-scoped CodeBuild deploy role, or an insider) could delete or overwrite firewall alert/flow logs to erase evidence of a prior network attack or a malicious policy change.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No egress/ingress restriction on S3 buckets to VPC endpoints",
+   "components": [
+    "Config Bucket",
+    "Artifact Bucket",
+    "Firewall Logs bucket"
+   ],
+   "description": "No bucket policies restrict access to specific VPC endpoints, source IPs, or principals beyond default account-level IAM; buckets are reachable over the public S3 endpoint from any authorized IAM principal in the account/org. This widens the attack surface for credential-based exfiltration of sensitive firewall logs or configuration data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of change monitoring (no CloudTrail/Config rules referenced)",
+   "components": [
+    "Transit Gateway",
+    "AWS Network Firewall",
+    "CfnFirewallPolicy"
+   ],
+   "description": "The stack does not provision CloudTrail alarms, AWS Config rules, or EventBridge rules to detect changes to the TGW route tables, firewall policy, or deploy role permissions. This prevents timely detection of unauthorized or malicious configuration drift that disables or routes around the inspection controls.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Single centralized inspection point as DoS target",
+   "components": [
+    "AWS Network Firewall",
+    "Firewall Subnet 1",
+    "Firewall Subnet 2",
+    "Transit Gateway"
+   ],
+   "description": "All spoke VPC traffic is funneled through one Inspection VPC/Network Firewall pair across two AZs; a volumetric or resource-exhaustion attack targeting the firewall subnets or TGW attachments (e.g., from a compromised spoke workload) can degrade or deny inspection capacity for every connected spoke VPC simultaneously.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Race condition on firewall policy attachment at creation",
+   "components": [
+    "CfnFirewall (NetworkFirewall)",
+    "CfnFirewallPolicy (exampleFirewallPolicy)"
+   ],
+   "description": "The CfnFirewall is initially created with firewallPolicyArn set to an empty string and patched post-creation via property mutation plus addDependency. If deployment ordering or CloudFormation rollback behaves unexpectedly, the firewall could transiently exist without a valid policy, during which traffic handling (allow/deny) is undefined and could default to pass-through.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"TGW route tables not enforcing inspection path (centralized inspection bypass)\",\"components\":[\"TransitGateway\",\"Inspection VPC\",\"Spoke VPC 1\",\"Spoke VPC 2\",\"CfnRoute\"],\"description\":\"The CDK leaves TGW with defaultRouteTableAssociation/defaultRouteTablePropagation enabled and explicitly skips creating segregated TGW route tables (code comment admits this). This means spoke-to-spoke or spoke-to-internet traffic can propagate directly through the TGW default route table without being forced through the Inspection VPC/AWS Network Firewall, completely defeating the centralized inspection architecture.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Empty/ineffective Network Firewall policy\",\"components\":[\"AWS Network Firewall\",\"CfnFirewallPolicy\"],\"description\":\"The deployed firewallPolicy only sets statelessDefaultActions to forward_to_sfe with no statefulRuleGroupReferences or stateless rule groups attached, meaning the firewall is provisioned but enforces no actual filtering rules. Malicious or exfiltrating traffic transiting the inspection VPC would pass uninspected until the pipeline deploys real rules, and any gap in that deployment is a silent fail-open.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Overly permissive CodeBuild deploy role (wildcard network-firewall actions)\",\"components\":[\"firewallDeployRole\",\"DeployProject\",\"AWS Network Firewall\"],\"description\":\"The IAM role used by the Deploy CodeBuild project grants network-firewall:UpdateFirewallPolicy/UpdateRuleGroup on resources:['*'], not scoped to the specific firewall/policy ARN. A compromised build (via a poisoned buildspec or dependency) can modify or disable any Network Firewall policy or rule group in the account, not just the intended one.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Unprotected firewall policy/firewall mutation and deletion\",\"components\":[\"AWS Network Firewall\",\"CfnFirewallPolicy\"],\"description\":\"firewallPolicyChangeProtection and deleteProtection are both set to false. Any principal (or the overly broad CodeBuild role above) with network-firewall permissions can delete the firewall or swap its policy, instantly removing inspection for all spoke VPC traffic with no safeguard.\",\"stride\":[\"Tampering\",\"Denial of Service\"]},{\"name\":\"Supply-chain injection via S3 config bucket source\",\"components\":[\"Config Bucket\",\"CodePipeline\",\"S3SourceAction\"],\"description\":\"CodePipeline sources firewall-config.zip directly from an S3 bucket via S3SourceAction with no code signing, checksum validation, or manual approval gate. Any principal able to PutObject to that bucket (compromised CI credential, misconfigured bucket policy, or an insider) can inject malicious firewall rules that get auto-built and auto-deployed to production.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"No manual approval stage before production firewall deployment\",\"components\":[\"CodePipeline\",\"Deploy_InspectionVPC stage\",\"DeployProject\"],\"description\":\"The pipeline goes Source\u2192Build\u2192Deploy with no ManualApprovalAction, so any change that reaches the config bucket is automatically pushed to the live Network Firewall policy protecting all spoke VPC traffic. This removes the human review checkpoint that would catch malicious or erroneous rule changes before they go live.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Build/deploy command injection via buildspec\",\"components\":[\"Codebuild (BuildProject)\",\"Codebuild (DeployProject)\",\"firewallDeployRole\"],\"description\":\"The build and deploy CodeBuild projects execute shell commands sourced from the pipeline artifact; if the upstream S3 source or artifact bucket is tampered with, arbitrary commands execute under the DeployProject's IAM role, which holds firewall-modifying permissions. This gives an attacker code execution with elevated network-firewall privileges inside the build environment.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Transit Gateway auto-accept shared attachments\",\"components\":[\"TransitGateway (CfnTransitGateway)\"],\"description\":\"autoAcceptSharedAttachments is set to 'enable', meaning any VPC shared to this TGW via AWS RAM (including from other accounts in an organization or by mistake) is automatically attached without review. An attacker who can share a VPC via RAM (e.g., compromised account in the org) could attach a rogue network directly into the TGW routing domain.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Spoke VPC NAT Gateways bypass centralized egress inspection\",\"components\":[\"Spoke VPC 1\",\"Spoke VPC 2\",\"NAT Gateway\",\"Transit Gateway\"],\"description\":\"Each spoke VPC provisions its own NAT Gateway (natGateways:1) for internet egress rather than routing all egress through the Inspection VPC/Network Firewall. This lets workloads in spoke VPCs reach the internet directly, bypassing firewall inspection entirely for egress-based data exfiltration or C2 callbacks.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Artifact bucket tampering / build output poisoning\",\"components\":[\"Artifact Bucket\",\"CodeBuild\",\"CodePipeline\"],\"description\":\"The artifact bucket stores build output consumed by the Deploy stage; while versioned and private, there is no artifact signing or hash verification between Build and Deploy stages. An attacker with write access to this bucket (via IAM misconfiguration or a compromised build) can substitute the artifact with a malicious firewall configuration that the deploy stage will apply unchecked.\",\"stride\":[\"Tampering\"]},{\"name\":\"S3-managed (non-CMK) encryption on all buckets\",\"components\":[\"Config Bucket\",\"Artifact Bucket\",\"Firewall Logs bucket\"],\"description\":\"All buckets (config, artifact, firewall logs) use S3-managed (SSE-S3) encryption instead of customer-managed KMS keys. This removes the ability to enforce key-level access policies, CloudTrail-based key-usage auditing, or cross-account key restrictions, weakening defense-in-depth if bucket policies are ever loosened.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Incomplete/single-destination firewall logging\",\"components\":[\"CfnLoggingConfiguration\",\"Firewall Logs (S3)\",\"CloudWatch Logs\"],\"description\":\"The logging configuration sends only FLOW logs to S3 and only ALERT logs to CloudWatch rather than both log types to both destinations. This creates blind spots (e.g., no ALERT logs in S3 for long-term forensic retention, no FLOW logs in CloudWatch for real-time alerting), degrading incident detection and response for traffic traversing the inspection VPC.\",\"stride\":[\"Repudiation\",\"Information Disclosure\"]},{\"name\":\"Log tampering/deletion to cover tracks\",\"components\":[\"Firewall Logs bucket\",\"CloudWatch Logs (FirewallLogGroup)\"],\"description\":\"While buckets block public access and the log group has retention, there is no S3 Object Lock/WORM configuration and no explicit deny-delete bucket policy. A principal with sufficient IAM permissions (e.g., the broadly-scoped CodeBuild deploy role, or an insider) could delete or overwrite firewall alert/flow logs to erase evidence of a prior network attack or a malicious policy change.\",\"stride\":[\"Repudiation\",\"Tampering\"]},{\"name\":\"No egress/ingress restriction on S3 buckets to VPC endpoints\",\"components\":[\"Config Bucket\",\"Artifact Bucket\",\"Firewall Logs bucket\"],\"description\":\"No bucket policies restrict access to specific VPC endpoints, source IPs, or principals beyond default account-level IAM; buckets are reachable over the public S3 endpoint from any authorized IAM principal in the account/org. This widens the attack surface for credential-based exfiltration of sensitive firewall logs or configuration data.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Lack of change monitoring (no CloudTrail/Config rules referenced)\",\"components\":[\"Transit Gateway\",\"AWS Network Firewall\",\"CfnFirewallPolicy\"],\"description\":\"The stack does not provision CloudTrail alarms, AWS Config rules, or EventBridge rules to detect changes to the TGW route tables, firewall policy, or deploy role permissions. This prevents timely detection of unauthorized or malicious configuration drift that disables or routes around the inspection controls.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Single centralized inspection point as DoS target\",\"components\":[\"AWS Network Firewall\",\"Firewall Subnet 1\",\"Firewall Subnet 2\",\"Transit Gateway\"],\"description\":\"All spoke VPC traffic is funneled through one Inspection VPC/Network Firewall pair across two AZs; a volumetric or resource-exhaustion attack targeting the firewall subnets or TGW attachments (e.g., from a compromised spoke workload) can degrade or deny inspection capacity for every connected spoke VPC simultaneously.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Race condition on firewall policy attachment at creation\",\"components\":[\"CfnFirewall (NetworkFirewall)\",\"CfnFirewallPolicy (exampleFirewallPolicy)\"],\"description\":\"The CfnFirewall is initially created with firewallPolicyArn set to an empty string and patched post-creation via property mutation plus addDependency. If deployment ordering or CloudFormation rollback behaves unexpectedly, the firewall could transiently exist without a valid policy, during which traffic handling (allow/deny) is undefined and could default to pass-through.\",\"stride\":[\"Denial of Service\",\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10442,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7434,
+    "output_tokens_details": {
+     "thinking_tokens": 4011
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10442,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7434,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10442,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10442
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

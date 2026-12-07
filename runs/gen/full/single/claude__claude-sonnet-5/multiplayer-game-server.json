@@ -1,0 +1,260 @@
+{
+ "system": "multiplayer-game-server",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated WebSocket routes",
+   "components": [
+    "WebSocket API (API Gateway v2)",
+    "GameLogicFunction (Lambda)"
+   ],
+   "description": "The $connect, $disconnect, and $default routes are all deployed with authorizationType: 'NONE', so any client can open a persistent WebSocket connection and invoke the game-logic Lambda with arbitrary action payloads without proving identity. An attacker can impersonate any player, inject fake real-time game events, or flood connections directly against the regional wss://ws.<domain> endpoint.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No authorizer on REST API + IDOR via playerId",
+   "components": [
+    "GameRestApi (LambdaRestApi, proxy:true)",
+    "GameLogicFunction",
+    "DynamoDB GameDataTable"
+   ],
+   "description": "The REST API is a full proxy integration to a single Lambda with no Cognito/IAM/Lambda authorizer configured, and DynamoDB items are keyed by a client-supplied playerId. A caller can submit requests for any playerId/gameId pair to read or tamper with other players' persistent game state (score, inventory, currency) since nothing cryptographically binds the caller to that playerId.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "WebSocket API bypasses WAF, CloudFront and Shield Advanced",
+   "components": [
+    "WebSocket API",
+    "AWS WAF WebACL (scope CLOUDFRONT)",
+    "AWS Shield Advanced (CfnShieldProtection on distribution only)"
+   ],
+   "description": "The WAF WebACL is scoped to CLOUDFRONT and Shield Advanced protection is only attached to the CloudFront distribution's ARN, but players connect to wss://ws.<domain> directly against the regional API Gateway endpoint, which has neither WAF rules nor Shield Advanced coverage. This gives attackers an unmitigated path for L7 floods, rate-limit bypass, and DDoS directly against the WebSocket control plane.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Direct access to API Gateway execute-api origin bypasses edge security",
+   "components": [
+    "CloudFront HttpOrigin",
+    "GameRestApi execute-api.amazonaws.com endpoint",
+    "AWS WAF",
+    "Shield"
+   ],
+   "description": "CloudFront is configured to origin to the API Gateway's default `${restApiId}.execute-api.${region}.amazonaws.com` hostname rather than enforcing a shared secret header or resource policy restricting the API to CloudFront only. An attacker who discovers the execute-api URL can call the REST API directly, completely bypassing WAF managed rules, the rate-limit rule, and Shield Advanced.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis with no AUTH token and no transit/at-rest encryption",
+   "components": [
+    "ElastiCache Redis cluster (GameCacheCluster)",
+    "GameLogicFunction",
+    "Game Servers (EC2)"
+   ],
+   "description": "The CfnCacheCluster has no AuthToken, no TransitEncryptionEnabled, and no AtRestEncryptionEnabled set, and the engine version '6.x' is left floating. Anyone who gains a foothold inside the VPC (compromised Lambda, EC2 instance, or SSRF from game logic) can connect to Redis unauthenticated in cleartext and read/tamper with live game-state (player positions, session tokens, match outcomes).",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Over-privileged Lambda IAM role enables ASG manipulation",
+   "components": [
+    "GameLogicLambdaRole",
+    "AutoScalingGroup (GameServerASG)",
+    "GameLogicFunction"
+   ],
+   "description": "The Lambda execution role is granted autoscaling:SetDesiredCapacity and autoscaling:UpdateAutoScalingGroup on the game-server ASG in addition to full DynamoDB read/write. If the Lambda is compromised via a code injection or dependency vulnerability (it's the single proxy target for both REST and WebSocket traffic), the attacker can scale the fleet to zero (denial of service) or scale it up massively (cost-based denial of wallet).",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Permissive WAF default-allow with minimal rule coverage",
+   "components": [
+    "AWS WAF WebACL",
+    "CloudFront distribution"
+   ],
+   "description": "The WebACL's defaultAction is 'allow' and only two rules are attached (AWSManagedRulesCommonRuleSet and a basic IP rate-limit of 2000/10000 req/5min). Application-specific attacks such as game-logic parameter tampering, NoSQL/DynamoDB query injection via the proxy Lambda, or slow/low-rate credential stuffing against player accounts pass through unfiltered.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cache poisoning via over-permissive origin request policy",
+   "components": [
+    "CloudFront distribution",
+    "OriginRequestPolicy ALL_VIEWER_EXCEPT_HOST_HEADER",
+    "CachePolicy CACHING_OPTIMIZED"
+   ],
+   "description": "CloudFront forwards nearly all viewer headers, cookies, and query strings to the origin while caching GET/HEAD/OPTIONS responses with a shared cache key that may not include all those forwarded values. An attacker can craft requests with malicious headers (e.g., spoofed auth-adjacent headers) that get reflected into a cached response, poisoning the shared CDN cache served to other players.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via verbose API Gateway tracing",
+   "components": [
+    "GameRestApi deployOptions (dataTraceEnabled: true)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled is set to true and loggingLevel is INFO for the REST API stage, causing full request/response bodies (potentially including session tokens, player PII, or in-game purchase data) to be written to CloudWatch Logs. Any principal with logs:GetLogEvents/logs:FilterLogEvents on that log group (broader IAM policies, misconfigured cross-account log sharing) can harvest this sensitive data at rest.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single shared Lambda with broad DynamoDB grant as blast-radius amplifier",
+   "components": [
+    "GameLogicFunction",
+    "DynamoDB GameDataTable (grantReadWriteData)"
+   ],
+   "description": "One Lambda function handles both REST game actions and all WebSocket real-time events and is granted read/write on the entire GameDataTable (no fine-grained/row-level IAM conditions on playerId). A single injection, deserialization bug, or dependency compromise in this function yields full read/write access to every player's persistent data across the whole game.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB provisioned-capacity exhaustion DoS",
+   "components": [
+    "DynamoDB GameDataTable (BillingMode.PROVISIONED)"
+   ],
+   "description": "The table uses fixed provisioned read/write capacity with no auto-scaling policy configured. An attacker abusing the unauthenticated REST/WebSocket entry points can drive a burst of writes/reads that exceeds provisioned throughput, causing ProvisionedThroughputExceededException throttling that denies service to legitimate players.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad / undefined EC2 game-server ingress rules",
+   "components": [
+    "GameServerSG",
+    "EC2 Game Servers (ASG)"
+   ],
+   "description": "The security group for game servers has no concrete ingress rule defined in code (only a commented-out example allowing anyIpv4 on the game port), implying the actual game UDP/TCP port is likely opened to 0.0.0.0/0 in the real deployment to allow client connections. This exposes the EC2 fleet directly to internet-sourced volumetric DDoS and protocol-level exploitation that bypasses CloudFront/WAF entirely (which only front the HTTP APIs, not the game servers).",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Shield Advanced coverage gap for game server fleet",
+   "components": [
+    "AWS Shield Advanced (CfnShieldProtection)",
+    "EC2 Game Servers / ASG"
+   ],
+   "description": "CfnShieldProtection is only created for the CloudFront distribution, not for the EC2 Auto Scaling Group, any NLB fronting the GameLift-style servers, or the WebSocket API. Real-time UDP/TCP game traffic to the EC2 fleet is left without DDoS cost protection or advanced mitigation during a volumetric attack.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability bottleneck",
+   "components": [
+    "VPC NAT Gateway",
+    "GameLogicFunction (VPC-attached)",
+    "EC2 Game Servers"
+   ],
+   "description": "The VPC is configured with natGateways: 1, so all outbound traffic from Lambda and EC2 instances in both AZs funnels through one NAT Gateway. An attacker who can trigger high egress volume (e.g., forcing retries/external calls) or an AZ-level failure can degrade or deny connectivity for the entire game-logic and server tier.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Hardcoded/placeholder ACM certificate ARNs and domain context risk",
+   "components": [
+    "cfCertificateArn",
+    "wsApiCertificateArn",
+    "CDK context (cdk.json)"
+   ],
+   "description": "The stack falls back to placeholder values like 'YOUR_CF_ACM_CERT_ARN_US_EAST_1' only with a console warning rather than a hard failure, and these values plus hostedZoneId/domainName are read from CDK context that may be committed to source control or shared CI variables. Accidental deployment with placeholders breaks TLS validation, and if real ARNs/zone IDs are checked into a public repo, it aids domain/certificate reconnaissance for impersonation attacks.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DNS/subdomain takeover risk on api./ws. records",
+   "components": [
+    "Route53 HostedZone",
+    "CloudFront alias record",
+    "API Gateway custom domain alias record"
+   ],
+   "description": "Both api.<domain> and ws.<domain> are alias A-records pointing to CloudFront and the API Gateway v2 regional domain respectively; if either the CloudFront distribution or the API Gateway custom domain is ever deleted/recreated without updating DNS, the dangling alias can be claimed by an attacker-controlled resource. This would let an attacker stand up a lookalike endpoint to harvest player credentials or game traffic.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of per-player action authorization enables request replay/repudiation",
+   "components": [
+    "GameLogicFunction",
+    "API Gateway (REST + WebSocket)",
+    "CloudWatch"
+   ],
+   "description": "Because there is no authentication binding requests to a verified identity (no Cognito authorizer, no signed JWT validation visible in the Lambda integration), actions logged in CloudWatch cannot be reliably attributed to a real player, and a malicious actor can replay or forge game-action requests with an arbitrary playerId. This undermines audit trails for cheating/fraud investigations and anti-cheat enforcement.",
+   "stride": [
+    "Repudiation",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated WebSocket routes\", \"components\": [\"WebSocket API (API Gateway v2)\", \"GameLogicFunction (Lambda)\"], \"description\": \"The $connect, $disconnect, and $default routes are all deployed with authorizationType: 'NONE', so any client can open a persistent WebSocket connection and invoke the game-logic Lambda with arbitrary action payloads without proving identity. An attacker can impersonate any player, inject fake real-time game events, or flood connections directly against the regional wss://ws.<domain> endpoint.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"No authorizer on REST API + IDOR via playerId\", \"components\": [\"GameRestApi (LambdaRestApi, proxy:true)\", \"GameLogicFunction\", \"DynamoDB GameDataTable\"], \"description\": \"The REST API is a full proxy integration to a single Lambda with no Cognito/IAM/Lambda authorizer configured, and DynamoDB items are keyed by a client-supplied playerId. A caller can submit requests for any playerId/gameId pair to read or tamper with other players' persistent game state (score, inventory, currency) since nothing cryptographically binds the caller to that playerId.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"WebSocket API bypasses WAF, CloudFront and Shield Advanced\", \"components\": [\"WebSocket API\", \"AWS WAF WebACL (scope CLOUDFRONT)\", \"AWS Shield Advanced (CfnShieldProtection on distribution only)\"], \"description\": \"The WAF WebACL is scoped to CLOUDFRONT and Shield Advanced protection is only attached to the CloudFront distribution's ARN, but players connect to wss://ws.<domain> directly against the regional API Gateway endpoint, which has neither WAF rules nor Shield Advanced coverage. This gives attackers an unmitigated path for L7 floods, rate-limit bypass, and DDoS directly against the WebSocket control plane.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Direct access to API Gateway execute-api origin bypasses edge security\", \"components\": [\"CloudFront HttpOrigin\", \"GameRestApi execute-api.amazonaws.com endpoint\", \"AWS WAF\", \"Shield\"], \"description\": \"CloudFront is configured to origin to the API Gateway's default `${restApiId}.execute-api.${region}.amazonaws.com` hostname rather than enforcing a shared secret header or resource policy restricting the API to CloudFront only. An attacker who discovers the execute-api URL can call the REST API directly, completely bypassing WAF managed rules, the rate-limit rule, and Shield Advanced.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"ElastiCache Redis with no AUTH token and no transit/at-rest encryption\", \"components\": [\"ElastiCache Redis cluster (GameCacheCluster)\", \"GameLogicFunction\", \"Game Servers (EC2)\"], \"description\": \"The CfnCacheCluster has no AuthToken, no TransitEncryptionEnabled, and no AtRestEncryptionEnabled set, and the engine version '6.x' is left floating. Anyone who gains a foothold inside the VPC (compromised Lambda, EC2 instance, or SSRF from game logic) can connect to Redis unauthenticated in cleartext and read/tamper with live game-state (player positions, session tokens, match outcomes).\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Over-privileged Lambda IAM role enables ASG manipulation\", \"components\": [\"GameLogicLambdaRole\", \"AutoScalingGroup (GameServerASG)\", \"GameLogicFunction\"], \"description\": \"The Lambda execution role is granted autoscaling:SetDesiredCapacity and autoscaling:UpdateAutoScalingGroup on the game-server ASG in addition to full DynamoDB read/write. If the Lambda is compromised via a code injection or dependency vulnerability (it's the single proxy target for both REST and WebSocket traffic), the attacker can scale the fleet to zero (denial of service) or scale it up massively (cost-based denial of wallet).\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Permissive WAF default-allow with minimal rule coverage\", \"components\": [\"AWS WAF WebACL\", \"CloudFront distribution\"], \"description\": \"The WebACL's defaultAction is 'allow' and only two rules are attached (AWSManagedRulesCommonRuleSet and a basic IP rate-limit of 2000/10000 req/5min). Application-specific attacks such as game-logic parameter tampering, NoSQL/DynamoDB query injection via the proxy Lambda, or slow/low-rate credential stuffing against player accounts pass through unfiltered.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Cache poisoning via over-permissive origin request policy\", \"components\": [\"CloudFront distribution\", \"OriginRequestPolicy ALL_VIEWER_EXCEPT_HOST_HEADER\", \"CachePolicy CACHING_OPTIMIZED\"], \"description\": \"CloudFront forwards nearly all viewer headers, cookies, and query strings to the origin while caching GET/HEAD/OPTIONS responses with a shared cache key that may not include all those forwarded values. An attacker can craft requests with malicious headers (e.g., spoofed auth-adjacent headers) that get reflected into a cached response, poisoning the shared CDN cache served to other players.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Sensitive data exposure via verbose API Gateway tracing\", \"components\": [\"GameRestApi deployOptions (dataTraceEnabled: true)\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled is set to true and loggingLevel is INFO for the REST API stage, causing full request/response bodies (potentially including session tokens, player PII, or in-game purchase data) to be written to CloudWatch Logs. Any principal with logs:GetLogEvents/logs:FilterLogEvents on that log group (broader IAM policies, misconfigured cross-account log sharing) can harvest this sensitive data at rest.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Single shared Lambda with broad DynamoDB grant as blast-radius amplifier\", \"components\": [\"GameLogicFunction\", \"DynamoDB GameDataTable (grantReadWriteData)\"], \"description\": \"One Lambda function handles both REST game actions and all WebSocket real-time events and is granted read/write on the entire GameDataTable (no fine-grained/row-level IAM conditions on playerId). A single injection, deserialization bug, or dependency compromise in this function yields full read/write access to every player's persistent data across the whole game.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"DynamoDB provisioned-capacity exhaustion DoS\", \"components\": [\"DynamoDB GameDataTable (BillingMode.PROVISIONED)\"], \"description\": \"The table uses fixed provisioned read/write capacity with no auto-scaling policy configured. An attacker abusing the unauthenticated REST/WebSocket entry points can drive a burst of writes/reads that exceeds provisioned throughput, causing ProvisionedThroughputExceededException throttling that denies service to legitimate players.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overly broad / undefined EC2 game-server ingress rules\", \"components\": [\"GameServerSG\", \"EC2 Game Servers (ASG)\"], \"description\": \"The security group for game servers has no concrete ingress rule defined in code (only a commented-out example allowing anyIpv4 on the game port), implying the actual game UDP/TCP port is likely opened to 0.0.0.0/0 in the real deployment to allow client connections. This exposes the EC2 fleet directly to internet-sourced volumetric DDoS and protocol-level exploitation that bypasses CloudFront/WAF entirely (which only front the HTTP APIs, not the game servers).\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Shield Advanced coverage gap for game server fleet\", \"components\": [\"AWS Shield Advanced (CfnShieldProtection)\", \"EC2 Game Servers / ASG\"], \"description\": \"CfnShieldProtection is only created for the CloudFront distribution, not for the EC2 Auto Scaling Group, any NLB fronting the GameLift-style servers, or the WebSocket API. Real-time UDP/TCP game traffic to the EC2 fleet is left without DDoS cost protection or advanced mitigation during a volumetric attack.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Single NAT Gateway as availability bottleneck\", \"components\": [\"VPC NAT Gateway\", \"GameLogicFunction (VPC-attached)\", \"EC2 Game Servers\"], \"description\": \"The VPC is configured with natGateways: 1, so all outbound traffic from Lambda and EC2 instances in both AZs funnels through one NAT Gateway. An attacker who can trigger high egress volume (e.g., forcing retries/external calls) or an AZ-level failure can degrade or deny connectivity for the entire game-logic and server tier.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Hardcoded/placeholder ACM certificate ARNs and domain context risk\", \"components\": [\"cfCertificateArn\", \"wsApiCertificateArn\", \"CDK context (cdk.json)\"], \"description\": \"The stack falls back to placeholder values like 'YOUR_CF_ACM_CERT_ARN_US_EAST_1' only with a console warning rather than a hard failure, and these values plus hostedZoneId/domainName are read from CDK context that may be committed to source control or shared CI variables. Accidental deployment with placeholders breaks TLS validation, and if real ARNs/zone IDs are checked into a public repo, it aids domain/certificate reconnaissance for impersonation attacks.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"DNS/subdomain takeover risk on api./ws. records\", \"components\": [\"Route53 HostedZone\", \"CloudFront alias record\", \"API Gateway custom domain alias record\"], \"description\": \"Both api.<domain> and ws.<domain> are alias A-records pointing to CloudFront and the API Gateway v2 regional domain respectively; if either the CloudFront distribution or the API Gateway custom domain is ever deleted/recreated without updating DNS, the dangling alias can be claimed by an attacker-controlled resource. This would let an attacker stand up a lookalike endpoint to harvest player credentials or game traffic.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"Lack of per-player action authorization enables request replay/repudiation\", \"components\": [\"GameLogicFunction\", \"API Gateway (REST + WebSocket)\", \"CloudWatch\"], \"description\": \"Because there is no authentication binding requests to a verified identity (no Cognito authorizer, no signed JWT validation visible in the Lambda integration), actions logged in CloudWatch cannot be reliably attributed to a real player, and a malicious actor can replay or forge game-action requests with an arbitrary playerId. This undermines audit trails for cheating/fraud investigations and anti-cheat enforcement.\", \"stride\": [\"Repudiation\", \"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11434,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7084,
+    "output_tokens_details": {
+     "thinking_tokens": 3055
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11434,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7084,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11434,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11434
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

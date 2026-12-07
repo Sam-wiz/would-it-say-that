@@ -1,0 +1,297 @@
+{
+ "system": "multi-region-eks",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Public Kubernetes API server exposed to internet",
+   "components": [
+    "EKS Control Plane (eks1/eks2)",
+    "EndpointAccess.PUBLIC_AND_PRIVATE"
+   ],
+   "description": "Both EKS clusters are configured with PUBLIC_AND_PRIVATE endpoint access, so the Kubernetes API server is reachable directly from the internet without going through API Gateway/WAF. An attacker with leaked kubeconfig credentials, a stolen OIDC token, or an unpatched API server vulnerability can hit the control plane directly to enumerate or control workloads.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ALB bypasses WAF and API Gateway auth entirely",
+   "components": [
+    "ELB (lb1/lb2)",
+    "AlbSg security group",
+    "API Gateway"
+   ],
+   "description": "The regional ALBs are internet-facing with security groups that allow 0.0.0.0/0 on ports 80/443, and their DNS names are not hidden behind the API Gateway integration. Any attacker who discovers the ALB DNS name (easily found via CT logs, Shodan, or CloudFormation outputs) can send traffic straight to EKS pods, completely skipping WAF rules and the intended IAM authentication layer.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "API Gateway methods have no enforced authorization",
+   "components": [
+    "APIGateway (MultiRegionApi)",
+    "IAM Auth node",
+    "v1/items resource methods"
+   ],
+   "description": "The CDK leaves `authorizationType: IAM` commented out on the GET/POST methods under /v1/items, so despite the architecture diagram showing an 'IAM Authenticate & Authorize' step, the deployed API is effectively unauthenticated. Any anonymous caller can invoke the public API and reach the backend EKS services.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive EKS worker node IAM role enables account-wide privilege escalation",
+   "components": [
+    "EksNodeRole",
+    "ElasticLoadBalancingFullAccess policy",
+    "Worker nodes (Container)"
+   ],
+   "description": "The node IAM role attaches ElasticLoadBalancingFullAccess and other broad AWS managed policies instead of scoped ALB-controller policies. A container escape or SSRF against the instance metadata service (IMDS) on any worker node lets an attacker assume this role and manipulate/delete any load balancer in the account, not just the cluster's own ALB.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No IRSA \u2014 all pods share node-level DynamoDB read/write access",
+   "components": [
+    "nodeRole",
+    "Dynamodb StateStoreTable (dynamodb1/dynamodb2)",
+    "Worker nodes"
+   ],
+   "description": "`dynamoTable.grantReadWriteData(nodeRole)` grants full read/write on the state store to the shared EC2 instance role used by every pod on every node, instead of using IAM Roles for Service Accounts (IRSA) for per-workload scoping. Any compromised or malicious pod (e.g., via a vulnerable dependency) can read or corrupt the entire DynamoDB state store with no per-tenant isolation.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Plaintext HTTP integration from API Gateway to backend ALB",
+   "components": [
+    "HttpIntegration(`http://${primaryAlbDns}`)",
+    "API Gateway",
+    "ALB"
+   ],
+   "description": "The API Gateway-to-ALB integration is built with a raw `http://` URL and the ALB security group explicitly allows port 80, so traffic between API Gateway and the EKS ingress travels unencrypted over the AWS backbone/internet path. A network-position attacker (e.g., via a misconfigured peering, compromised NAT egress, or BGP hijack) can intercept or tamper with requests, including any embedded tokens or session data.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF default-allow posture with minimal rule coverage",
+   "components": [
+    "wafv2.CfnWebACL (ApiWaf)",
+    "AWSManagedRulesCommonRuleSet"
+   ],
+   "description": "The WebACL's `defaultAction` is `allow` and only the generic CommonRuleSet is attached \u2014 there is no SQLi-specific rule, no rate-based rule, and no bot-control rule. This lets volumetric/L7 DDoS, credential stuffing, and injection payloads not covered by the common set reach the API Gateway and ultimately the EKS backend unimpeded.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shared EFS filesystem accessible to all pods without access-point isolation",
+   "components": [
+    "EFS (efs1/efs2)",
+    "clusterSecurityGroup",
+    "Worker nodes"
+   ],
+   "description": "`efsFileSystem.connections.allowDefaultPortFrom(cluster.clusterSecurityGroup)` grants every pod in the cluster NFS-level access to the same EFS filesystem with no per-application EFS Access Points or POSIX restrictions. A compromised low-privilege workload can read or overwrite persistent data belonging to unrelated services sharing the same cluster.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-region DynamoDB Global Table replicates poisoned/tampered state",
+   "components": [
+    "dynamodb1",
+    "dynamodb2",
+    "Global Table replication (State Sync)"
+   ],
+   "description": "DynamoDB Global Tables replicate every write from one region to the other with no validation layer in between. If an attacker compromises a pod or the node role in us-west-2 and tampers with state store entries, that corruption automatically propagates to us-east-1, defeating the purpose of the secondary region as an independent fallback.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad trust policy on the API authentication role",
+   "components": [
+    "ApiAuthRole",
+    "iam.AccountPrincipal(this.account)"
+   ],
+   "description": "ApiAuthRole's trust policy allows any IAM principal within the AWS account to assume it via `AccountPrincipal`, rather than restricting to a specific federated identity provider or named role. Any compromised IAM user/role elsewhere in the account (e.g., a CI/CD role) could assume this role and gain whatever permissions are later attached to it, undermining the intended authentication boundary.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EKS cluster masters role bound to the control-plane service role",
+   "components": [
+    "clusterRole (EKS service role)",
+    "mastersRole binding"
+   ],
+   "description": "The cluster is configured with `mastersRole: clusterRole`, the same IAM role used by the EKS service principal for the control plane, rather than a dedicated break-glass admin role. Any principal able to `iam:PassRole` this role or otherwise assume it (e.g., through a misconfigured future automation) is granted full Kubernetes cluster-admin RBAC.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Control plane and VPC flow logging disabled, hindering detection",
+   "components": [
+    "EKS Control Plane logging",
+    "VPC Flow Logs"
+   ],
+   "description": "cdk-nag suppressions (EKS2, VPC7) confirm EKS control-plane audit/API logs and VPC Flow Logs are not enabled in this deployment. An attacker who breaches the cluster or exfiltrates data via EFS/DynamoDB/NAT leaves little to no forensic trail, delaying detection and incident response across both regions.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Full request/response tracing logs sensitive data to CloudWatch",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled: true)",
+    "CloudWatch Logs"
+   ],
+   "description": "The API Gateway stage has `dataTraceEnabled: true` and INFO-level logging, which captures full request and response bodies \u2014 including any auth tokens, API keys, or PII sent to /v1/items \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (or a misconfigured log-export/SIEM pipeline) can harvest credentials or sensitive payloads from these logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway creates a regional availability/security chokepoint",
+   "components": [
+    "ec2.Vpc natGateways: 1",
+    "Private worker subnets"
+   ],
+   "description": "Each region's VPC is provisioned with only one NAT Gateway for all private-subnet worker nodes. An attacker (or routine outage) that disrupts this single NAT Gateway cuts off egress for every pod in that region simultaneously, breaking DynamoDB/ECR/EFS CSI connectivity and health checks, and could be used as a denial-of-service lever.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Destructive removal policies risk irreversible data loss",
+   "components": [
+    "DynamoDB StateStoreTable",
+    "EFS FileSystem",
+    "EKS Cluster (RemovalPolicy.DESTROY)"
+   ],
+   "description": "DynamoDB tables, EFS filesystems, and EKS clusters are all set to `RemovalPolicy.DESTROY`. An attacker who gains CloudFormation/CDK deploy permissions (or a malicious/compromised CI pipeline) can trigger a stack update or deletion that permanently wipes the state store and persistent storage in one or both regions with no retention safety net.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No Kubernetes NetworkPolicies \u2014 flat pod network enables lateral movement",
+   "components": [
+    "Node Groups (Worker 1-3)",
+    "EKS Cluster networking"
+   ],
+   "description": "No NetworkPolicy resources or CNI-level segmentation are defined in the IaC, so all pods within a cluster can communicate with each other by default (flat network). Once an attacker compromises one workload (e.g., via a vulnerable public-facing API container), they can freely pivot to other pods, including those with access to EFS mounts or DynamoDB credentials.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unrestricted ECR pull policy enables supply-chain image substitution",
+   "components": [
+    "nodeRole",
+    "AmazonEC2ContainerRegistryReadOnly policy"
+   ],
+   "description": "The worker node role is granted account-wide `AmazonEC2ContainerRegistryReadOnly`, not scoped to specific repositories. If an attacker compromises any CI/CD credential or repo in the same account's ECR, they could push a malicious image that any cluster node is authorized to pull and run, since there's no repository-level restriction or image-signing verification configured.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No API Gateway throttling/rate limiting configured",
+   "components": [
+    "API Gateway stage (prod)",
+    "v1/items methods"
+   ],
+   "description": "The RestApi deployment does not set throttling limits (burst/rate) on the stage or methods, and the WAF has no rate-based rule either. This allows an attacker to flood the public /v1/items endpoints with requests, exhausting EKS backend capacity or driving up DynamoDB/EFS costs and causing service degradation for legitimate users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of envelope encryption / external secrets management for Kubernetes secrets",
+   "components": [
+    "EKS Cluster etcd",
+    "Node IAM role",
+    "Application secrets"
+   ],
+   "description": "No KMS-based envelope encryption for Kubernetes Secrets (e.g., via `secretsEncryptionKey`) or integration with AWS Secrets Manager/External Secrets Operator is configured. If an attacker gains node or API server access, Kubernetes Secrets (potentially containing DB credentials or DynamoDB access keys) stored in etcd can be read in plaintext.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ALB controller and IAM auth role spanning two regions increases blast radius of single compromise",
+   "components": [
+    "IAM Auth (global component)",
+    "ApiAuthRole",
+    "Both regional node roles"
+   ],
+   "description": "Because IAM authentication, WAF, and API Gateway are deployed once (primary-region only) but route to both regional ALBs, compromising this single global control point (e.g., via the overly broad ApiAuthRole or WAF gaps) gives an attacker a path to both the primary and secondary region's workloads, undermining the intended multi-region fault isolation.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Public Kubernetes API server exposed to internet\", \"components\": [\"EKS Control Plane (eks1/eks2)\", \"EndpointAccess.PUBLIC_AND_PRIVATE\"], \"description\": \"Both EKS clusters are configured with PUBLIC_AND_PRIVATE endpoint access, so the Kubernetes API server is reachable directly from the internet without going through API Gateway/WAF. An attacker with leaked kubeconfig credentials, a stolen OIDC token, or an unpatched API server vulnerability can hit the control plane directly to enumerate or control workloads.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"ALB bypasses WAF and API Gateway auth entirely\", \"components\": [\"ELB (lb1/lb2)\", \"AlbSg security group\", \"API Gateway\"], \"description\": \"The regional ALBs are internet-facing with security groups that allow 0.0.0.0/0 on ports 80/443, and their DNS names are not hidden behind the API Gateway integration. Any attacker who discovers the ALB DNS name (easily found via CT logs, Shodan, or CloudFormation outputs) can send traffic straight to EKS pods, completely skipping WAF rules and the intended IAM authentication layer.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"API Gateway methods have no enforced authorization\", \"components\": [\"APIGateway (MultiRegionApi)\", \"IAM Auth node\", \"v1/items resource methods\"], \"description\": \"The CDK leaves `authorizationType: IAM` commented out on the GET/POST methods under /v1/items, so despite the architecture diagram showing an 'IAM Authenticate & Authorize' step, the deployed API is effectively unauthenticated. Any anonymous caller can invoke the public API and reach the backend EKS services.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Overly permissive EKS worker node IAM role enables account-wide privilege escalation\", \"components\": [\"EksNodeRole\", \"ElasticLoadBalancingFullAccess policy\", \"Worker nodes (Container)\"], \"description\": \"The node IAM role attaches ElasticLoadBalancingFullAccess and other broad AWS managed policies instead of scoped ALB-controller policies. A container escape or SSRF against the instance metadata service (IMDS) on any worker node lets an attacker assume this role and manipulate/delete any load balancer in the account, not just the cluster's own ALB.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"No IRSA \u2014 all pods share node-level DynamoDB read/write access\", \"components\": [\"nodeRole\", \"Dynamodb StateStoreTable (dynamodb1/dynamodb2)\", \"Worker nodes\"], \"description\": \"`dynamoTable.grantReadWriteData(nodeRole)` grants full read/write on the state store to the shared EC2 instance role used by every pod on every node, instead of using IAM Roles for Service Accounts (IRSA) for per-workload scoping. Any compromised or malicious pod (e.g., via a vulnerable dependency) can read or corrupt the entire DynamoDB state store with no per-tenant isolation.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Plaintext HTTP integration from API Gateway to backend ALB\", \"components\": [\"HttpIntegration(`http://${primaryAlbDns}`)\", \"API Gateway\", \"ALB\"], \"description\": \"The API Gateway-to-ALB integration is built with a raw `http://` URL and the ALB security group explicitly allows port 80, so traffic between API Gateway and the EKS ingress travels unencrypted over the AWS backbone/internet path. A network-position attacker (e.g., via a misconfigured peering, compromised NAT egress, or BGP hijack) can intercept or tamper with requests, including any embedded tokens or session data.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"WAF default-allow posture with minimal rule coverage\", \"components\": [\"wafv2.CfnWebACL (ApiWaf)\", \"AWSManagedRulesCommonRuleSet\"], \"description\": \"The WebACL's `defaultAction` is `allow` and only the generic CommonRuleSet is attached \u2014 there is no SQLi-specific rule, no rate-based rule, and no bot-control rule. This lets volumetric/L7 DDoS, credential stuffing, and injection payloads not covered by the common set reach the API Gateway and ultimately the EKS backend unimpeded.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Shared EFS filesystem accessible to all pods without access-point isolation\", \"components\": [\"EFS (efs1/efs2)\", \"clusterSecurityGroup\", \"Worker nodes\"], \"description\": \"`efsFileSystem.connections.allowDefaultPortFrom(cluster.clusterSecurityGroup)` grants every pod in the cluster NFS-level access to the same EFS filesystem with no per-application EFS Access Points or POSIX restrictions. A compromised low-privilege workload can read or overwrite persistent data belonging to unrelated services sharing the same cluster.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Cross-region DynamoDB Global Table replicates poisoned/tampered state\", \"components\": [\"dynamodb1\", \"dynamodb2\", \"Global Table replication (State Sync)\"], \"description\": \"DynamoDB Global Tables replicate every write from one region to the other with no validation layer in between. If an attacker compromises a pod or the node role in us-west-2 and tampers with state store entries, that corruption automatically propagates to us-east-1, defeating the purpose of the secondary region as an independent fallback.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly broad trust policy on the API authentication role\", \"components\": [\"ApiAuthRole\", \"iam.AccountPrincipal(this.account)\"], \"description\": \"ApiAuthRole's trust policy allows any IAM principal within the AWS account to assume it via `AccountPrincipal`, rather than restricting to a specific federated identity provider or named role. Any compromised IAM user/role elsewhere in the account (e.g., a CI/CD role) could assume this role and gain whatever permissions are later attached to it, undermining the intended authentication boundary.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"EKS cluster masters role bound to the control-plane service role\", \"components\": [\"clusterRole (EKS service role)\", \"mastersRole binding\"], \"description\": \"The cluster is configured with `mastersRole: clusterRole`, the same IAM role used by the EKS service principal for the control plane, rather than a dedicated break-glass admin role. Any principal able to `iam:PassRole` this role or otherwise assume it (e.g., through a misconfigured future automation) is granted full Kubernetes cluster-admin RBAC.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Control plane and VPC flow logging disabled, hindering detection\", \"components\": [\"EKS Control Plane logging\", \"VPC Flow Logs\"], \"description\": \"cdk-nag suppressions (EKS2, VPC7) confirm EKS control-plane audit/API logs and VPC Flow Logs are not enabled in this deployment. An attacker who breaches the cluster or exfiltrates data via EFS/DynamoDB/NAT leaves little to no forensic trail, delaying detection and incident response across both regions.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Full request/response tracing logs sensitive data to CloudWatch\", \"components\": [\"API Gateway deployOptions (dataTraceEnabled: true)\", \"CloudWatch Logs\"], \"description\": \"The API Gateway stage has `dataTraceEnabled: true` and INFO-level logging, which captures full request and response bodies \u2014 including any auth tokens, API keys, or PII sent to /v1/items \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (or a misconfigured log-export/SIEM pipeline) can harvest credentials or sensitive payloads from these logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Single NAT Gateway creates a regional availability/security chokepoint\", \"components\": [\"ec2.Vpc natGateways: 1\", \"Private worker subnets\"], \"description\": \"Each region's VPC is provisioned with only one NAT Gateway for all private-subnet worker nodes. An attacker (or routine outage) that disrupts this single NAT Gateway cuts off egress for every pod in that region simultaneously, breaking DynamoDB/ECR/EFS CSI connectivity and health checks, and could be used as a denial-of-service lever.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Destructive removal policies risk irreversible data loss\", \"components\": [\"DynamoDB StateStoreTable\", \"EFS FileSystem\", \"EKS Cluster (RemovalPolicy.DESTROY)\"], \"description\": \"DynamoDB tables, EFS filesystems, and EKS clusters are all set to `RemovalPolicy.DESTROY`. An attacker who gains CloudFormation/CDK deploy permissions (or a malicious/compromised CI pipeline) can trigger a stack update or deletion that permanently wipes the state store and persistent storage in one or both regions with no retention safety net.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"No Kubernetes NetworkPolicies \u2014 flat pod network enables lateral movement\", \"components\": [\"Node Groups (Worker 1-3)\", \"EKS Cluster networking\"], \"description\": \"No NetworkPolicy resources or CNI-level segmentation are defined in the IaC, so all pods within a cluster can communicate with each other by default (flat network). Once an attacker compromises one workload (e.g., via a vulnerable public-facing API container), they can freely pivot to other pods, including those with access to EFS mounts or DynamoDB credentials.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unrestricted ECR pull policy enables supply-chain image substitution\", \"components\": [\"nodeRole\", \"AmazonEC2ContainerRegistryReadOnly policy\"], \"description\": \"The worker node role is granted account-wide `AmazonEC2ContainerRegistryReadOnly`, not scoped to specific repositories. If an attacker compromises any CI/CD credential or repo in the same account's ECR, they could push a malicious image that any cluster node is authorized to pull and run, since there's no repository-level restriction or image-signing verification configured.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No API Gateway throttling/rate limiting configured\", \"components\": [\"API Gateway stage (prod)\", \"v1/items methods\"], \"description\": \"The RestApi deployment does not set throttling limits (burst/rate) on the stage or methods, and the WAF has no rate-based rule either. This allows an attacker to flood the public /v1/items endpoints with requests, exhausting EKS backend capacity or driving up DynamoDB/EFS costs and causing service degradation for legitimate users.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Lack of envelope encryption / external secrets management for Kubernetes secrets\", \"components\": [\"EKS Cluster etcd\", \"Node IAM role\", \"Application secrets\"], \"description\": \"No KMS-based envelope encryption for Kubernetes Secrets (e.g., via `secretsEncryptionKey`) or integration with AWS Secrets Manager/External Secrets Operator is configured. If an attacker gains node or API server access, Kubernetes Secrets (potentially containing DB credentials or DynamoDB access keys) stored in etcd can be read in plaintext.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"ALB controller and IAM auth role spanning two regions increases blast radius of single compromise\", \"components\": [\"IAM Auth (global component)\", \"ApiAuthRole\", \"Both regional node roles\"], \"description\": \"Because IAM authentication, WAF, and API Gateway are deployed once (primary-region only) but route to both regional ALBs, compromising this single global control point (e.g., via the overly broad ApiAuthRole or WAF gaps) gives an attacker a path to both the primary and secondary region's workloads, undermining the intended multi-region fault isolation.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11445,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7333,
+    "output_tokens_details": {
+     "thinking_tokens": 2943
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11445,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7333,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11445,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11445
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

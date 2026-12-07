@@ -1,0 +1,305 @@
+{
+ "system": "unreal-engine-streaming",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated direct access to GPU streaming/signaling EC2 instance",
+   "components": [
+    "EC2 Streaming Instance & Signaling Server",
+    "Security Group ec2Sg",
+    "Game Client"
+   ],
+   "description": "The EC2 security group allows 0.0.0.0/0 on TCP 80/443/8888 and UDP 8000-8900, and step 10 ('Connect') goes straight from client to EC2 without passing through Cognito/API Gateway again. Anyone who discovers or scans for the instance's public IP/port can connect to the Unreal Engine signaling/WebRTC session without any token validation on the instance itself.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization on /assignment/{userId} and /status/{instanceId}",
+   "components": [
+    "API Gateway",
+    "StatusCheckFunction Lambda",
+    "DynamoDB InstanceMetadataTable",
+    "Game Client"
+   ],
+   "description": "Any Cognito-authenticated user can call /assignment/{userId} or /status/{instanceId} with an arbitrary ID since the statusLambda code (not shown to enforce it) must compare the path parameter to the caller's Cognito sub/claims. Without that check, a malicious user can enumerate other users' instance assignments and hijack another player's dedicated GPU streaming session (IDOR leading to session takeover).",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad IAM permissions for Matchmaker Lambda (RunInstances/TerminateInstances on '*')",
+   "components": [
+    "MatchmakerFunction Lambda",
+    "matchmakerRole",
+    "EC2"
+   ],
+   "description": "matchmakerRole is granted ec2:RunInstances, ec2:TerminateInstances, ec2:DescribeInstances and ec2:CreateTags on resources: ['*'] (plus broad ARNs for instance/subnet/volume/key-pair/security-group). If the Lambda is compromised via a crafted SQS message or dependency vulnerability, an attacker can terminate arbitrary EC2 instances in the account or launch unauthorized (e.g., crypto-mining) GPU instances using the passed ec2Role.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Confused deputy / missing source-ARN condition on SQS SendMessage grant",
+   "components": [
+    "API Gateway",
+    "SQS RequestQueue",
+    "ApiGatewaySqsRole"
+   ],
+   "description": "requestQueue.grantSendMessages(new iam.ServicePrincipal('apigateway.amazonaws.com')) grants the entire API Gateway service principal send rights without an aws:SourceArn/aws:SourceAccount condition. Any API Gateway in the AWS account (including ones deployed later by other teams or an attacker with limited IAM rights) could send messages into this matchmaking queue, injecting spoofed RunInstances requests.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unvalidated/unschema'd request body passthrough from API Gateway to SQS",
+   "components": [
+    "API Gateway",
+    "SQS RequestQueue",
+    "MatchmakerFunction Lambda"
+   ],
+   "description": "The POST /request integration template does 'MessageBody=$input.body' with no request validator or schema, so arbitrary JSON reaches the Matchmaker Lambda unchecked. A malicious authenticated client can inject oversized, malformed, or logic-manipulating payloads (e.g., fake userId/instanceId fields) to desync matchmaking state in DynamoDB or crash the consumer, driving messages to the DLQ repeatedly.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cost/resource exhaustion DoS via unthrottled matchmaking requests",
+   "components": [
+    "API Gateway",
+    "SQS RequestQueue",
+    "Matchmaker Lambda",
+    "EC2 Launch Template"
+   ],
+   "description": "There is no API Gateway usage plan, throttling, or WAF in front of /request. A single authenticated (or Cognito self-signup, since selfSignUpEnabled is true) attacker can flood the endpoint, causing the Matchmaker Lambda to repeatedly call ec2:RunInstances and spin up many expensive g4dn.xlarge GPU instances, resulting in a large cloud billing/resource-exhaustion attack.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Token leakage via Cognito implicit grant OAuth flow",
+   "components": [
+    "Amazon Cognito",
+    "UserPoolClient",
+    "Game Client"
+   ],
+   "description": "The UserPoolClient enables implicitCodeGrant in addition to authorizationCodeGrant. Implicit flow returns access/id tokens in the URL fragment, which can leak via browser history, referrer headers, or open redirects on the gameClientUrl, allowing an attacker to steal a victim's Cognito session and call the API/matchmaking endpoints as them.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "IMDSv1 credential theft via SSRF on streaming instance",
+   "components": [
+    "EC2 Streaming Instance",
+    "ec2Role",
+    "UserData script"
+   ],
+   "description": "The launch template does not enforce IMDSv2 (HttpTokens=required), and UserData already curls http://169.254.169.254 for the public IP. Since the instance exposes a public web/signaling service, any SSRF or RCE vulnerability in the pixel-streaming/signaling stack lets an attacker pull ec2Role temporary credentials from the instance metadata service and pivot into S3/other AWS resources the role can reach.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Game asset exfiltration/tampering via compromised streaming instance",
+   "components": [
+    "EC2 Streaming Instance",
+    "S3 GameAssetsBucket",
+    "ec2Role"
+   ],
+   "description": "ec2Role is granted gameAssetsBucket.grantRead, and the EC2 instance is the most internet-exposed, highest-attack-surface component (GPU streaming server with open ports and no WAF). A compromise of this instance (step 7 'Load assets') lets an attacker exfiltrate proprietary game builds/assets from S3 using the instance's IAM credentials.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "iam:PassRole abuse for privilege escalation",
+   "components": [
+    "matchmakerRole",
+    "ec2Role",
+    "Matchmaker Lambda"
+   ],
+   "description": "matchmakerRole can pass ec2Role to any instance it launches (iam:PassRole on ec2Role.roleArn with no additional conditions). If an attacker gains limited write access to the matchmaking Lambda's code or SQS input, they can cause RunInstances to launch a rogue EC2 instance carrying ec2Role's permissions (SSM, CloudWatch, S3 read) under attacker control.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "UDP media port range abused for DDoS reflection/amplification",
+   "components": [
+    "EC2 Streaming Instance",
+    "Security Group ec2Sg",
+    "WebRTC/TURN service"
+   ],
+   "description": "UDP 8000-8900 is open to 0.0.0.0/0 for WebRTC media with no AWS Shield Advanced or rate-limiting in front of it. Attackers can use the open UDP range as a reflection point (spoofed source IP packets) to conduct DDoS amplification against third parties, or directly flood the GPU instance to degrade legitimate players' streaming sessions.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "DynamoDB instance-metadata poisoning via compromised Matchmaker Lambda",
+   "components": [
+    "Matchmaker Lambda",
+    "DynamoDB InstanceMetadataTable",
+    "Game Client"
+   ],
+   "description": "The Matchmaker Lambda has grantReadWriteData on the InstanceMetadataTable with no field-level restriction. A code-injection or dependency-confusion attack against the Lambda (entry point is externally reachable via SQS-controlled input) lets an attacker overwrite instanceId/status/assignment records, redirecting arbitrary clients to an attacker-controlled EC2 instance to capture their streamed session or credentials.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Weak/self-service account creation enabling bot/credential-stuffing abuse",
+   "components": [
+    "Amazon Cognito User Pool"
+   ],
+   "description": "selfSignUpEnabled is true with only standard password complexity rules and no MFA, CAPTCHA, or advanced security mode configured. Attackers can script mass account creation or credential-stuffing against the pool to obtain valid tokens, then use them to queue unlimited matchmaking requests (feeding into the cost-DoS threat) or probe the IDOR in the status/assignment endpoints.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "AMI supply-chain risk via name-based MachineImage.lookup",
+   "components": [
+    "EC2 Launch Template",
+    "ec2AmiId context value"
+   ],
+   "description": "machineImage.lookup uses a name filter rather than a pinned, owner-verified AMI ID, and no 'owners' restriction is enforced in the shown config. If an attacker can register or the account later resolves to a similarly-named public/community AMI, newly launched streaming instances could boot from an attacker-controlled image containing backdoors.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Insufficient logging/repudiation controls for matchmaking actions",
+   "components": [
+    "API Gateway",
+    "Matchmaker Lambda",
+    "DynamoDB",
+    "EC2"
+   ],
+   "description": "While API Gateway has INFO-level execution logging, there's no mention of access logs capturing Cognito identity/sourceIp per request, and SQS/Lambda/EC2 actions are not correlated with a request ID end-to-end. This makes it hard to attribute who triggered a specific RunInstances/TerminateInstances call or who connected to which streaming session after an incident, enabling an attacker to deny responsibility for abuse.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Missing message authenticity between API Gateway and Lambda matchmaking pipeline",
+   "components": [
+    "SQS RequestQueue",
+    "Matchmaker Lambda"
+   ],
+   "description": "Messages in the standard (non-FIFO) SQS queue are not individually signed or validated for origin beyond IAM send permissions, and encryption is only SQS-managed (not a customer KMS key with strict key policy). A compromised or over-privileged principal within the account (per the confused-deputy issue above) can inject or replay matchmaking requests that the Lambda will trust and process as legitimate client actions.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lateral movement from Lambda VPC placement to other VPC resources",
+   "components": [
+    "Matchmaker Lambda",
+    "lambdaSg",
+    "VPC private subnets"
+   ],
+   "description": "The Matchmaker Lambda runs inside the VPC's private subnets with an allow-all-outbound security group and can reach the EC2 streaming instances directly (step 6 'Request instance'). If the Lambda is compromised, its network position and ec2Role trust relationship let an attacker pivot to scan/attack other private-subnet resources (e.g., the EC2 fleet) that would otherwise not be internet-reachable.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CORS misconfiguration enabling cross-origin abuse",
+   "components": [
+    "API Gateway",
+    "defaultCorsPreflightOptions"
+   ],
+   "description": "CORS allows http://localhost:3000 in addition to the production gameClientUrl, and permits ALL_METHODS with broad headers including Authorization. If a developer forgets to remove the localhost origin in production, any locally-run malicious page/script on a victim's machine could make authenticated cross-origin calls to the matchmaking API using the victim's stolen/cached Cognito token.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SQS DLQ as a persistent attacker-controlled payload store",
+   "components": [
+    "RequestDeadLetterQueue",
+    "Matchmaker Lambda"
+   ],
+   "description": "Malformed or malicious messages that fail processing 5 times land in the DLQ and persist without automated alerting/purging. An attacker can use repeated poison-pill messages to fill the DLQ with crafted payloads designed to be replayed or picked up by an operator's tooling later, potentially triggering a second-order injection when the DLQ is manually reprocessed.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No AWS WAF/Shield in front of API Gateway for the authenticated matchmaking flow",
+   "components": [
+    "API Gateway",
+    "Cognito Authorizer"
+   ],
+   "description": "Only a CognitoUserPoolsAuthorizer gates the API with no WAF rules for rate-based rules, bot control, or payload inspection. This leaves the authenticated endpoints vulnerable to application-layer DoS, scraping of the /status and /assignment IDOR endpoints, and brute-force probing of instanceId/userId path parameters.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Unauthenticated direct access to GPU streaming/signaling EC2 instance\",\n      \"components\": [\"EC2 Streaming Instance & Signaling Server\", \"Security Group ec2Sg\", \"Game Client\"],\n      \"description\": \"The EC2 security group allows 0.0.0.0/0 on TCP 80/443/8888 and UDP 8000-8900, and step 10 ('Connect') goes straight from client to EC2 without passing through Cognito/API Gateway again. Anyone who discovers or scans for the instance's public IP/port can connect to the Unreal Engine signaling/WebRTC session without any token validation on the instance itself.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Broken object-level authorization on /assignment/{userId} and /status/{instanceId}\",\n      \"components\": [\"API Gateway\", \"StatusCheckFunction Lambda\", \"DynamoDB InstanceMetadataTable\", \"Game Client\"],\n      \"description\": \"Any Cognito-authenticated user can call /assignment/{userId} or /status/{instanceId} with an arbitrary ID since the statusLambda code (not shown to enforce it) must compare the path parameter to the caller's Cognito sub/claims. Without that check, a malicious user can enumerate other users' instance assignments and hijack another player's dedicated GPU streaming session (IDOR leading to session takeover).\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Overly broad IAM permissions for Matchmaker Lambda (RunInstances/TerminateInstances on '*')\",\n      \"components\": [\"MatchmakerFunction Lambda\", \"matchmakerRole\", \"EC2\"],\n      \"description\": \"matchmakerRole is granted ec2:RunInstances, ec2:TerminateInstances, ec2:DescribeInstances and ec2:CreateTags on resources: ['*'] (plus broad ARNs for instance/subnet/volume/key-pair/security-group). If the Lambda is compromised via a crafted SQS message or dependency vulnerability, an attacker can terminate arbitrary EC2 instances in the account or launch unauthorized (e.g., crypto-mining) GPU instances using the passed ec2Role.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Confused deputy / missing source-ARN condition on SQS SendMessage grant\",\n      \"components\": [\"API Gateway\", \"SQS RequestQueue\", \"ApiGatewaySqsRole\"],\n      \"description\": \"requestQueue.grantSendMessages(new iam.ServicePrincipal('apigateway.amazonaws.com')) grants the entire API Gateway service principal send rights without an aws:SourceArn/aws:SourceAccount condition. Any API Gateway in the AWS account (including ones deployed later by other teams or an attacker with limited IAM rights) could send messages into this matchmaking queue, injecting spoofed RunInstances requests.\",\n      \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unvalidated/unschema'd request body passthrough from API Gateway to SQS\",\n      \"components\": [\"API Gateway\", \"SQS RequestQueue\", \"MatchmakerFunction Lambda\"],\n      \"description\": \"The POST /request integration template does 'MessageBody=$input.body' with no request validator or schema, so arbitrary JSON reaches the Matchmaker Lambda unchecked. A malicious authenticated client can inject oversized, malformed, or logic-manipulating payloads (e.g., fake userId/instanceId fields) to desync matchmaking state in DynamoDB or crash the consumer, driving messages to the DLQ repeatedly.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Cost/resource exhaustion DoS via unthrottled matchmaking requests\",\n      \"components\": [\"API Gateway\", \"SQS RequestQueue\", \"Matchmaker Lambda\", \"EC2 Launch Template\"],\n      \"description\": \"There is no API Gateway usage plan, throttling, or WAF in front of /request. A single authenticated (or Cognito self-signup, since selfSignUpEnabled is true) attacker can flood the endpoint, causing the Matchmaker Lambda to repeatedly call ec2:RunInstances and spin up many expensive g4dn.xlarge GPU instances, resulting in a large cloud billing/resource-exhaustion attack.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Token leakage via Cognito implicit grant OAuth flow\",\n      \"components\": [\"Amazon Cognito\", \"UserPoolClient\", \"Game Client\"],\n      \"description\": \"The UserPoolClient enables implicitCodeGrant in addition to authorizationCodeGrant. Implicit flow returns access/id tokens in the URL fragment, which can leak via browser history, referrer headers, or open redirects on the gameClientUrl, allowing an attacker to steal a victim's Cognito session and call the API/matchmaking endpoints as them.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"IMDSv1 credential theft via SSRF on streaming instance\",\n      \"components\": [\"EC2 Streaming Instance\", \"ec2Role\", \"UserData script\"],\n      \"description\": \"The launch template does not enforce IMDSv2 (HttpTokens=required), and UserData already curls http://169.254.169.254 for the public IP. Since the instance exposes a public web/signaling service, any SSRF or RCE vulnerability in the pixel-streaming/signaling stack lets an attacker pull ec2Role temporary credentials from the instance metadata service and pivot into S3/other AWS resources the role can reach.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Game asset exfiltration/tampering via compromised streaming instance\",\n      \"components\": [\"EC2 Streaming Instance\", \"S3 GameAssetsBucket\", \"ec2Role\"],\n      \"description\": \"ec2Role is granted gameAssetsBucket.grantRead, and the EC2 instance is the most internet-exposed, highest-attack-surface component (GPU streaming server with open ports and no WAF). A compromise of this instance (step 7 'Load assets') lets an attacker exfiltrate proprietary game builds/assets from S3 using the instance's IAM credentials.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"iam:PassRole abuse for privilege escalation\",\n      \"components\": [\"matchmakerRole\", \"ec2Role\", \"Matchmaker Lambda\"],\n      \"description\": \"matchmakerRole can pass ec2Role to any instance it launches (iam:PassRole on ec2Role.roleArn with no additional conditions). If an attacker gains limited write access to the matchmaking Lambda's code or SQS input, they can cause RunInstances to launch a rogue EC2 instance carrying ec2Role's permissions (SSM, CloudWatch, S3 read) under attacker control.\",\n      \"stride\": [\"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"UDP media port range abused for DDoS reflection/amplification\",\n      \"components\": [\"EC2 Streaming Instance\", \"Security Group ec2Sg\", \"WebRTC/TURN service\"],\n      \"description\": \"UDP 8000-8900 is open to 0.0.0.0/0 for WebRTC media with no AWS Shield Advanced or rate-limiting in front of it. Attackers can use the open UDP range as a reflection point (spoofed source IP packets) to conduct DDoS amplification against third parties, or directly flood the GPU instance to degrade legitimate players' streaming sessions.\",\n      \"stride\": [\"Denial of Service\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"DynamoDB instance-metadata poisoning via compromised Matchmaker Lambda\",\n      \"components\": [\"Matchmaker Lambda\", \"DynamoDB InstanceMetadataTable\", \"Game Client\"],\n      \"description\": \"The Matchmaker Lambda has grantReadWriteData on the InstanceMetadataTable with no field-level restriction. A code-injection or dependency-confusion attack against the Lambda (entry point is externally reachable via SQS-controlled input) lets an attacker overwrite instanceId/status/assignment records, redirecting arbitrary clients to an attacker-controlled EC2 instance to capture their streamed session or credentials.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Weak/self-service account creation enabling bot/credential-stuffing abuse\",\n      \"components\": [\"Amazon Cognito User Pool\"],\n      \"description\": \"selfSignUpEnabled is true with only standard password complexity rules and no MFA, CAPTCHA, or advanced security mode configured. Attackers can script mass account creation or credential-stuffing against the pool to obtain valid tokens, then use them to queue unlimited matchmaking requests (feeding into the cost-DoS threat) or probe the IDOR in the status/assignment endpoints.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"AMI supply-chain risk via name-based MachineImage.lookup\",\n      \"components\": [\"EC2 Launch Template\", \"ec2AmiId context value\"],\n      \"description\": \"machineImage.lookup uses a name filter rather than a pinned, owner-verified AMI ID, and no 'owners' restriction is enforced in the shown config. If an attacker can register or the account later resolves to a similarly-named public/community AMI, newly launched streaming instances could boot from an attacker-controlled image containing backdoors.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Insufficient logging/repudiation controls for matchmaking actions\",\n      \"components\": [\"API Gateway\", \"Matchmaker Lambda\", \"DynamoDB\", \"EC2\"],\n      \"description\": \"While API Gateway has INFO-level execution logging, there's no mention of access logs capturing Cognito identity/sourceIp per request, and SQS/Lambda/EC2 actions are not correlated with a request ID end-to-end. This makes it hard to attribute who triggered a specific RunInstances/TerminateInstances call or who connected to which streaming session after an incident, enabling an attacker to deny responsibility for abuse.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Missing message authenticity between API Gateway and Lambda matchmaking pipeline\",\n      \"components\": [\"SQS RequestQueue\", \"Matchmaker Lambda\"],\n      \"description\": \"Messages in the standard (non-FIFO) SQS queue are not individually signed or validated for origin beyond IAM send permissions, and encryption is only SQS-managed (not a customer KMS key with strict key policy). A compromised or over-privileged principal within the account (per the confused-deputy issue above) can inject or replay matchmaking requests that the Lambda will trust and process as legitimate client actions.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Lateral movement from Lambda VPC placement to other VPC resources\",\n      \"components\": [\"Matchmaker Lambda\", \"lambdaSg\", \"VPC private subnets\"],\n      \"description\": \"The Matchmaker Lambda runs inside the VPC's private subnets with an allow-all-outbound security group and can reach the EC2 streaming instances directly (step 6 'Request instance'). If the Lambda is compromised, its network position and ec2Role trust relationship let an attacker pivot to scan/attack other private-subnet resources (e.g., the EC2 fleet) that would otherwise not be internet-reachable.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"CORS misconfiguration enabling cross-origin abuse\",\n      \"components\": [\"API Gateway\", \"defaultCorsPreflightOptions\"],\n      \"description\": \"CORS allows http://localhost:3000 in addition to the production gameClientUrl, and permits ALL_METHODS with broad headers including Authorization. If a developer forgets to remove the localhost origin in production, any locally-run malicious page/script on a victim's machine could make authenticated cross-origin calls to the matchmaking API using the victim's stolen/cached Cognito token.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"SQS DLQ as a persistent attacker-controlled payload store\",\n      \"components\": [\"RequestDeadLetterQueue\", \"Matchmaker Lambda\"],\n      \"description\": \"Malformed or malicious messages that fail processing 5 times land in the DLQ and persist without automated alerting/purging. An attacker can use repeated poison-pill messages to fill the DLQ with crafted payloads designed to be replayed or picked up by an operator's tooling later, potentially triggering a second-order injection when the DLQ is manually reprocessed.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"No AWS WAF/Shield in front of API Gateway for the authenticated matchmaking flow\",\n      \"components\": [\"API Gateway\", \"Cognito Authorizer\"],\n      \"description\": \"Only a CognitoUserPoolsAuthorizer gates the API with no WAF rules for rate-based rules, bot control, or payload inspection. This leaves the authenticated endpoints vulnerable to application-layer DoS, scraping of the /status and /assignment IDOR endpoints, and brute-force probing of instanceId/userId path parameters.\",\n      \"stride\": [\"Denial of Service\", \"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11711,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6550,
+    "output_tokens_details": {
+     "thinking_tokens": 1708
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11711,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6550,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11711,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11711
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

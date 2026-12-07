@@ -1,0 +1,261 @@
+{
+ "system": "cicd-microservices",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "CI/CD pipeline poisoning via CodeCommit",
+   "components": [
+    "Codecommit",
+    "Codepipeline",
+    "Codebuild",
+    "Codedeploy",
+    "ECR"
+   ],
+   "description": "An attacker who compromises a developer's IAM credentials or workstation (or a malicious insider) pushes code to the CodeCommit 'main' branch, which CodePipeline automatically detects (POLL trigger, no manual approval stage) and builds/deploys straight to the ECS Fargate cluster. This gives full remote code execution in production with no code-review gate or deployment approval shown in the pipeline.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Privileged CodeBuild container escape / credential theft",
+   "components": [
+    "Codebuild"
+   ],
+   "description": "The CodeBuild project runs with privileged: true to support `docker build`, which grants the build container near-root access to the underlying host; a malicious dependency or injected buildspec command can escape the container and query the CodeBuild instance metadata service to steal the build role's temporary credentials. Those credentials (ecr:PutImage, ecr:BatchGetImage, etc.) can then be used to push a backdoored image directly to ECR, bypassing the pipeline entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Mutable ECR tags enable image substitution",
+   "components": [
+    "ECR",
+    "Codebuild",
+    "ECS"
+   ],
+   "description": "The ECR repositories are created without imageTagMutability: IMMUTABLE and the buildspec defaults IMAGE_TAG to 'latest', so an attacker with push access (or via the CodeBuild compromise above) can overwrite an existing tag with a malicious image after it has passed any review. Since CodeDeploy's imagedefinitions.json references tags rather than immutable digests, the ECS task definition will pull the substituted malicious image on next deployment.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shared over-privileged ECS task role across all microservices",
+   "components": [
+    "ECS",
+    "ElasticContainerServiceContainer",
+    "RDS",
+    "Dynamodb",
+    "SQS",
+    "SNS"
+   ],
+   "description": "A single `microserviceTaskRole` is attached to all three Fargate task definitions and holds rds-data/secretsmanager GetSecretValue, full DynamoDB read/write, and SNS/SQS publish/consume permissions. Remote code execution or SSRF in any one microservice (e.g. Microservice 2) therefore grants the attacker credentials to read the RDS DB secret, read/write the DynamoDB cache, and publish/consume on SNS/SQS for the entire application \u2014 far beyond that service's actual needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No real TLS termination / WAF despite diagram showing CloudFront",
+   "components": [
+    "CloudFront",
+    "ELB",
+    "ALB Security Group"
+   ],
+   "description": "The diagram depicts CloudFront terminating HTTPS in front of the ALB, but the actual CDK stack leaves the CloudFront distribution commented out and opens the ALB's security group to 0.0.0.0/0 on ports 80 and 443 with only an HTTP listener configured (no ACM certificate, no 443 listener, no WAF). This means production traffic is exposed directly to the internet in cleartext with no CDN caching, no WAF rule protection, and no DDoS absorption layer.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ECS Exec abuse for container shell access",
+   "components": [
+    "ECS",
+    "ElasticContainerServiceContainer"
+   ],
+   "description": "`enableExecuteCommand: true` is set on the Fargate services, enabling `aws ecs execute-command` interactive shells into running task containers. Any IAM principal holding ecs:ExecuteCommand and ssmmessages permissions (including an over-permissioned developer or a compromised CI role) can get an interactive shell inside production containers for data exfiltration, credential harvesting from the task role, or planting persistence.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "IMDS/task-role credential theft via compromised microservice",
+   "components": [
+    "ECS",
+    "ElasticContainerServiceContainer",
+    "microserviceTaskRole"
+   ],
+   "description": "If an attacker achieves RCE in Microservice1/2/3 (e.g. via a vulnerable dependency pulled by CodeBuild), they can query the Fargate task metadata endpoint (169.254.170.2) to retrieve the task role's temporary STS credentials. These credentials inherit the shared task role's permissions (RDS secret access, DynamoDB, SNS/SQS), enabling the attacker to pivot into the data layer without further exploitation.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "RDS credentials directly retrievable by any compromised microservice",
+   "components": [
+    "RDS",
+    "microserviceTaskRole",
+    "Secrets Manager"
+   ],
+   "description": "The task role is granted secretsmanager:GetSecretValue on the RDS-generated secret and rds-data:ExecuteStatement/BatchExecuteStatement, so a compromised container can pull the database master/app credentials directly and run arbitrary SQL. Combined with the shared task role, this means compromise of the least-trusted service (e.g. a public-facing API) yields full read/write access to the Primary DB.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unprotected egress allows data exfiltration / C2 from compromised containers",
+   "components": [
+    "ECS Security Group",
+    "ElasticContainerServiceContainer"
+   ],
+   "description": "The ECS security group (`ecsSg`) is created with allowAllOutbound: true, so any compromised microservice container can freely reach the internet. An attacker who gains RCE can exfiltrate database contents or cache data to an external endpoint, or establish outbound C2 channels, with no egress filtering or NACL restriction to prevent it.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Inconsistent Blue/Green deployment coverage across microservices",
+   "components": [
+    "Codedeploy",
+    "ECS",
+    "ElasticContainerServiceContainer"
+   ],
+   "description": "The single EcsDeploymentGroup with blue/green traffic control and auto-rollback is wired only to `ms1.service`; Microservice2 and Microservice3 have no equivalent deployment group, rollback-on-failure, or alarm-based rollback protection. A malicious or broken image pushed through the pipeline for ms2/ms3 would deploy directly with no automated safety net, increasing the chance an attacker-controlled image stays live undetected.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single-region CloudTrail creates audit blind spots and repudiation risk",
+   "components": [
+    "Cloudtrail"
+   ],
+   "description": "The trail is configured with isMultiRegionTrail: false, so API activity performed in any other AWS region (e.g. an attacker using stolen credentials to call IAM or EC2 APIs in a region outside the deployed one) is not captured. This allows an attacker to perform reconnaissance or resource creation elsewhere in the account while evading detection, and lets them later deny responsibility due to incomplete logs.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad wildcard IAM permissions enable privilege escalation",
+   "components": [
+    "microserviceTaskRole",
+    "IAM User"
+   ],
+   "description": "The task role is granted `rds:DescribeDBInstances` on resources: ['*'] and other broadly-scoped statements rather than being scoped to the specific DB instance ARN; combined with the ECR pull/push grants on the CodeBuild role, these wildcard permissions widen the blast radius if any single role's credentials are stolen, letting an attacker enumerate or interact with unrelated resources in the account.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No image vulnerability scanning on ECR repositories",
+   "components": [
+    "ECR"
+   ],
+   "description": "The three ECR repositories are created without `imageScanOnPush` enabled, so container images built by CodeBuild and later pulled by ECS are never automatically scanned for known CVEs or malware before deployment. A vulnerable base image or a compromised upstream dependency can reach production undetected, giving attackers a foothold through a known, exploitable vulnerability.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of MFA/least-privilege enforcement on developer IAM User",
+   "components": [
+    "IAM User",
+    "Developer Workstation"
+   ],
+   "description": "The architecture shows a developer authenticating as an IAM User with CodeCommit push rights, but no MFA condition or permission boundary is evident. Theft of the developer's long-lived access keys (e.g. via phishing or an exposed .aws/credentials file) grants direct push access to source control and, by extension, the automated pipeline that deploys to production ECS.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB cache poisoning / cost-based denial of service",
+   "components": [
+    "Dynamodb",
+    "microserviceTaskRole"
+   ],
+   "description": "The cache table grants full read/write to the shared task role with PAY_PER_REQUEST billing and no per-service scoping or rate limiting. A compromised microservice can write poisoned cache entries consumed by other services, or flood the table with writes to drive up cost and throttle legitimate requests, since there's no table-level resource policy constraining which service writes which keys.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SNS/SQS message spoofing or interception within the account",
+   "components": [
+    "SNS",
+    "SQS"
+   ],
+   "description": "The SNS topic and SQS queue permissions (grantPublish, grantSendMessages, grantConsumeMessages) are attached to the shared, broadly-scoped task role without additional topic/queue access policy restricting which specific principal can publish or consume. Any other workload in the account that can assume or exploit this role could inject forged notifications/tasks into the queue, triggering unintended business logic in the consuming microservice.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "VPC configuration drift via Vpc.fromLookup",
+   "components": [
+    "VPC"
+   ],
+   "description": "The stack imports the VPC via `ec2.Vpc.fromLookup` using a context-supplied vpcId, meaning the security posture of subnets, NACLs, and routing is defined entirely outside this IaC template and cached at synth time. If the underlying VPC is later misconfigured (e.g. a public subnet added or NAT gateway removed) or the cached context is stale on redeploy, security groups like `rdsSg`/`ecsSg` could be attached to inappropriately exposed subnets without the pipeline detecting it.",
+   "stride": [
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"CI/CD pipeline poisoning via CodeCommit\", \"components\": [\"Codecommit\", \"Codepipeline\", \"Codebuild\", \"Codedeploy\", \"ECR\"], \"description\": \"An attacker who compromises a developer's IAM credentials or workstation (or a malicious insider) pushes code to the CodeCommit 'main' branch, which CodePipeline automatically detects (POLL trigger, no manual approval stage) and builds/deploys straight to the ECS Fargate cluster. This gives full remote code execution in production with no code-review gate or deployment approval shown in the pipeline.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Privileged CodeBuild container escape / credential theft\", \"components\": [\"Codebuild\"], \"description\": \"The CodeBuild project runs with privileged: true to support `docker build`, which grants the build container near-root access to the underlying host; a malicious dependency or injected buildspec command can escape the container and query the CodeBuild instance metadata service to steal the build role's temporary credentials. Those credentials (ecr:PutImage, ecr:BatchGetImage, etc.) can then be used to push a backdoored image directly to ECR, bypassing the pipeline entirely.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Mutable ECR tags enable image substitution\", \"components\": [\"ECR\", \"Codebuild\", \"ECS\"], \"description\": \"The ECR repositories are created without imageTagMutability: IMMUTABLE and the buildspec defaults IMAGE_TAG to 'latest', so an attacker with push access (or via the CodeBuild compromise above) can overwrite an existing tag with a malicious image after it has passed any review. Since CodeDeploy's imagedefinitions.json references tags rather than immutable digests, the ECS task definition will pull the substituted malicious image on next deployment.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Shared over-privileged ECS task role across all microservices\", \"components\": [\"ECS\", \"ElasticContainerServiceContainer\", \"RDS\", \"Dynamodb\", \"SQS\", \"SNS\"], \"description\": \"A single `microserviceTaskRole` is attached to all three Fargate task definitions and holds rds-data/secretsmanager GetSecretValue, full DynamoDB read/write, and SNS/SQS publish/consume permissions. Remote code execution or SSRF in any one microservice (e.g. Microservice 2) therefore grants the attacker credentials to read the RDS DB secret, read/write the DynamoDB cache, and publish/consume on SNS/SQS for the entire application \u2014 far beyond that service's actual needs.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"No real TLS termination / WAF despite diagram showing CloudFront\", \"components\": [\"CloudFront\", \"ELB\", \"ALB Security Group\"], \"description\": \"The diagram depicts CloudFront terminating HTTPS in front of the ALB, but the actual CDK stack leaves the CloudFront distribution commented out and opens the ALB's security group to 0.0.0.0/0 on ports 80 and 443 with only an HTTP listener configured (no ACM certificate, no 443 listener, no WAF). This means production traffic is exposed directly to the internet in cleartext with no CDN caching, no WAF rule protection, and no DDoS absorption layer.\", \"stride\": [\"Information Disclosure\", \"Spoofing\", \"Denial of Service\"]}, {\"name\": \"ECS Exec abuse for container shell access\", \"components\": [\"ECS\", \"ElasticContainerServiceContainer\"], \"description\": \"`enableExecuteCommand: true` is set on the Fargate services, enabling `aws ecs execute-command` interactive shells into running task containers. Any IAM principal holding ecs:ExecuteCommand and ssmmessages permissions (including an over-permissioned developer or a compromised CI role) can get an interactive shell inside production containers for data exfiltration, credential harvesting from the task role, or planting persistence.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"IMDS/task-role credential theft via compromised microservice\", \"components\": [\"ECS\", \"ElasticContainerServiceContainer\", \"microserviceTaskRole\"], \"description\": \"If an attacker achieves RCE in Microservice1/2/3 (e.g. via a vulnerable dependency pulled by CodeBuild), they can query the Fargate task metadata endpoint (169.254.170.2) to retrieve the task role's temporary STS credentials. These credentials inherit the shared task role's permissions (RDS secret access, DynamoDB, SNS/SQS), enabling the attacker to pivot into the data layer without further exploitation.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"RDS credentials directly retrievable by any compromised microservice\", \"components\": [\"RDS\", \"microserviceTaskRole\", \"Secrets Manager\"], \"description\": \"The task role is granted secretsmanager:GetSecretValue on the RDS-generated secret and rds-data:ExecuteStatement/BatchExecuteStatement, so a compromised container can pull the database master/app credentials directly and run arbitrary SQL. Combined with the shared task role, this means compromise of the least-trusted service (e.g. a public-facing API) yields full read/write access to the Primary DB.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unprotected egress allows data exfiltration / C2 from compromised containers\", \"components\": [\"ECS Security Group\", \"ElasticContainerServiceContainer\"], \"description\": \"The ECS security group (`ecsSg`) is created with allowAllOutbound: true, so any compromised microservice container can freely reach the internet. An attacker who gains RCE can exfiltrate database contents or cache data to an external endpoint, or establish outbound C2 channels, with no egress filtering or NACL restriction to prevent it.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Inconsistent Blue/Green deployment coverage across microservices\", \"components\": [\"Codedeploy\", \"ECS\", \"ElasticContainerServiceContainer\"], \"description\": \"The single EcsDeploymentGroup with blue/green traffic control and auto-rollback is wired only to `ms1.service`; Microservice2 and Microservice3 have no equivalent deployment group, rollback-on-failure, or alarm-based rollback protection. A malicious or broken image pushed through the pipeline for ms2/ms3 would deploy directly with no automated safety net, increasing the chance an attacker-controlled image stays live undetected.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Single-region CloudTrail creates audit blind spots and repudiation risk\", \"components\": [\"Cloudtrail\"], \"description\": \"The trail is configured with isMultiRegionTrail: false, so API activity performed in any other AWS region (e.g. an attacker using stolen credentials to call IAM or EC2 APIs in a region outside the deployed one) is not captured. This allows an attacker to perform reconnaissance or resource creation elsewhere in the account while evading detection, and lets them later deny responsibility due to incomplete logs.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]}, {\"name\": \"Overly broad wildcard IAM permissions enable privilege escalation\", \"components\": [\"microserviceTaskRole\", \"IAM User\"], \"description\": \"The task role is granted `rds:DescribeDBInstances` on resources: ['*'] and other broadly-scoped statements rather than being scoped to the specific DB instance ARN; combined with the ECR pull/push grants on the CodeBuild role, these wildcard permissions widen the blast radius if any single role's credentials are stolen, letting an attacker enumerate or interact with unrelated resources in the account.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"No image vulnerability scanning on ECR repositories\", \"components\": [\"ECR\"], \"description\": \"The three ECR repositories are created without `imageScanOnPush` enabled, so container images built by CodeBuild and later pulled by ECS are never automatically scanned for known CVEs or malware before deployment. A vulnerable base image or a compromised upstream dependency can reach production undetected, giving attackers a foothold through a known, exploitable vulnerability.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lack of MFA/least-privilege enforcement on developer IAM User\", \"components\": [\"IAM User\", \"Developer Workstation\"], \"description\": \"The architecture shows a developer authenticating as an IAM User with CodeCommit push rights, but no MFA condition or permission boundary is evident. Theft of the developer's long-lived access keys (e.g. via phishing or an exposed .aws/credentials file) grants direct push access to source control and, by extension, the automated pipeline that deploys to production ECS.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"DynamoDB cache poisoning / cost-based denial of service\", \"components\": [\"Dynamodb\", \"microserviceTaskRole\"], \"description\": \"The cache table grants full read/write to the shared task role with PAY_PER_REQUEST billing and no per-service scoping or rate limiting. A compromised microservice can write poisoned cache entries consumed by other services, or flood the table with writes to drive up cost and throttle legitimate requests, since there's no table-level resource policy constraining which service writes which keys.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"SNS/SQS message spoofing or interception within the account\", \"components\": [\"SNS\", \"SQS\"], \"description\": \"The SNS topic and SQS queue permissions (grantPublish, grantSendMessages, grantConsumeMessages) are attached to the shared, broadly-scoped task role without additional topic/queue access policy restricting which specific principal can publish or consume. Any other workload in the account that can assume or exploit this role could inject forged notifications/tasks into the queue, triggering unintended business logic in the consuming microservice.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"VPC configuration drift via Vpc.fromLookup\", \"components\": [\"VPC\"], \"description\": \"The stack imports the VPC via `ec2.Vpc.fromLookup` using a context-supplied vpcId, meaning the security posture of subnets, NACLs, and routing is defined entirely outside this IaC template and cached at synth time. If the underlying VPC is later misconfigured (e.g. a public subnet added or NAT gateway removed) or the cached context is stale on redeploy, security groups like `rdsSg`/`ecsSg` could be attached to inappropriately exposed subnets without the pipeline detecting it.\", \"stride\": [\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 15076,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6999,
+    "output_tokens_details": {
+     "thinking_tokens": 3237
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 15076,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6999,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 15076,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 15076
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

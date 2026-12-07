@@ -1,0 +1,276 @@
+{
+ "system": "log-analysis-monitoring-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Lambda Log Processor as a high-value pivot with excessive cross-service permissions",
+   "components": [
+    "Log Processor Lambda",
+    "Kinesis Streams",
+    "S3 Raw/Processed Logs",
+    "DynamoDB Metadata Store",
+    "OpenSearch",
+    "SNS"
+   ],
+   "description": "The log-processor Lambda role is granted read/write on the Kinesis stream, both S3 buckets, DynamoDB, OpenSearch, and SNS publish \u2014 a single IAM role spanning the entire data path. Any RCE in this function (e.g. via a crafted log payload triggering a deserialization or injection bug) gives an attacker the ability to read/alter all raw and processed logs, forge metadata, poison search indices, and publish fake alerts in one shot.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared raw-logs bucket mixes untrusted ingested data with trusted Glue ETL script storage",
+   "components": [
+    "S3 Raw Logs Bucket",
+    "Kinesis Firehose",
+    "Glue ETL Job",
+    "Glue Job Role"
+   ],
+   "description": "Firehose writes untrusted ingested log data under firehose-raw-logs/ in the same bucket that stores the Glue job's executable script (glue-scripts/etl_script.py) and the Glue TempDir. The firehoseDeliveryRole has grantReadWrite (not scoped to a prefix) on the bucket; if that role or any log-source credential is abused to write outside its intended prefix, an attacker can overwrite the ETL script and achieve code execution under the Glue service role, pivoting into processed-logs data.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "OpenSearch fine-grained access control bootstrapped to the AWS account root principal",
+   "components": [
+    "OpenSearch Domain",
+    "IAM"
+   ],
+   "description": "fineGrainedAccessControl.masterUserArn is set to AccountRootPrincipal(), meaning whoever can assume/use root credentials (or any mis-scoped role that resolves to root) gets full master-user control over the OpenSearch cluster \u2014 including all indexed log/security data and Kibana/dashboard access. This also removes any meaningful separation between infra admins and the log-analytics admin function.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated/under-validated custom log sources via EC2 Kinesis Agent",
+   "components": [
+    "Custom Sources (EC2)",
+    "Kinesis Agent",
+    "Kinesis Streams"
+   ],
+   "description": "EC2 instances running the Kinesis Agent use instance-profile credentials to PutRecord; if an attacker achieves SSRF/IMDS credential theft on one of these instances (or compromises the \"Application Logs\" EC2 host), they can inject arbitrary, spoofed log records into the stream that flow straight into OpenSearch, DynamoDB, and alerting with no origin validation or schema enforcement.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SNS alerting topic lacks a restrictive resource policy, enabling alert spoofing/flooding",
+   "components": [
+    "SNS Alerts Topic",
+    "SQS Critical Alerts Queue",
+    "CloudWatch Alerts"
+   ],
+   "description": "No explicit SNS topic policy is defined beyond default account access, so any IAM principal in the account with sns:Publish (including a compromised low-privilege role) can publish fabricated \"critical\" alerts or flood the topic, causing alert fatigue that masks a real intrusion or triggers unwarranted automated responses downstream in SQS/CloudWatch.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "WAF/Shield shown in architecture but never attached to any ingress resource",
+   "components": [
+    "WAF WebACL",
+    "Kinesis Firehose",
+    "Kinesis Streams"
+   ],
+   "description": "The CDK only conditionally creates a WebACL (enableWaf flag, default false) and never calls CfnWebACLAssociation against any resource \u2014 there is no ALB/API Gateway in this stack, so Firehose's DirectPut endpoint and the Kinesis PutRecord API remain exposed to any IAM-authorized caller with zero WAF-layer rate limiting, IP reputation filtering, or payload inspection, despite the diagram implying perimeter protection.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad CloudWatch Logs IAM permissions for Kinesis Analytics role",
+   "components": [
+    "Kinesis Analytics Role",
+    "CloudWatch Logs"
+   ],
+   "description": "The kinesisAnalyticsRole policy grants logs:CreateLogGroup/CreateLogStream/PutLogEvents/Describe* on resources arn:aws:logs:*:*:log-group:* (unscoped), letting a compromised Kinesis Analytics application write to or create log groups anywhere in the account \u2014 enabling log forgery in unrelated systems or hiding malicious activity by polluting other teams' log groups.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Single-shard Kinesis stream and single NAT Gateway as availability chokepoints",
+   "components": [
+    "Kinesis Main Stream",
+    "VPC NAT Gateway",
+    "Log Processor Lambda"
+   ],
+   "description": "The main ingestion stream is provisioned with shardCount: 1 and the VPC has only natGateways: 1; a burst of traffic (malicious or organic) easily triggers ProvisionedThroughputExceeded errors or NAT bandwidth/connection exhaustion, stalling the entire pipeline (Lambda processing, OpenSearch indexing, alerting) and creating a single point of failure an attacker can target cheaply.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Firehose S3 delivery configured with NoEncryptionConfig",
+   "components": [
+    "Kinesis Firehose",
+    "S3 Raw Logs Bucket"
+   ],
+   "description": "firehoseToS3's encryptionConfiguration explicitly sets noEncryptionConfig, relying solely on the bucket's default SSE-S3 setting; if the bucket's default encryption is ever changed/removed, or if Firehose delivers through an intermediate mechanism that bypasses bucket defaults, raw log data (potentially containing PII, secrets, stack traces) is stored unencrypted at rest.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glue Crawler/Job role over-privileged via AWSGlueServiceRole managed policy",
+   "components": [
+    "Glue Job Role",
+    "Glue Crawler",
+    "Processed Logs Bucket"
+   ],
+   "description": "The glueJobRole attaches the broad AWS-managed AWSGlueServiceRole policy plus explicit bucket read grants; combined with a crawler configured to crawl the entire processed-logs bucket, any compromise of the Glue job (e.g., via the shared-bucket script tampering threat) exposes the full Glue Data Catalog and all curated log data to anyone with glue:GetTable/glue:GetPartitions in the account.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "OpenSearch security group permits any host in the VPC CIDR on 443",
+   "components": [
+    "OpenSearch Security Group",
+    "VPC",
+    "Log Processor Lambda"
+   ],
+   "description": "openSearchSg.addIngressRule allows ec2.Peer.ipv4(vpc.vpcCidrBlock) on tcp/443, meaning any compromised workload anywhere in the VPC (not just the Lambda) can reach the OpenSearch HTTPS endpoint and, combined with the root-principal master user, attempt to query or tamper with indexed log/security data \u2014 there is no network segmentation isolating OpenSearch to only the processor Lambda's ENIs.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing scoping/conditions on service-role trust policies (confused deputy)",
+   "components": [
+    "Firehose Delivery Role",
+    "Glue Job Role",
+    "Kinesis Analytics Role"
+   ],
+   "description": "Trust policies for firehoseDeliveryRole, glueJobRole, and kinesisAnalyticsRole only specify the service principal (e.g. firehose.amazonaws.com) with no aws:SourceArn/aws:SourceAccount condition, so if another Firehose/Glue/KDA resource in the same account (or a cross-account-triggered service call) names this role, it can be assumed by an unintended resource and used to access this pipeline's S3/Kinesis data \u2014 a classic confused-deputy pattern.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No VPC endpoints for S3/DynamoDB/Kinesis/SNS/SQS \u2014 traffic transits NAT to public endpoints",
+   "components": [
+    "VPC",
+    "NAT Gateway",
+    "S3",
+    "DynamoDB",
+    "SNS/SQS"
+   ],
+   "description": "The Lambda and other VPC-bound services reach S3, DynamoDB, Kinesis, SNS, and SQS over the public AWS network via the single NAT Gateway rather than PrivateLink/Gateway endpoints, increasing the externally-routable attack surface, making network-layer monitoring/restriction harder, and tying availability of log delivery to NAT Gateway health/bandwidth.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unsanitized log content indexed into OpenSearch enables query/dashboard injection",
+   "components": [
+    "Log Processor Lambda",
+    "OpenSearch",
+    "CloudWatch Logs",
+    "Application Logs (EC2)"
+   ],
+   "description": "Log messages from CloudWatch Logs, EC2 application logs, and custom sources are passed into OpenSearch indices without described sanitization; an attacker who controls log content (e.g., via a web app that logs user input) can inject crafted strings that exploit Kibana/OpenSearch Dashboards rendering (stored XSS against SOC analysts) or abuse Lucene query syntax when logs are later searched.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda deployment asset supply-chain compromise",
+   "components": [
+    "Log Processor Lambda",
+    "CDK asset S3 bucket"
+   ],
+   "description": "The Lambda code is packaged from a local 'lambda/log-processor' directory via lambda.Code.fromAsset and uploaded to the CDK bootstrap/staging S3 bucket during deployment; if the CI/CD pipeline, developer workstation, or the CDK staging bucket's permissions are compromised, an attacker can substitute malicious code that is then deployed with the full lambdaLogProcessorRole privileges across the log pipeline.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No ingestion-side throttling allows log-flood cost/DoS and detection evasion",
+   "components": [
+    "Kinesis Firehose",
+    "Kinesis Streams",
+    "Log Processor Lambda"
+   ],
+   "description": "DirectPut Firehose and the Kinesis stream accept high-volume writes from any authorized log source with no described throttling/quota; an attacker with access to a log-emitting credential (e.g., a compromised EC2 instance) can flood the pipeline with junk records to drive up Firehose/Lambda/OpenSearch costs, exhaust the single shard's throughput, and bury genuine security alerts in noise to evade detection.",
+   "stride": [
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lack of centralized, tamper-evident audit trail for pipeline API activity",
+   "components": [
+    "IAM Roles",
+    "Kinesis Streams",
+    "S3 Buckets",
+    "DynamoDB"
+   ],
+   "description": "No CloudTrail, S3 object-lock, or DynamoDB Streams-based audit mechanism is defined in the stack for the data-plane and control-plane actions across this pipeline; an insider or attacker with temporary IAM access could read, modify, or delete logs/metadata and have no durable, independent record of the action, undermining the system's purpose as a forensic log store.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Lambda Log Processor as a high-value pivot with excessive cross-service permissions\", \"components\": [\"Log Processor Lambda\", \"Kinesis Streams\", \"S3 Raw/Processed Logs\", \"DynamoDB Metadata Store\", \"OpenSearch\", \"SNS\"], \"description\": \"The log-processor Lambda role is granted read/write on the Kinesis stream, both S3 buckets, DynamoDB, OpenSearch, and SNS publish \u2014 a single IAM role spanning the entire data path. Any RCE in this function (e.g. via a crafted log payload triggering a deserialization or injection bug) gives an attacker the ability to read/alter all raw and processed logs, forge metadata, poison search indices, and publish fake alerts in one shot.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Shared raw-logs bucket mixes untrusted ingested data with trusted Glue ETL script storage\", \"components\": [\"S3 Raw Logs Bucket\", \"Kinesis Firehose\", \"Glue ETL Job\", \"Glue Job Role\"], \"description\": \"Firehose writes untrusted ingested log data under firehose-raw-logs/ in the same bucket that stores the Glue job's executable script (glue-scripts/etl_script.py) and the Glue TempDir. The firehoseDeliveryRole has grantReadWrite (not scoped to a prefix) on the bucket; if that role or any log-source credential is abused to write outside its intended prefix, an attacker can overwrite the ETL script and achieve code execution under the Glue service role, pivoting into processed-logs data.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"OpenSearch fine-grained access control bootstrapped to the AWS account root principal\", \"components\": [\"OpenSearch Domain\", \"IAM\"], \"description\": \"fineGrainedAccessControl.masterUserArn is set to AccountRootPrincipal(), meaning whoever can assume/use root credentials (or any mis-scoped role that resolves to root) gets full master-user control over the OpenSearch cluster \u2014 including all indexed log/security data and Kibana/dashboard access. This also removes any meaningful separation between infra admins and the log-analytics admin function.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unauthenticated/under-validated custom log sources via EC2 Kinesis Agent\", \"components\": [\"Custom Sources (EC2)\", \"Kinesis Agent\", \"Kinesis Streams\"], \"description\": \"EC2 instances running the Kinesis Agent use instance-profile credentials to PutRecord; if an attacker achieves SSRF/IMDS credential theft on one of these instances (or compromises the \\\"Application Logs\\\" EC2 host), they can inject arbitrary, spoofed log records into the stream that flow straight into OpenSearch, DynamoDB, and alerting with no origin validation or schema enforcement.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"SNS alerting topic lacks a restrictive resource policy, enabling alert spoofing/flooding\", \"components\": [\"SNS Alerts Topic\", \"SQS Critical Alerts Queue\", \"CloudWatch Alerts\"], \"description\": \"No explicit SNS topic policy is defined beyond default account access, so any IAM principal in the account with sns:Publish (including a compromised low-privilege role) can publish fabricated \\\"critical\\\" alerts or flood the topic, causing alert fatigue that masks a real intrusion or triggers unwarranted automated responses downstream in SQS/CloudWatch.\", \"stride\": [\"Spoofing\", \"Denial of Service\", \"Repudiation\"]}, {\"name\": \"WAF/Shield shown in architecture but never attached to any ingress resource\", \"components\": [\"WAF WebACL\", \"Kinesis Firehose\", \"Kinesis Streams\"], \"description\": \"The CDK only conditionally creates a WebACL (enableWaf flag, default false) and never calls CfnWebACLAssociation against any resource \u2014 there is no ALB/API Gateway in this stack, so Firehose's DirectPut endpoint and the Kinesis PutRecord API remain exposed to any IAM-authorized caller with zero WAF-layer rate limiting, IP reputation filtering, or payload inspection, despite the diagram implying perimeter protection.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Overly broad CloudWatch Logs IAM permissions for Kinesis Analytics role\", \"components\": [\"Kinesis Analytics Role\", \"CloudWatch Logs\"], \"description\": \"The kinesisAnalyticsRole policy grants logs:CreateLogGroup/CreateLogStream/PutLogEvents/Describe* on resources arn:aws:logs:*:*:log-group:* (unscoped), letting a compromised Kinesis Analytics application write to or create log groups anywhere in the account \u2014 enabling log forgery in unrelated systems or hiding malicious activity by polluting other teams' log groups.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Repudiation\"]}, {\"name\": \"Single-shard Kinesis stream and single NAT Gateway as availability chokepoints\", \"components\": [\"Kinesis Main Stream\", \"VPC NAT Gateway\", \"Log Processor Lambda\"], \"description\": \"The main ingestion stream is provisioned with shardCount: 1 and the VPC has only natGateways: 1; a burst of traffic (malicious or organic) easily triggers ProvisionedThroughputExceeded errors or NAT bandwidth/connection exhaustion, stalling the entire pipeline (Lambda processing, OpenSearch indexing, alerting) and creating a single point of failure an attacker can target cheaply.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Firehose S3 delivery configured with NoEncryptionConfig\", \"components\": [\"Kinesis Firehose\", \"S3 Raw Logs Bucket\"], \"description\": \"firehoseToS3's encryptionConfiguration explicitly sets noEncryptionConfig, relying solely on the bucket's default SSE-S3 setting; if the bucket's default encryption is ever changed/removed, or if Firehose delivers through an intermediate mechanism that bypasses bucket defaults, raw log data (potentially containing PII, secrets, stack traces) is stored unencrypted at rest.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Glue Crawler/Job role over-privileged via AWSGlueServiceRole managed policy\", \"components\": [\"Glue Job Role\", \"Glue Crawler\", \"Processed Logs Bucket\"], \"description\": \"The glueJobRole attaches the broad AWS-managed AWSGlueServiceRole policy plus explicit bucket read grants; combined with a crawler configured to crawl the entire processed-logs bucket, any compromise of the Glue job (e.g., via the shared-bucket script tampering threat) exposes the full Glue Data Catalog and all curated log data to anyone with glue:GetTable/glue:GetPartitions in the account.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"OpenSearch security group permits any host in the VPC CIDR on 443\", \"components\": [\"OpenSearch Security Group\", \"VPC\", \"Log Processor Lambda\"], \"description\": \"openSearchSg.addIngressRule allows ec2.Peer.ipv4(vpc.vpcCidrBlock) on tcp/443, meaning any compromised workload anywhere in the VPC (not just the Lambda) can reach the OpenSearch HTTPS endpoint and, combined with the root-principal master user, attempt to query or tamper with indexed log/security data \u2014 there is no network segmentation isolating OpenSearch to only the processor Lambda's ENIs.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Missing scoping/conditions on service-role trust policies (confused deputy)\", \"components\": [\"Firehose Delivery Role\", \"Glue Job Role\", \"Kinesis Analytics Role\"], \"description\": \"Trust policies for firehoseDeliveryRole, glueJobRole, and kinesisAnalyticsRole only specify the service principal (e.g. firehose.amazonaws.com) with no aws:SourceArn/aws:SourceAccount condition, so if another Firehose/Glue/KDA resource in the same account (or a cross-account-triggered service call) names this role, it can be assumed by an unintended resource and used to access this pipeline's S3/Kinesis data \u2014 a classic confused-deputy pattern.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"No VPC endpoints for S3/DynamoDB/Kinesis/SNS/SQS \u2014 traffic transits NAT to public endpoints\", \"components\": [\"VPC\", \"NAT Gateway\", \"S3\", \"DynamoDB\", \"SNS/SQS\"], \"description\": \"The Lambda and other VPC-bound services reach S3, DynamoDB, Kinesis, SNS, and SQS over the public AWS network via the single NAT Gateway rather than PrivateLink/Gateway endpoints, increasing the externally-routable attack surface, making network-layer monitoring/restriction harder, and tying availability of log delivery to NAT Gateway health/bandwidth.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Unsanitized log content indexed into OpenSearch enables query/dashboard injection\", \"components\": [\"Log Processor Lambda\", \"OpenSearch\", \"CloudWatch Logs\", \"Application Logs (EC2)\"], \"description\": \"Log messages from CloudWatch Logs, EC2 application logs, and custom sources are passed into OpenSearch indices without described sanitization; an attacker who controls log content (e.g., via a web app that logs user input) can inject crafted strings that exploit Kibana/OpenSearch Dashboards rendering (stored XSS against SOC analysts) or abuse Lucene query syntax when logs are later searched.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lambda deployment asset supply-chain compromise\", \"components\": [\"Log Processor Lambda\", \"CDK asset S3 bucket\"], \"description\": \"The Lambda code is packaged from a local 'lambda/log-processor' directory via lambda.Code.fromAsset and uploaded to the CDK bootstrap/staging S3 bucket during deployment; if the CI/CD pipeline, developer workstation, or the CDK staging bucket's permissions are compromised, an attacker can substitute malicious code that is then deployed with the full lambdaLogProcessorRole privileges across the log pipeline.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No ingestion-side throttling allows log-flood cost/DoS and detection evasion\", \"components\": [\"Kinesis Firehose\", \"Kinesis Streams\", \"Log Processor Lambda\"], \"description\": \"DirectPut Firehose and the Kinesis stream accept high-volume writes from any authorized log source with no described throttling/quota; an attacker with access to a log-emitting credential (e.g., a compromised EC2 instance) can flood the pipeline with junk records to drive up Firehose/Lambda/OpenSearch costs, exhaust the single shard's throughput, and bury genuine security alerts in noise to evade detection.\", \"stride\": [\"Denial of Service\", \"Repudiation\"]}, {\"name\": \"Lack of centralized, tamper-evident audit trail for pipeline API activity\", \"components\": [\"IAM Roles\", \"Kinesis Streams\", \"S3 Buckets\", \"DynamoDB\"], \"description\": \"No CloudTrail, S3 object-lock, or DynamoDB Streams-based audit mechanism is defined in the stack for the data-plane and control-plane actions across this pipeline; an insider or attacker with temporary IAM access could read, modify, or delete logs/metadata and have no durable, independent record of the action, undermining the system's purpose as a forensic log store.\", \"stride\": [\"Repudiation\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14085,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8273,
+    "output_tokens_details": {
+     "thinking_tokens": 4060
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14085,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8273,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14085,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14085
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

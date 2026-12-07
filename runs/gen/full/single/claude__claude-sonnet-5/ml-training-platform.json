@@ -1,0 +1,282 @@
+{
+ "system": "ml-training-platform",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated Training API Invocation",
+   "components": [
+    "APIGateway (Training API)",
+    "Lambda (Data Validation)"
+   ],
+   "description": "The CDK stack leaves the IAM/Cognito authorizer commented out on the `/submit-training` POST method, so despite the diagram showing an IAM Authentication step, any caller who can reach the API Gateway endpoint can invoke the Data Validation Lambda and inject arbitrary 'training data' or trigger job submission. This allows unauthorized users to consume compute/storage budget, poison the training pipeline, or use the Lambda as an entry point into the VPC/EFS.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overprivileged SageMaker Execution Role Enables Data Exfiltration",
+   "components": [
+    "SageMakerExecutionRole",
+    "Training Data S3 Bucket",
+    "Model Artifacts S3 Bucket",
+    "Sagemaker Training/HPO/Processing Jobs"
+   ],
+   "description": "The SageMaker role attaches AmazonSageMakerFullAccess and AmazonS3FullAccess (account-wide, not scoped to the two ML buckets), so any training/processing script\u2014including one supplied by a data scientist as a custom entry_point or container\u2014can read/write any S3 bucket in the account, not just training data and model artifacts. A malicious or compromised training job can exfiltrate unrelated sensitive data or tamper with other workloads' S3 buckets.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Training Job Code Injection via Custom Container/Script",
+   "components": [
+    "Sagemaker Training Job",
+    "Sagemaker HPO Job",
+    "SageMakerExecutionRole",
+    "useCustomSageMakerImage flag"
+   ],
+   "description": "SageMaker training/processing jobs execute user-supplied scripts or custom container images (ECR) under the highly privileged SageMakerExecutionRole. An attacker who can submit a training job (e.g., via the unauthenticated API or a compromised data-scientist credential) can embed malicious code that uses the role's S3FullAccess/CloudWatchLogsFullAccess to pivot, exfiltrate data, or persist access through model artifacts.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Model Artifact Poisoning Leading to Backdoored Inference Endpoint",
+   "components": [
+    "Model Artifacts S3 Bucket",
+    "Sagemaker Model Inference",
+    "Training Job/HPO Job"
+   ],
+   "description": "Because the same overprivileged SageMaker role both writes training output and can access other buckets, and model artifacts are deployed directly from S3 to the inference endpoint without integrity verification or approval gate, an attacker able to write to the Model Artifacts bucket (via compromised training job or weak bucket policy) can insert a backdoored model that gets automatically deployed to production inference.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated/Unscoped EventBridge-to-SQS Target Injection",
+   "components": [
+    "Eventbridge (Training Scheduler)",
+    "SQS (Job Queue)"
+   ],
+   "description": "The EventBridge rule target to the FIFO SQS queue is noted in the code as 'conceptual' with no explicit resource policy restricting which principals/rules can enqueue messages, and messageGroupId/body validation is commented out. An attacker with EventBridge PutEvents permission (or exploiting an overly broad EventBridge resource policy) could inject malformed or malicious job messages that are later consumed and launched as SageMaker training jobs under the privileged SageMakerExecutionRole.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Shared EFS Access Point Enables Cross-Job/Cross-Tenant Data Leakage",
+   "components": [
+    "EFS (Shared File System)",
+    "EFS Access Point (/mlruns)",
+    "Lambda (Data Validation)",
+    "Sagemaker Training Job"
+   ],
+   "description": "All Lambda invocations and all SageMaker training jobs mount the same EFS access point with a single shared POSIX uid/gid (1000) and no per-job subdirectory isolation. A malicious or compromised training job for one data scientist's job can read or tamper with another job's preprocessed features, checkpoints, or shared file system contents.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Malicious Training Data / Deserialization Attack via Data Validation Lambda",
+   "components": [
+    "Lambda (Data Validation)",
+    "Training Data S3 Bucket",
+    "Sagemaker Processing Job"
+   ],
+   "description": "The Data Validation Lambda accepts user-submitted data through the API and writes it to S3/EFS for downstream SageMaker Processing to consume; if validation doesn't strictly sanitize file formats (e.g., pickle, numpy, custom serializers commonly used in ML pipelines), an attacker can craft a payload that achieves code execution inside the Lambda or the downstream processing container, pivoting further into the VPC using the Lambda's or SageMaker role's permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs Full Access Causes Sensitive Data Leakage and Cross-Workload Log Tampering",
+   "components": [
+    "SageMakerExecutionRole",
+    "Cloudwatch (Training Metrics/Logs)"
+   ],
+   "description": "The SageMaker role has CloudWatchLogsFullAccess (not scoped to its own log groups), combined with API Gateway dataTraceEnabled=true which logs full request/response bodies. This can cause secrets or PII submitted via the API to be written into logs, and the overprivileged role could read or delete log groups belonging to unrelated workloads in the same account, undermining audit trails.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Permissive CORS and Missing Request Validation on API Gateway",
+   "components": [
+    "APIGateway (Training API)"
+   ],
+   "description": "defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS, and API Gateway request validation (APIG2) is explicitly suppressed via cdk-nag. A malicious website can perform cross-origin requests against the training API from a victim's authenticated browser session (if cookies/credentials are ever used) and submit malformed payloads that bypass expected schema checks, increasing the Lambda's attack surface.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Confused Deputy via Overly Broad SageMaker EC2 ENI Permissions",
+   "components": [
+    "SageMakerExecutionRole",
+    "VPC Security Groups"
+   ],
+   "description": "The role is granted ec2:CreateNetworkInterface/DeleteNetworkInterface etc. across all subnets and security groups in the account (resources use wildcard ARNs with only region/account scoping), not restricted to the ML VPC's specific subnets/SGs. A compromised training job could potentially attach ENIs in other subnets/security groups within the account, extending network reach beyond the intended isolated training VPC.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SNS Notification Topic Spoofing/Subscription Hijacking",
+   "components": [
+    "SNS (Training Notifications)",
+    "Users (Data Scientists)"
+   ],
+   "description": "The SNS topic has no resource policy restricting Publish to only the SageMaker role, and subscription management isn't locked down; an attacker with sns:Subscribe or sns:Publish permissions elsewhere in the account could subscribe to receive training status updates (information disclosure about job progress/model names) or publish spoofed completion/failure notifications to mislead data scientists into trusting malicious model artifacts.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as Availability and Exfiltration Chokepoint",
+   "components": [
+    "NAT Gateway",
+    "VPC (private subnets)",
+    "Sagemaker Training Job",
+    "Lambda (Data Validation)"
+   ],
+   "description": "The VPC is configured with natGateways:1, meaning all private-subnet egress (SageMaker job package downloads, Lambda outbound calls, EFS mount helper calls) funnels through a single NAT. This is both a denial-of-service single point of failure and, absent VPC endpoints/egress filtering, a path through which a compromised training job could exfiltrate stolen data to an external attacker-controlled endpoint.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of Per-Job IAM Scoping Enables Lateral Movement Between Training Jobs",
+   "components": [
+    "SageMakerExecutionRole",
+    "Sagemaker Training Job",
+    "Sagemaker HPO Job",
+    "Sagemaker Inference"
+   ],
+   "description": "A single shared SageMakerExecutionRole is used for all training, HPO, processing, and inference workloads rather than per-job scoped roles/conditions. Compromise of any one data scientist's training script grants the same broad S3/EFS/CloudWatch permissions as every other job, enabling lateral movement across all tenants' data and models in the platform.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB Metadata Tampering Undermines Training Provenance",
+   "components": [
+    "Dynamodb (Training Metadata)",
+    "SageMakerExecutionRole"
+   ],
+   "description": "The SageMaker role has full read/write on the Training Metadata table with no field-level or condition-based restrictions, so a compromised training job can rewrite job metadata (e.g., falsify hyperparameters, metrics, or approval status) to make a poisoned model appear to have passed validation, undermining downstream trust in model lineage.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Dead Letter Queue / SQS Message Content Disclosure",
+   "components": [
+    "SQS (Job Queue)",
+    "SQS (DLQ)"
+   ],
+   "description": "Training job messages (potentially containing hyperparameters, S3 paths, or data scientist identifiers) sitting in the FIFO queue and its DLQ use only SQS-managed encryption with no explicit access policy restricting which roles/principals can receive messages; combined with the broad SageMaker role permissions to send/consume, other workloads or compromised identities with sqs:ReceiveMessage could read sensitive job configuration data and replay/resubmit jobs.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Resource Wildcards in EFS/IAM Policies Allow Access Point Impersonation",
+   "components": [
+    "SageMakerExecutionRole",
+    "DataValidationLambdaRole",
+    "EFS Access Point"
+   ],
+   "description": "The IAM policy conditionally restricts EFS access using a wildcard AccessPointArn pattern (`access-point/*`) rather than the specific access point ARN, and cdk-nag IAM5 findings are blanket-suppressed. If additional access points are later created in the same filesystem/account, both the Lambda and SageMaker roles could mount them without explicit re-authorization, broadening unintended data access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing WAF/Rate Limiting Enables API Gateway Abuse and DoS",
+   "components": [
+    "APIGateway (Training API)",
+    "Lambda (Data Validation)",
+    "SQS (Job Queue)"
+   ],
+   "description": "No AWS WAF or usage-plan/throttling is configured in front of the REGIONAL API Gateway endpoint; an attacker (especially combined with the missing authorizer) can flood the /submit-training endpoint, driving excessive Lambda invocations, SQS messages, and ultimately expensive SageMaker training job launches, causing both service disruption and significant cost-based denial of service.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of Model/Data Integrity Verification Before Deployment",
+   "components": [
+    "Model Artifacts S3 Bucket",
+    "Sagemaker Model Inference"
+   ],
+   "description": "Artifacts flow directly from the training/HPO jobs to the Model Artifacts bucket and then to the Inference endpoint deployment step with no checksum verification, signing, or manual approval gate modeled in the architecture. This allows any successful tampering upstream (compromised training job, poisoned dependency, or bucket write by an over-scoped identity) to propagate undetected into the production inference endpoint serving real users.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Unauthenticated Training API Invocation\",\"components\":[\"APIGateway (Training API)\",\"Lambda (Data Validation)\"],\"description\":\"The CDK stack leaves the IAM/Cognito authorizer commented out on the `/submit-training` POST method, so despite the diagram showing an IAM Authentication step, any caller who can reach the API Gateway endpoint can invoke the Data Validation Lambda and inject arbitrary 'training data' or trigger job submission. This allows unauthorized users to consume compute/storage budget, poison the training pipeline, or use the Lambda as an entry point into the VPC/EFS.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Denial of Service\"]},{\"name\":\"Overprivileged SageMaker Execution Role Enables Data Exfiltration\",\"components\":[\"SageMakerExecutionRole\",\"Training Data S3 Bucket\",\"Model Artifacts S3 Bucket\",\"Sagemaker Training/HPO/Processing Jobs\"],\"description\":\"The SageMaker role attaches AmazonSageMakerFullAccess and AmazonS3FullAccess (account-wide, not scoped to the two ML buckets), so any training/processing script\u2014including one supplied by a data scientist as a custom entry_point or container\u2014can read/write any S3 bucket in the account, not just training data and model artifacts. A malicious or compromised training job can exfiltrate unrelated sensitive data or tamper with other workloads' S3 buckets.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Training Job Code Injection via Custom Container/Script\",\"components\":[\"Sagemaker Training Job\",\"Sagemaker HPO Job\",\"SageMakerExecutionRole\",\"useCustomSageMakerImage flag\"],\"description\":\"SageMaker training/processing jobs execute user-supplied scripts or custom container images (ECR) under the highly privileged SageMakerExecutionRole. An attacker who can submit a training job (e.g., via the unauthenticated API or a compromised data-scientist credential) can embed malicious code that uses the role's S3FullAccess/CloudWatchLogsFullAccess to pivot, exfiltrate data, or persist access through model artifacts.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Model Artifact Poisoning Leading to Backdoored Inference Endpoint\",\"components\":[\"Model Artifacts S3 Bucket\",\"Sagemaker Model Inference\",\"Training Job/HPO Job\"],\"description\":\"Because the same overprivileged SageMaker role both writes training output and can access other buckets, and model artifacts are deployed directly from S3 to the inference endpoint without integrity verification or approval gate, an attacker able to write to the Model Artifacts bucket (via compromised training job or weak bucket policy) can insert a backdoored model that gets automatically deployed to production inference.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Unauthenticated/Unscoped EventBridge-to-SQS Target Injection\",\"components\":[\"Eventbridge (Training Scheduler)\",\"SQS (Job Queue)\"],\"description\":\"The EventBridge rule target to the FIFO SQS queue is noted in the code as 'conceptual' with no explicit resource policy restricting which principals/rules can enqueue messages, and messageGroupId/body validation is commented out. An attacker with EventBridge PutEvents permission (or exploiting an overly broad EventBridge resource policy) could inject malformed or malicious job messages that are later consumed and launched as SageMaker training jobs under the privileged SageMakerExecutionRole.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Shared EFS Access Point Enables Cross-Job/Cross-Tenant Data Leakage\",\"components\":[\"EFS (Shared File System)\",\"EFS Access Point (/mlruns)\",\"Lambda (Data Validation)\",\"Sagemaker Training Job\"],\"description\":\"All Lambda invocations and all SageMaker training jobs mount the same EFS access point with a single shared POSIX uid/gid (1000) and no per-job subdirectory isolation. A malicious or compromised training job for one data scientist's job can read or tamper with another job's preprocessed features, checkpoints, or shared file system contents.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Malicious Training Data / Deserialization Attack via Data Validation Lambda\",\"components\":[\"Lambda (Data Validation)\",\"Training Data S3 Bucket\",\"Sagemaker Processing Job\"],\"description\":\"The Data Validation Lambda accepts user-submitted data through the API and writes it to S3/EFS for downstream SageMaker Processing to consume; if validation doesn't strictly sanitize file formats (e.g., pickle, numpy, custom serializers commonly used in ML pipelines), an attacker can craft a payload that achieves code execution inside the Lambda or the downstream processing container, pivoting further into the VPC using the Lambda's or SageMaker role's permissions.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"CloudWatch Logs Full Access Causes Sensitive Data Leakage and Cross-Workload Log Tampering\",\"components\":[\"SageMakerExecutionRole\",\"Cloudwatch (Training Metrics/Logs)\"],\"description\":\"The SageMaker role has CloudWatchLogsFullAccess (not scoped to its own log groups), combined with API Gateway dataTraceEnabled=true which logs full request/response bodies. This can cause secrets or PII submitted via the API to be written into logs, and the overprivileged role could read or delete log groups belonging to unrelated workloads in the same account, undermining audit trails.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Repudiation\"]},{\"name\":\"Permissive CORS and Missing Request Validation on API Gateway\",\"components\":[\"APIGateway (Training API)\"],\"description\":\"defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS, and API Gateway request validation (APIG2) is explicitly suppressed via cdk-nag. A malicious website can perform cross-origin requests against the training API from a victim's authenticated browser session (if cookies/credentials are ever used) and submit malformed payloads that bypass expected schema checks, increasing the Lambda's attack surface.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Confused Deputy via Overly Broad SageMaker EC2 ENI Permissions\",\"components\":[\"SageMakerExecutionRole\",\"VPC Security Groups\"],\"description\":\"The role is granted ec2:CreateNetworkInterface/DeleteNetworkInterface etc. across all subnets and security groups in the account (resources use wildcard ARNs with only region/account scoping), not restricted to the ML VPC's specific subnets/SGs. A compromised training job could potentially attach ENIs in other subnets/security groups within the account, extending network reach beyond the intended isolated training VPC.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"SNS Notification Topic Spoofing/Subscription Hijacking\",\"components\":[\"SNS (Training Notifications)\",\"Users (Data Scientists)\"],\"description\":\"The SNS topic has no resource policy restricting Publish to only the SageMaker role, and subscription management isn't locked down; an attacker with sns:Subscribe or sns:Publish permissions elsewhere in the account could subscribe to receive training status updates (information disclosure about job progress/model names) or publish spoofed completion/failure notifications to mislead data scientists into trusting malicious model artifacts.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"Single NAT Gateway as Availability and Exfiltration Chokepoint\",\"components\":[\"NAT Gateway\",\"VPC (private subnets)\",\"Sagemaker Training Job\",\"Lambda (Data Validation)\"],\"description\":\"The VPC is configured with natGateways:1, meaning all private-subnet egress (SageMaker job package downloads, Lambda outbound calls, EFS mount helper calls) funnels through a single NAT. This is both a denial-of-service single point of failure and, absent VPC endpoints/egress filtering, a path through which a compromised training job could exfiltrate stolen data to an external attacker-controlled endpoint.\",\"stride\":[\"Denial of Service\",\"Information Disclosure\"]},{\"name\":\"Lack of Per-Job IAM Scoping Enables Lateral Movement Between Training Jobs\",\"components\":[\"SageMakerExecutionRole\",\"Sagemaker Training Job\",\"Sagemaker HPO Job\",\"Sagemaker Inference\"],\"description\":\"A single shared SageMakerExecutionRole is used for all training, HPO, processing, and inference workloads rather than per-job scoped roles/conditions. Compromise of any one data scientist's training script grants the same broad S3/EFS/CloudWatch permissions as every other job, enabling lateral movement across all tenants' data and models in the platform.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"DynamoDB Metadata Tampering Undermines Training Provenance\",\"components\":[\"Dynamodb (Training Metadata)\",\"SageMakerExecutionRole\"],\"description\":\"The SageMaker role has full read/write on the Training Metadata table with no field-level or condition-based restrictions, so a compromised training job can rewrite job metadata (e.g., falsify hyperparameters, metrics, or approval status) to make a poisoned model appear to have passed validation, undermining downstream trust in model lineage.\",\"stride\":[\"Tampering\",\"Repudiation\"]},{\"name\":\"Dead Letter Queue / SQS Message Content Disclosure\",\"components\":[\"SQS (Job Queue)\",\"SQS (DLQ)\"],\"description\":\"Training job messages (potentially containing hyperparameters, S3 paths, or data scientist identifiers) sitting in the FIFO queue and its DLQ use only SQS-managed encryption with no explicit access policy restricting which roles/principals can receive messages; combined with the broad SageMaker role permissions to send/consume, other workloads or compromised identities with sqs:ReceiveMessage could read sensitive job configuration data and replay/resubmit jobs.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Resource Wildcards in EFS/IAM Policies Allow Access Point Impersonation\",\"components\":[\"SageMakerExecutionRole\",\"DataValidationLambdaRole\",\"EFS Access Point\"],\"description\":\"The IAM policy conditionally restricts EFS access using a wildcard AccessPointArn pattern (`access-point/*`) rather than the specific access point ARN, and cdk-nag IAM5 findings are blanket-suppressed. If additional access points are later created in the same filesystem/account, both the Lambda and SageMaker roles could mount them without explicit re-authorization, broadening unintended data access.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Missing WAF/Rate Limiting Enables API Gateway Abuse and DoS\",\"components\":[\"APIGateway (Training API)\",\"Lambda (Data Validation)\",\"SQS (Job Queue)\"],\"description\":\"No AWS WAF or usage-plan/throttling is configured in front of the REGIONAL API Gateway endpoint; an attacker (especially combined with the missing authorizer) can flood the /submit-training endpoint, driving excessive Lambda invocations, SQS messages, and ultimately expensive SageMaker training job launches, causing both service disruption and significant cost-based denial of service.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Lack of Model/Data Integrity Verification Before Deployment\",\"components\":[\"Model Artifacts S3 Bucket\",\"Sagemaker Model Inference\"],\"description\":\"Artifacts flow directly from the training/HPO jobs to the Model Artifacts bucket and then to the Inference endpoint deployment step with no checksum verification, signing, or manual approval gate modeled in the architecture. This allows any successful tampering upstream (compromised training job, poisoned dependency, or bucket write by an over-scoped identity) to propagate undetected into the production inference endpoint serving real users.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13431,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5499,
+    "output_tokens_details": {
+     "thinking_tokens": 1280
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13431,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5499,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13431,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13431
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

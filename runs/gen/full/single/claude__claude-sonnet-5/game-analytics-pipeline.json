@@ -1,0 +1,264 @@
+{
+ "system": "game-analytics-pipeline",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Cognito self-signup abuse for telemetry injection/poisoning",
+   "components": [
+    "Cognito User Pool",
+    "API Gateway",
+    "Kinesis Data Stream"
+   ],
+   "description": "self-signup is enabled with only email verification and no MFA/bot protection, so any attacker can register a Cognito identity, obtain a valid JWT, and call the /events endpoint as a 'legitimate' authenticated client. They can then flood the pipeline with forged game telemetry, poisoning downstream Athena queries, QuickSight dashboards, and the DynamoDB GameState table.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated payload injection via direct API Gateway\u2192Kinesis integration",
+   "components": [
+    "API Gateway",
+    "Kinesis Data Stream",
+    "Processing Lambda",
+    "EMR",
+    "Athena"
+   ],
+   "description": "The AwsIntegration passes the raw request body straight into Kinesis ($util.base64Encode($input.json('$'))) with no JSON schema/model validation, request validators, or size limits. Malicious or malformed records can crash the downstream Lambda/Flink consumers, break Athena table schemas (SerDe errors), or embed script payloads that later render in QuickSight dashboards as stored XSS.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EMR cluster compromise and credential theft",
+   "components": [
+    "EMR Processing Cluster",
+    "EMR Instance Profile Role",
+    "Raw Data S3 Bucket",
+    "Processed Data S3 Bucket"
+   ],
+   "description": "The CfnCluster is deployed with visibleToAllUsers=true, no explicit subnet (default VPC, likely public), no encryption-at-rest/in-transit config, and no enforced termination protection. If an attacker reaches the master/core nodes (e.g., via exposed Spark/YARN UI or SSH if a key is later added) they can query the EC2 instance metadata service for the EMRInstanceProfileRole credentials, which have read access to the raw bucket and read/write to the processed bucket \u2014 enabling full exfiltration and tampering of all telemetry data.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly broad IAM grants expand blast radius",
+   "components": [
+    "FirehoseDeliveryRole",
+    "ProcessingLambdaRole",
+    "EMRInstanceProfileRole",
+    "KinesisAnalyticsRole"
+   ],
+   "description": "Firehose is granted grantReadWrite (not write-only) on the raw bucket, the processing Lambda gets grantReadWriteData on the full GameStateTable, and EMR/KDA roles get broad bucket read/write rather than scoped prefixes. Compromise of any single one of these components (e.g., a vulnerable Lambda dependency) grants an attacker far more data access/tampering capability than that component's function requires.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Firehose S3 delivery configured with explicit NoEncryption",
+   "components": [
+    "Kinesis Data Firehose",
+    "Raw Data S3 Bucket"
+   ],
+   "description": "firehoseStream.s3DestinationConfiguration sets encryptionConfiguration.noEncryptionConfig = 'NoEncryption', relying solely on the bucket's default SSE-S3 setting. Any future bucket-level misconfiguration, replication to another bucket without default encryption, or use of a different destination would leave raw game telemetry unencrypted at rest with no Firehose-level compensating control.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No API Gateway throttling/usage plan enables ingestion DoS and cost exhaustion",
+   "components": [
+    "API Gateway",
+    "Kinesis Data Stream",
+    "Processing Lambda"
+   ],
+   "description": "No UsagePlan, throttling, or WAF is attached to the REST API. An attacker (or a compromised/legitimate Cognito account) can flood the /events endpoint, exceeding the single Kinesis shard's capacity (causing ProvisionedThroughputExceeded for all legitimate clients) while driving up Lambda invocation, DynamoDB on-demand, and S3 storage costs \u2014 an economic denial-of-service.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge rule allows event-log spoofing/injection",
+   "components": [
+    "EventBridge Event Bus",
+    "CloudWatch Logs",
+    "LogAllEventsRule"
+   ],
+   "description": "The LogAllEventsRule event pattern only filters on account (not on a specific source/detail-type allowlist), so any IAM principal in the account later granted events:PutEvents on this bus (or one compromised) can inject arbitrary fabricated events into the monitoring log stream. This pollutes the audit trail used for incident response, enabling an attacker to hide real activity or frame other components \u2014 undermining non-repudiation.",
+   "stride": [
+    "Spoofing",
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Verbose API Gateway logging captures sensitive tokens/PII",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled is true for all non-prod stages, causing full request/response bodies (including the Cognito Authorization header and raw telemetry payloads, which may contain PII) to be written to CloudWatch Logs. Anyone with logs:GetLogEvents on that log group (a broader set of IAM principals than those with direct API access) can harvest JWTs for replay or exfiltrate player PII.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Stolen/replayed Cognito JWT from mobile game client",
+   "components": [
+    "Game Clients (Mobile)",
+    "Cognito User Pool",
+    "API Gateway"
+   ],
+   "description": "Game clients embed and use Cognito SRP tokens directly from a mobile app; if the device is rooted/decompiled or traffic is intercepted, an attacker can extract the access token and replay it against the API Gateway /events endpoint from anywhere, injecting arbitrary telemetry or impersonating the player's game-state writes without needing original credentials.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing network isolation / public exposure for processing tier",
+   "components": [
+    "EMR Processing Cluster",
+    "Kinesis Data Analytics (Flink)",
+    "Lambda Processing Function"
+   ],
+   "description": "No VPC, security groups, or VPC endpoints are defined for EMR/KDA/Lambda; EMR in particular launches into the default VPC's likely-public subnets. This increases the attack surface for SSRF-to-IMDS credential theft, unauthorized network access to Spark/YARN web UIs, and traffic interception compared to a properly isolated private-subnet + VPC-endpoint design.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unprotected direct developer access to DynamoDB GameState",
+   "components": [
+    "DynamoDB GameState Table",
+    "Game Developers"
+   ],
+   "description": "The diagram shows developers consuming GameState directly (trust_flow), implying broad read/write access paths (e.g., via console/SDK) to the full table rather than scoped, audited APIs. A compromised developer credential or overprivileged IAM policy lets an attacker read all players' state or tamper with game economy/progress data (cheating) at scale.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvetted/placeholder Flink application code supply chain",
+   "components": [
+    "Kinesis Data Analytics (Flink)",
+    "KinesisAnalyticsRole"
+   ],
+   "description": "The CfnApplicationV2 codeContentType is PLAINTEXT with placeholder SQL/Flink pointer content; in a real deployment the Flink JAR is pulled from an S3 location with no mention of code signing, checksum verification, or restrictive bucket policy. If that artifact bucket/object is writable by a broader set of principals, an attacker can substitute malicious processing code that runs under kdaRole's permissions (read Kinesis, read/write processed bucket).",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EMR logs commingled with raw data bucket enabling log/data confusion",
+   "components": [
+    "EMR Processing Cluster",
+    "Raw Data S3 Bucket"
+   ],
+   "description": "logUri points EMR step/application logs into the same rawDataBucket used for telemetry ingestion (under emr-logs/ prefix). Anyone with read access to the raw bucket (broadly granted to the EMR instance role and Firehose role) can read cluster debug logs that may contain stack traces, internal hostnames, or credentials, aiding further reconnaissance.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of row/column-level security in Athena/QuickSight analytics layer",
+   "components": [
+    "Athena Workgroup",
+    "QuickSight",
+    "Processed Data S3 Bucket"
+   ],
+   "description": "The Athena workgroup and QuickSight dashboards query the entire processedDataBucket without any mention of row-level security, column masking, or per-tenant partitioning/IAM scoping. Any data analyst granted dashboard access can view all players'/games' processed telemetry, including data they shouldn't have visibility into, violating least privilege and potential data-protection regulations.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EMR termination protection not actually enforced",
+   "components": [
+    "EMR Processing Cluster"
+   ],
+   "description": "The code comments explicitly note that CfnCluster does not support the terminationProtected boolean directly, so despite the enableEmrTerminationProtection flag, the cluster can be terminated by any principal with emr:TerminateJobFlows permission. An attacker (or accidental automation) terminating the cluster mid-job causes loss of in-flight processing and processed-data gaps.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared single Kinesis stream without tenant/source isolation",
+   "components": [
+    "Kinesis Data Stream",
+    "Game Clients",
+    "Backend Services"
+   ],
+   "description": "All game clients and backend services write to one shared realTimeStream using the API request ID as partition key, with no per-tenant stream, source validation, or record-level provenance tagging. A compromised or malicious client can inject records that are indistinguishable from legitimate backend-service data, enabling cross-tenant data mixing and making it hard to attribute or filter malicious records downstream.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Firehose/Kinesis IAM role error-log path exposes delivery stream internals",
+   "components": [
+    "FirehoseDeliveryRole",
+    "CloudWatch Logs"
+   ],
+   "description": "The Firehose role is granted logs:PutLogEvents etc. scoped to its own log group, but combined with grantReadWrite on the raw bucket, a compromised Firehose execution context (e.g., via a future misconfiguration allowing role assumption) could both read historical raw data and write arbitrary objects, including overwriting legitimate telemetry history (tampering with forensic raw data).",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Cognito self-signup abuse for telemetry injection/poisoning\", \"components\": [\"Cognito User Pool\", \"API Gateway\", \"Kinesis Data Stream\"], \"description\": \"self-signup is enabled with only email verification and no MFA/bot protection, so any attacker can register a Cognito identity, obtain a valid JWT, and call the /events endpoint as a 'legitimate' authenticated client. They can then flood the pipeline with forged game telemetry, poisoning downstream Athena queries, QuickSight dashboards, and the DynamoDB GameState table.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Unvalidated payload injection via direct API Gateway\u2192Kinesis integration\", \"components\": [\"API Gateway\", \"Kinesis Data Stream\", \"Processing Lambda\", \"EMR\", \"Athena\"], \"description\": \"The AwsIntegration passes the raw request body straight into Kinesis ($util.base64Encode($input.json('$'))) with no JSON schema/model validation, request validators, or size limits. Malicious or malformed records can crash the downstream Lambda/Flink consumers, break Athena table schemas (SerDe errors), or embed script payloads that later render in QuickSight dashboards as stored XSS.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"EMR cluster compromise and credential theft\", \"components\": [\"EMR Processing Cluster\", \"EMR Instance Profile Role\", \"Raw Data S3 Bucket\", \"Processed Data S3 Bucket\"], \"description\": \"The CfnCluster is deployed with visibleToAllUsers=true, no explicit subnet (default VPC, likely public), no encryption-at-rest/in-transit config, and no enforced termination protection. If an attacker reaches the master/core nodes (e.g., via exposed Spark/YARN UI or SSH if a key is later added) they can query the EC2 instance metadata service for the EMRInstanceProfileRole credentials, which have read access to the raw bucket and read/write to the processed bucket \u2014 enabling full exfiltration and tampering of all telemetry data.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Overly broad IAM grants expand blast radius\", \"components\": [\"FirehoseDeliveryRole\", \"ProcessingLambdaRole\", \"EMRInstanceProfileRole\", \"KinesisAnalyticsRole\"], \"description\": \"Firehose is granted grantReadWrite (not write-only) on the raw bucket, the processing Lambda gets grantReadWriteData on the full GameStateTable, and EMR/KDA roles get broad bucket read/write rather than scoped prefixes. Compromise of any single one of these components (e.g., a vulnerable Lambda dependency) grants an attacker far more data access/tampering capability than that component's function requires.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Firehose S3 delivery configured with explicit NoEncryption\", \"components\": [\"Kinesis Data Firehose\", \"Raw Data S3 Bucket\"], \"description\": \"firehoseStream.s3DestinationConfiguration sets encryptionConfiguration.noEncryptionConfig = 'NoEncryption', relying solely on the bucket's default SSE-S3 setting. Any future bucket-level misconfiguration, replication to another bucket without default encryption, or use of a different destination would leave raw game telemetry unencrypted at rest with no Firehose-level compensating control.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No API Gateway throttling/usage plan enables ingestion DoS and cost exhaustion\", \"components\": [\"API Gateway\", \"Kinesis Data Stream\", \"Processing Lambda\"], \"description\": \"No UsagePlan, throttling, or WAF is attached to the REST API. An attacker (or a compromised/legitimate Cognito account) can flood the /events endpoint, exceeding the single Kinesis shard's capacity (causing ProvisionedThroughputExceeded for all legitimate clients) while driving up Lambda invocation, DynamoDB on-demand, and S3 storage costs \u2014 an economic denial-of-service.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"EventBridge rule allows event-log spoofing/injection\", \"components\": [\"EventBridge Event Bus\", \"CloudWatch Logs\", \"LogAllEventsRule\"], \"description\": \"The LogAllEventsRule event pattern only filters on account (not on a specific source/detail-type allowlist), so any IAM principal in the account later granted events:PutEvents on this bus (or one compromised) can inject arbitrary fabricated events into the monitoring log stream. This pollutes the audit trail used for incident response, enabling an attacker to hide real activity or frame other components \u2014 undermining non-repudiation.\", \"stride\": [\"Spoofing\", \"Repudiation\", \"Tampering\"]}, {\"name\": \"Verbose API Gateway logging captures sensitive tokens/PII\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled is true for all non-prod stages, causing full request/response bodies (including the Cognito Authorization header and raw telemetry payloads, which may contain PII) to be written to CloudWatch Logs. Anyone with logs:GetLogEvents on that log group (a broader set of IAM principals than those with direct API access) can harvest JWTs for replay or exfiltrate player PII.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Stolen/replayed Cognito JWT from mobile game client\", \"components\": [\"Game Clients (Mobile)\", \"Cognito User Pool\", \"API Gateway\"], \"description\": \"Game clients embed and use Cognito SRP tokens directly from a mobile app; if the device is rooted/decompiled or traffic is intercepted, an attacker can extract the access token and replay it against the API Gateway /events endpoint from anywhere, injecting arbitrary telemetry or impersonating the player's game-state writes without needing original credentials.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Missing network isolation / public exposure for processing tier\", \"components\": [\"EMR Processing Cluster\", \"Kinesis Data Analytics (Flink)\", \"Lambda Processing Function\"], \"description\": \"No VPC, security groups, or VPC endpoints are defined for EMR/KDA/Lambda; EMR in particular launches into the default VPC's likely-public subnets. This increases the attack surface for SSRF-to-IMDS credential theft, unauthorized network access to Spark/YARN web UIs, and traffic interception compared to a properly isolated private-subnet + VPC-endpoint design.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unprotected direct developer access to DynamoDB GameState\", \"components\": [\"DynamoDB GameState Table\", \"Game Developers\"], \"description\": \"The diagram shows developers consuming GameState directly (trust_flow), implying broad read/write access paths (e.g., via console/SDK) to the full table rather than scoped, audited APIs. A compromised developer credential or overprivileged IAM policy lets an attacker read all players' state or tamper with game economy/progress data (cheating) at scale.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unvetted/placeholder Flink application code supply chain\", \"components\": [\"Kinesis Data Analytics (Flink)\", \"KinesisAnalyticsRole\"], \"description\": \"The CfnApplicationV2 codeContentType is PLAINTEXT with placeholder SQL/Flink pointer content; in a real deployment the Flink JAR is pulled from an S3 location with no mention of code signing, checksum verification, or restrictive bucket policy. If that artifact bucket/object is writable by a broader set of principals, an attacker can substitute malicious processing code that runs under kdaRole's permissions (read Kinesis, read/write processed bucket).\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"EMR logs commingled with raw data bucket enabling log/data confusion\", \"components\": [\"EMR Processing Cluster\", \"Raw Data S3 Bucket\"], \"description\": \"logUri points EMR step/application logs into the same rawDataBucket used for telemetry ingestion (under emr-logs/ prefix). Anyone with read access to the raw bucket (broadly granted to the EMR instance role and Firehose role) can read cluster debug logs that may contain stack traces, internal hostnames, or credentials, aiding further reconnaissance.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lack of row/column-level security in Athena/QuickSight analytics layer\", \"components\": [\"Athena Workgroup\", \"QuickSight\", \"Processed Data S3 Bucket\"], \"description\": \"The Athena workgroup and QuickSight dashboards query the entire processedDataBucket without any mention of row-level security, column masking, or per-tenant partitioning/IAM scoping. Any data analyst granted dashboard access can view all players'/games' processed telemetry, including data they shouldn't have visibility into, violating least privilege and potential data-protection regulations.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"EMR termination protection not actually enforced\", \"components\": [\"EMR Processing Cluster\"], \"description\": \"The code comments explicitly note that CfnCluster does not support the terminationProtected boolean directly, so despite the enableEmrTerminationProtection flag, the cluster can be terminated by any principal with emr:TerminateJobFlows permission. An attacker (or accidental automation) terminating the cluster mid-job causes loss of in-flight processing and processed-data gaps.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Shared single Kinesis stream without tenant/source isolation\", \"components\": [\"Kinesis Data Stream\", \"Game Clients\", \"Backend Services\"], \"description\": \"All game clients and backend services write to one shared realTimeStream using the API request ID as partition key, with no per-tenant stream, source validation, or record-level provenance tagging. A compromised or malicious client can inject records that are indistinguishable from legitimate backend-service data, enabling cross-tenant data mixing and making it hard to attribute or filter malicious records downstream.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Firehose/Kinesis IAM role error-log path exposes delivery stream internals\", \"components\": [\"FirehoseDeliveryRole\", \"CloudWatch Logs\"], \"description\": \"The Firehose role is granted logs:PutLogEvents etc. scoped to its own log group, but combined with grantReadWrite on the raw bucket, a compromised Firehose execution context (e.g., via a future misconfiguration allowing role assumption) could both read historical raw data and write arbitrary objects, including overwriting legitimate telemetry history (tampering with forensic raw data).\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12190,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7119,
+    "output_tokens_details": {
+     "thinking_tokens": 3301
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12190,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7119,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12190,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12190
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

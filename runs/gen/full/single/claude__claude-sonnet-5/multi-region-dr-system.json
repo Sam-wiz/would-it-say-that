@@ -1,0 +1,276 @@
+{
+ "system": "multi-region-dr-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Cross-region replication of ransomware/corrupted data poisons all DR copies",
+   "components": [
+    "S3 Primary/Replica/DR buinkets (CRR)",
+    "Aurora Global Database (Primary/Backup/DR)",
+    "DynamoDB Global Tables (Primary/Backup/DR)"
+   ],
+   "description": "An attacker who compromises the primary region (e.g., via a compromised EC2/ECS/Lambda IAM role) can encrypt, delete, or tamper with objects/rows in the primary S3 bucket, Aurora cluster, or DynamoDB table; S3 CRR, Aurora Global Database, and DynamoDB Global Tables will automatically and near-instantly propagate the malicious writes/deletes to the Backup and DR regions. This defeats the entire purpose of the multi-region DR design because all three copies become corrupted before detection.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad IAM role grants enable cross-service lateral movement",
+   "components": [
+    "EC2 instance roles",
+    "ECS task role",
+    "Lambda execution role (Backup/Failover/Recovery Handler)",
+    "S3 buckets",
+    "DynamoDB tables",
+    "Aurora clusters",
+    "KMS keys"
+   ],
+   "description": "Every compute role in the stack (EC2 instance role, ECS taskRole, Lambda role) is granted grantReadWrite on S3, grantReadWriteData on DynamoDB, grantConnect on Aurora, and KMS encrypt/decrypt with no scoping to specific prefixes/tables/actions. A single compromised EC2 instance (e.g., via a web app RCE behind the ALB) or Lambda therefore gets broad read/write/decrypt access to all regional data stores, enabling data exfiltration or mass tampering.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ALB serves plaintext HTTP with no TLS or WAF",
+   "components": [
+    "Primary/Backup/DR ALB",
+    "Route 53",
+    "AWS Shield"
+   ],
+   "description": "The listener is configured only on port 80 (HTTP) with no HTTPS listener/certificate and no AWS WAF WebACL attached; AWS Shield Standard only mitigates network/transport-layer DDoS, not application-layer attacks. This exposes the application to credential sniffing/MITM, session hijacking, and unmitigated SQLi/XSS/L7 attacks against the EC2/ECS backends.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Destructive removal policies on backup stores and KMS keys cause permanent data loss",
+   "components": [
+    "S3 Primary/Backup/DR buckets (autoDeleteObjects/RemovalPolicy.DESTROY)",
+    "Aurora clusters (RemovalPolicy.DESTROY)",
+    "KMS keys (RemovalPolicy.DESTROY)"
+   ],
+   "description": "All S3 buckets, Aurora clusters, and per-region KMS keys are configured with RemovalPolicy.DESTROY and autoDeleteObjects:true. A malicious or accidental `cdk destroy`/stack update (e.g., by a compromised CI/CD credential) irreversibly deletes backup data and the KMS keys needed to decrypt remaining encrypted data in all three regions, permanently destroying the disaster-recovery capability.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Single CDK/CI-CD pipeline deploys and controls all three DR regions",
+   "components": [
+    "cdk.ts MultiRegionDRStack (Primary/Backup/DR stack instances)",
+    "CI/CD deployment credentials"
+   ],
+   "description": "Because one CDK app synthesizes and deploys MultiRegionDRStack-Primary, -Backup, and -DR, a single compromised deployment identity (CI/CD token, developer AWS credentials) can simultaneously modify or tear down infrastructure in all three regions at once. This creates a single point of failure that eliminates the regional isolation the DR architecture is meant to provide.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Route 53 failover/health-check manipulation forces unwanted traffic shift",
+   "components": [
+    "Route 53",
+    "Primary/Backup/DR ALB health checks"
+   ],
+   "description": "If Route 53 health checks rely on the same public ALB endpoint being probed, an attacker could DoS or selectively block the health-check path (e.g., via an IP-based ACL bypass or targeted flood) to make Route 53 believe the primary region is unhealthy, triggering failover to the Backup/DR region at a time of the attacker's choosing, causing load concentration or routing to a less-hardened region.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Database security groups trust entire application/compute tier broadly",
+   "components": [
+    "dbSg (Aurora security group)",
+    "ec2Sg",
+    "ecsSg",
+    "Lambda security group"
+   ],
+   "description": "The dbSg allows inbound PostgreSQL/MySQL (5432/3306) from the entire ec2Sg, ecsSg, and the Lambda security group rather than from specific least-privilege sources, and allowAllOutbound is true on most SGs. Any single compromised EC2 instance, ECS task, or Lambda in the region can directly reach and attempt to authenticate against the Aurora cluster, widening the blast radius of a single compute compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No AWS WAF on CloudFront/ALB despite internet-facing load balancers",
+   "components": [
+    "Primary/Backup/DR ALB",
+    "AWS Shield"
+   ],
+   "description": "The architecture relies on Shield (DDoS) and Route 53 alone to protect public endpoints; there is no WAF WebACL filtering requests to the ALBs. This leaves EC2/ECS backends directly exposed to injection attacks, bot traffic, and credential-stuffing with no layer-7 rate limiting or rule-based blocking.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 cross-region replication IAM role is under-scoped / placeholder policy",
+   "components": [
+    "S3ReplicationRole",
+    "Primary S3 bucket",
+    "Backup/DR S3 buckets"
+   ],
+   "description": "The S3ReplicationRole is created with an assumedBy of s3.amazonaws.com but the CDK comments note the replication policy granting access to destination bucket ARNs is not fully defined; if later implemented with wildcard destination ARNs or excessive s3:* actions, a compromised or misconfigured replication configuration could let data be replicated to or read from unintended buckets, or let an attacker hijack replication to exfiltrate backup data.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "KMS key policies allow broad encrypt/decrypt without strict condition scoping",
+   "components": [
+    "Per-region KMS keys",
+    "EC2/ECS/Lambda IAM roles"
+   ],
+   "description": "kmsKey.grantEncryptDecrypt is applied broadly to every EC2 instance role, ECS task role, and Lambda role in the region without resource/condition constraints (e.g., encryption context). Any one of these compromised identities can decrypt all KMS-protected data (S3 objects, Aurora storage, environment variables) in that region, turning a single compute compromise into a full regional data-disclosure event.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EC2 instances rely on AmazonSSMManagedInstanceCore with no additional restriction",
+   "components": [
+    "EC2 instance IAM roles (primary_ec2, backup_ec2, dr_ec2 ASG)"
+   ],
+   "description": "Each EC2 instance role attaches the broad AWS-managed SSM policy, allowing Systems Manager Session Manager / Run Command access. If an attacker obtains instance credentials via IMDS SSRF (IMDSv1 not explicitly disabled) or a stolen role, they can use SSM to execute arbitrary commands on the instance, pivoting further into the VPC.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway per region is a DoS/availability target",
+   "components": [
+    "VPC NAT Gateway (natGateways:1 per region)",
+    "Private-app subnet EC2/ECS/Lambda"
+   ],
+   "description": "Each regional VPC is provisioned with only one NAT Gateway for all private-subnet egress traffic across all AZs. Flooding or exhausting this single NAT Gateway (e.g., via compromised instances generating outbound traffic, or a targeted network attack) can cut off all compute tiers' internet/API access in that region, impacting failover automation (Lambda calling AWS APIs) exactly when it's needed most.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ALB access logs and absence of centralized CloudTrail hinder incident detection",
+   "components": [
+    "albLogBucket",
+    "Primary/Backup/DR ALBs",
+    "AWS CloudTrail (not configured)"
+   ],
+   "description": "While ALB access logs are captured to an S3 bucket, the IaC does not configure organization-wide CloudTrail, GuardDuty, or centralized log aggregation across the three regions. During a cross-region attack or failover event, the lack of consolidated, tamper-evident audit logs makes it difficult to reconstruct attacker actions or prove non-repudiation of administrative changes (e.g., who deleted the Aurora cluster).",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Default/placeholder ALB target group accepts IP-type targets without validation",
+   "components": [
+    "defaultTargetGroup (TargetType.IP)",
+    "Primary/Backup/DR ALB listener"
+   ],
+   "description": "The ALB listener is wired to a default target group of TargetType.IP with no registered targets and no explicit restriction on which IPs can be registered later by automation. If the deployment/CI pipeline or a compromised automation script registers an attacker-controlled IP as a healthy target, user traffic routed through the public ALB could be silently proxied to attacker infrastructure.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No database credential rotation / Secrets Manager integration for Aurora",
+   "components": [
+    "Aurora Primary/Replica/DR clusters"
+   ],
+   "description": "The DatabaseCluster constructs do not reference aws_rds.Credentials backed by Secrets Manager with rotation; default master credential generation and lack of automated rotation increase the risk that long-lived database credentials, if leaked (e.g., via a compromised Lambda environment variable or EC2 instance), remain valid indefinitely and grant persistent database access across regions.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lambda handlers with VPC + broad data-plane permissions as a high-value pivot",
+   "components": [
+    "Backup Handler Lambda",
+    "Failover Handler Lambda",
+    "Recovery Handler Lambda"
+   ],
+   "description": "Each region's Lambda function runs inside the VPC with permissions to read/write S3, read/write DynamoDB, connect to Aurora, and decrypt via KMS, combined with a currently placeholder inline handler that would be replaced by real failover/recovery logic. If the function code or its deployment package is tampered with (supply-chain compromise of the build pipeline), the attacker inherits a single Lambda identity with cross-store, cross-tier access used specifically during sensitive failover/recovery operations.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB Global Table replication lacks conflict/validation controls enabling silent data integrity attacks",
+   "components": [
+    "DynamoDB Primary table (replicationRegions)",
+    "Backup/DR DynamoDB replicas"
+   ],
+   "description": "DynamoDB Global Tables use last-writer-wins replication with no application-level integrity checks; an attacker with write access to any replica (via a compromised role in any of the three regions) can inject or overwrite records that propagate globally, and because all regions accept writes, the point of compromise may be hard to trace back to a specific region.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Aurora data layer reachable from multiple compute tiers without network segmentation between environments",
+   "components": [
+    "dbSg",
+    "Primary/Backup/DR private-db subnets"
+   ],
+   "description": "The private-db subnets (PRIVATE_ISOLATED) are correctly isolated from the internet, but the security group model grants uniform DB access to all compute tiers (EC2, ECS, Lambda) rather than segmenting per-application access, meaning a vulnerability in any single service component in the region provides a direct network path to the regional database engine.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Cross-region replication of ransomware/corrupted data poisons all DR copies\", \"components\": [\"S3 Primary/Replica/DR buinkets (CRR)\", \"Aurora Global Database (Primary/Backup/DR)\", \"DynamoDB Global Tables (Primary/Backup/DR)\"], \"description\": \"An attacker who compromises the primary region (e.g., via a compromised EC2/ECS/Lambda IAM role) can encrypt, delete, or tamper with objects/rows in the primary S3 bucket, Aurora cluster, or DynamoDB table; S3 CRR, Aurora Global Database, and DynamoDB Global Tables will automatically and near-instantly propagate the malicious writes/deletes to the Backup and DR regions. This defeats the entire purpose of the multi-region DR design because all three copies become corrupted before detection.\", \"stride\": [\"Tampering\", \"Denial of Service\"]},{\"name\": \"Overly broad IAM role grants enable cross-service lateral movement\", \"components\": [\"EC2 instance roles\", \"ECS task role\", \"Lambda execution role (Backup/Failover/Recovery Handler)\", \"S3 buckets\", \"DynamoDB tables\", \"Aurora clusters\", \"KMS keys\"], \"description\": \"Every compute role in the stack (EC2 instance role, ECS taskRole, Lambda role) is granted grantReadWrite on S3, grantReadWriteData on DynamoDB, grantConnect on Aurora, and KMS encrypt/decrypt with no scoping to specific prefixes/tables/actions. A single compromised EC2 instance (e.g., via a web app RCE behind the ALB) or Lambda therefore gets broad read/write/decrypt access to all regional data stores, enabling data exfiltration or mass tampering.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]},{\"name\": \"ALB serves plaintext HTTP with no TLS or WAF\", \"components\": [\"Primary/Backup/DR ALB\", \"Route 53\", \"AWS Shield\"], \"description\": \"The listener is configured only on port 80 (HTTP) with no HTTPS listener/certificate and no AWS WAF WebACL attached; AWS Shield Standard only mitigates network/transport-layer DDoS, not application-layer attacks. This exposes the application to credential sniffing/MITM, session hijacking, and unmitigated SQLi/XSS/L7 attacks against the EC2/ECS backends.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]},{\"name\": \"Destructive removal policies on backup stores and KMS keys cause permanent data loss\", \"components\": [\"S3 Primary/Backup/DR buckets (autoDeleteObjects/RemovalPolicy.DESTROY)\", \"Aurora clusters (RemovalPolicy.DESTROY)\", \"KMS keys (RemovalPolicy.DESTROY)\"], \"description\": \"All S3 buckets, Aurora clusters, and per-region KMS keys are configured with RemovalPolicy.DESTROY and autoDeleteObjects:true. A malicious or accidental `cdk destroy`/stack update (e.g., by a compromised CI/CD credential) irreversibly deletes backup data and the KMS keys needed to decrypt remaining encrypted data in all three regions, permanently destroying the disaster-recovery capability.\", \"stride\": [\"Denial of Service\", \"Tampering\"]},{\"name\": \"Single CDK/CI-CD pipeline deploys and controls all three DR regions\", \"components\": [\"cdk.ts MultiRegionDRStack (Primary/Backup/DR stack instances)\", \"CI/CD deployment credentials\"], \"description\": \"Because one CDK app synthesizes and deploys MultiRegionDRStack-Primary, -Backup, and -DR, a single compromised deployment identity (CI/CD token, developer AWS credentials) can simultaneously modify or tear down infrastructure in all three regions at once. This creates a single point of failure that eliminates the regional isolation the DR architecture is meant to provide.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Denial of Service\"]},{\"name\": \"Route 53 failover/health-check manipulation forces unwanted traffic shift\", \"components\": [\"Route 53\", \"Primary/Backup/DR ALB health checks\"], \"description\": \"If Route 53 health checks rely on the same public ALB endpoint being probed, an attacker could DoS or selectively block the health-check path (e.g., via an IP-based ACL bypass or targeted flood) to make Route 53 believe the primary region is unhealthy, triggering failover to the Backup/DR region at a time of the attacker's choosing, causing load concentration or routing to a less-hardened region.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]},{\"name\": \"Database security groups trust entire application/compute tier broadly\", \"components\": [\"dbSg (Aurora security group)\", \"ec2Sg\", \"ecsSg\", \"Lambda security group\"], \"description\": \"The dbSg allows inbound PostgreSQL/MySQL (5432/3306) from the entire ec2Sg, ecsSg, and the Lambda security group rather than from specific least-privilege sources, and allowAllOutbound is true on most SGs. Any single compromised EC2 instance, ECS task, or Lambda in the region can directly reach and attempt to authenticate against the Aurora cluster, widening the blast radius of a single compute compromise.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]},{\"name\": \"No AWS WAF on CloudFront/ALB despite internet-facing load balancers\", \"components\": [\"Primary/Backup/DR ALB\", \"AWS Shield\"], \"description\": \"The architecture relies on Shield (DDoS) and Route 53 alone to protect public endpoints; there is no WAF WebACL filtering requests to the ALBs. This leaves EC2/ECS backends directly exposed to injection attacks, bot traffic, and credential-stuffing with no layer-7 rate limiting or rule-based blocking.\", \"stride\": [\"Tampering\", \"Denial of Service\"]},{\"name\": \"S3 cross-region replication IAM role is under-scoped / placeholder policy\", \"components\": [\"S3ReplicationRole\", \"Primary S3 bucket\", \"Backup/DR S3 buckets\"], \"description\": \"The S3ReplicationRole is created with an assumedBy of s3.amazonaws.com but the CDK comments note the replication policy granting access to destination bucket ARNs is not fully defined; if later implemented with wildcard destination ARNs or excessive s3:* actions, a compromised or misconfigured replication configuration could let data be replicated to or read from unintended buckets, or let an attacker hijack replication to exfiltrate backup data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]},{\"name\": \"KMS key policies allow broad encrypt/decrypt without strict condition scoping\", \"components\": [\"Per-region KMS keys\", \"EC2/ECS/Lambda IAM roles\"], \"description\": \"kmsKey.grantEncryptDecrypt is applied broadly to every EC2 instance role, ECS task role, and Lambda role in the region without resource/condition constraints (e.g., encryption context). Any one of these compromised identities can decrypt all KMS-protected data (S3 objects, Aurora storage, environment variables) in that region, turning a single compute compromise into a full regional data-disclosure event.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]},{\"name\": \"EC2 instances rely on AmazonSSMManagedInstanceCore with no additional restriction\", \"components\": [\"EC2 instance IAM roles (primary_ec2, backup_ec2, dr_ec2 ASG)\"], \"description\": \"Each EC2 instance role attaches the broad AWS-managed SSM policy, allowing Systems Manager Session Manager / Run Command access. If an attacker obtains instance credentials via IMDS SSRF (IMDSv1 not explicitly disabled) or a stolen role, they can use SSM to execute arbitrary commands on the instance, pivoting further into the VPC.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]},{\"name\": \"Single NAT Gateway per region is a DoS/availability target\", \"components\": [\"VPC NAT Gateway (natGateways:1 per region)\", \"Private-app subnet EC2/ECS/Lambda\"], \"description\": \"Each regional VPC is provisioned with only one NAT Gateway for all private-subnet egress traffic across all AZs. Flooding or exhausting this single NAT Gateway (e.g., via compromised instances generating outbound traffic, or a targeted network attack) can cut off all compute tiers' internet/API access in that region, impacting failover automation (Lambda calling AWS APIs) exactly when it's needed most.\", \"stride\": [\"Denial of Service\"]},{\"name\": \"ALB access logs and absence of centralized CloudTrail hinder incident detection\", \"components\": [\"albLogBucket\", \"Primary/Backup/DR ALBs\", \"AWS CloudTrail (not configured)\"], \"description\": \"While ALB access logs are captured to an S3 bucket, the IaC does not configure organization-wide CloudTrail, GuardDuty, or centralized log aggregation across the three regions. During a cross-region attack or failover event, the lack of consolidated, tamper-evident audit logs makes it difficult to reconstruct attacker actions or prove non-repudiation of administrative changes (e.g., who deleted the Aurora cluster).\", \"stride\": [\"Repudiation\"]},{\"name\": \"Default/placeholder ALB target group accepts IP-type targets without validation\", \"components\": [\"defaultTargetGroup (TargetType.IP)\", \"Primary/Backup/DR ALB listener\"], \"description\": \"The ALB listener is wired to a default target group of TargetType.IP with no registered targets and no explicit restriction on which IPs can be registered later by automation. If the deployment/CI pipeline or a compromised automation script registers an attacker-controlled IP as a healthy target, user traffic routed through the public ALB could be silently proxied to attacker infrastructure.\", \"stride\": [\"Spoofing\", \"Tampering\"]},{\"name\": \"No database credential rotation / Secrets Manager integration for Aurora\", \"components\": [\"Aurora Primary/Replica/DR clusters\"], \"description\": \"The DatabaseCluster constructs do not reference aws_rds.Credentials backed by Secrets Manager with rotation; default master credential generation and lack of automated rotation increase the risk that long-lived database credentials, if leaked (e.g., via a compromised Lambda environment variable or EC2 instance), remain valid indefinitely and grant persistent database access across regions.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]},{\"name\": \"Lambda handlers with VPC + broad data-plane permissions as a high-value pivot\", \"components\": [\"Backup Handler Lambda\", \"Failover Handler Lambda\", \"Recovery Handler Lambda\"], \"description\": \"Each region's Lambda function runs inside the VPC with permissions to read/write S3, read/write DynamoDB, connect to Aurora, and decrypt via KMS, combined with a currently placeholder inline handler that would be replaced by real failover/recovery logic. If the function code or its deployment package is tampered with (supply-chain compromise of the build pipeline), the attacker inherits a single Lambda identity with cross-store, cross-tier access used specifically during sensitive failover/recovery operations.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},{\"name\": \"DynamoDB Global Table replication lacks conflict/validation controls enabling silent data integrity attacks\", \"components\": [\"DynamoDB Primary table (replicationRegions)\", \"Backup/DR DynamoDB replicas\"], \"description\": \"DynamoDB Global Tables use last-writer-wins replication with no application-level integrity checks; an attacker with write access to any replica (via a compromised role in any of the three regions) can inject or overwrite records that propagate globally, and because all regions accept writes, the point of compromise may be hard to trace back to a specific region.\", \"stride\": [\"Tampering\", \"Repudiation\"]},{\"name\": \"Aurora data layer reachable from multiple compute tiers without network segmentation between environments\", \"components\": [\"dbSg\", \"Primary/Backup/DR private-db subnets\"], \"description\": \"The private-db subnets (PRIVATE_ISOLATED) are correctly isolated from the internet, but the security group model grants uniform DB access to all compute tiers (EC2, ECS, Lambda) rather than segmenting per-application access, meaning a vulnerability in any single service component in the region provides a direct network path to the regional database engine.\", \"stride\": [\"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14272,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7316,
+    "output_tokens_details": {
+     "thinking_tokens": 2909
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14272,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7316,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14272,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14272
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

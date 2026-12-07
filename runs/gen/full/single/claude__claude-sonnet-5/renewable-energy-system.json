@@ -1,0 +1,293 @@
+{
+ "system": "renewable-energy-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "IoT device spoofing and telemetry injection via wildcard MQTT rule",
+   "components": [
+    "IoT Devices",
+    "MQTT Protocol",
+    "IoT Core",
+    "IoT Rules Engine",
+    "Kinesis Data Streams",
+    "Timestream"
+   ],
+   "description": "The IoT topic rule `SELECT * FROM 'iot/data'` accepts any payload published to that topic with no per-device certificate/policy scoping or schema validation enforced in the rule SQL, so a cloned or leaked device certificate (or a thing policy that is too permissive) lets an attacker publish arbitrary messages. These are pushed unchanged via `iotTopicRuleRole` into Kinesis and Timestream, poisoning raw data that later feeds SageMaker training and Grafana/QuickSight dashboards.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ETL/Flink code-execution via shared raw S3 bucket",
+   "components": [
+    "S3 Raw Data",
+    "Glue ETL",
+    "Managed Flink",
+    "Database Migration Service"
+   ],
+   "description": "Glue ETL's `scriptLocation` and the Flink application's `s3ContentLocation` both live in `s3RawDataBucket`, the same bucket that raw IoT/DMS data is written to. Any principal or pipeline bug that grants write access to that bucket (e.g., an overly broad DMS/IoT role, a misconfigured bucket policy, or a compromised upstream credential) lets an attacker overwrite `etl_script.py` or the Flink zip, achieving code execution under the Glue/Flink service roles and pivoting into `s3ProcessedDataBucket` and Redshift.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive SageMaker execution role (AmazonSageMakerFullAccess)",
+   "components": [
+    "SageMaker",
+    "IAM"
+   ],
+   "description": "`sagemakerRole` is attached the AWS-managed `AmazonSageMakerFullAccess` policy, which allows creating notebook instances and passing arbitrary IAM roles (`iam:PassRole` is implicit in many SageMaker actions). An attacker who compromises a SageMaker notebook or pipeline can launch a notebook instance, pass a more privileged role, and escalate to full account compromise, reading `s3ProcessedDataBucket` and Timestream data well beyond ML needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Publicly accessible Redshift cluster with static master username",
+   "components": [
+    "Redshift",
+    "Database Migration Service"
+   ],
+   "description": "`publiclyAccessible: !isProd` makes the Redshift cluster internet-facing in every non-prod environment, with no VPC specified (`vpc: undefined`) and a hardcoded `masterUsername: 'adminuser'`. Combined with processed renewable-energy data copied via `redshiftRole`/COPY from S3, an attacker scanning for exposed Redshift endpoints could brute-force or credential-stuff the master account and exfiltrate the full processed dataset.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lake Formation governance not actually enforced",
+   "components": [
+    "Lake Formation",
+    "Glue Catalog",
+    "Athena",
+    "QuickSight"
+   ],
+   "description": "The architecture diagram shows Lake Formation gating the Glue Catalog, but the CDK stack never defines any `CfnPermission`/LF-tag based grants \u2014 IAM principals with plain `glue:GetTable`/`s3:GetObject` can bypass intended fine-grained, column/row-level restrictions. Any Athena or QuickSight user assuming a role with catalog read rights gets unrestricted access to all cataloged renewable-energy datasets, not just their authorized subset.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unencrypted or weakly-encrypted data at rest (optional SSE-S3, no KMS CMK)",
+   "components": [
+    "S3 Raw Data",
+    "S3 Processed Data",
+    "Kinesis Data Streams",
+    "Athena"
+   ],
+   "description": "Encryption on S3 buckets and the Kinesis stream is gated entirely by the `enableEncryption` flag, defaulting to AWS-managed SSE-S3 rather than a customer-managed KMS key, so there is no key-policy-based access control or audit trail for decryption. If the flag is left false (a common dev-environment default) or KMS is skipped, an attacker with any S3 read permission (e.g., via a leaked role) can read raw sensor data and processed analytics data in clear text.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DMS/SCT credential exposure during database migration",
+   "components": [
+    "Schema Conversion Tool",
+    "Database Migration Service",
+    "S3 Raw Data",
+    "Redshift"
+   ],
+   "description": "DMS requires source-database credentials and writes directly into `s3RawDataBucket` and Redshift, but the IaC gives no indication these credentials are stored in Secrets Manager with rotation; if stored as plaintext endpoint settings or in a less-protected parameter, an attacker who compromises the DMS replication instance or its IAM role can harvest source DB credentials and pivot to on-prem/legacy systems feeding the lake.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Glue Crawler/ETL role over-broad table-level access",
+   "components": [
+    "Glue Crawler",
+    "Glue Catalog",
+    "Glue ETL"
+   ],
+   "description": "`glueEtlJobRole` is granted `glue:GetTable`, `UpdateTable`, `CreateTable` on `table/${database}/*` \u2014 i.e. every table in the catalog, not just the ones the job processes. A compromised Glue job (e.g., via the script-overwrite path above) can read/modify metadata for all tables in the data catalog, including ones later added for other business units, enabling silent schema tampering or metadata-based data exfiltration pointers.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Athena query log / result bucket information disclosure",
+   "components": [
+    "Athena",
+    "S3 Processed Data"
+   ],
+   "description": "Athena workgroup results are written to `s3://.../athena-query-results/` inside the processed bucket with only optional SSE-S3 encryption and no separate access-isolation from the processed dataset itself. Any principal with read access to `s3ProcessedDataBucket` (e.g., QuickSight's service role or a misconfigured bucket policy) can read historical query results, which may contain full result sets of sensitive queries run by other analysts.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "QuickSight/Grafana dashboard over-sharing and SPICE caching",
+   "components": [
+    "QuickSight",
+    "Managed Grafana",
+    "Athena",
+    "S3 Processed Data"
+   ],
+   "description": "QuickSight access is left as a manual post-deployment console step ('Enable QuickSight access...'), and Grafana connects to Athena without any described row-level security. Analysts or an attacker who obtains a QuickSight/Grafana viewer link can query and cache (SPICE) the entire processed dataset, then export or embed dashboards publicly, leaking renewable-energy production/consumption data that may be commercially or privacy sensitive.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "IoT Rule / Flink / Redshift roles enabling lateral movement via Timestream write",
+   "components": [
+    "IoT Rules Engine",
+    "Timestream",
+    "SageMaker"
+   ],
+   "description": "The IoT rule role can write to the Timestream table directly (`timestream:WriteRecords` on the table ARN) and that same table feeds SageMaker training. A spoofed or compromised device (see threat #1) can inject crafted time-series records with malicious dimension values (e.g. `device_id` from `${topic(3)}`), which SageMaker ingests unvalidated, enabling a training-data poisoning attack against downstream ML models used for forecasting/anomaly detection.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of Service via Kinesis/Athena resource exhaustion",
+   "components": [
+    "Kinesis Data Streams",
+    "Athena",
+    "Managed Flink"
+   ],
+   "description": "The Kinesis stream is provisioned with a single shard and no auto-scaling, and while Athena enforces a 10GB per-query scan cutoff, there is no account-level concurrency/rate limiting shown. A flood of spoofed IoT messages (per threat #1) can throttle the single Kinesis shard, backing up Flink and starving legitimate telemetry, or an attacker with Athena access can run many large queries against `s3_processed` to drive up cost and degrade availability for other analysts.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Disabled access logging undermines incident response",
+   "components": [
+    "S3 Raw Data",
+    "S3 Processed Data",
+    "Athena"
+   ],
+   "description": "Server access logging (`serverAccessLogsPrefix`) and CloudWatch metrics publishing for Athena are both conditioned on `props.enableLogging`, which defaults to false unless explicitly set via CDK context. Without this, an attacker who exfiltrates data from S3 or runs queries via Athena leaves no audit trail, making detection and forensic reconstruction of the breach significantly harder (repudiation).",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Cross-bucket log injection via S3ProcessedDataBucket logging to raw bucket",
+   "components": [
+    "S3 Raw Data",
+    "S3 Processed Data"
+   ],
+   "description": "When logging is enabled, processed-bucket access logs are written into the raw-data bucket (`serverAccessLogsBucket: s3RawDataBucket`). Any principal that can write to the raw bucket (a wider audience, including DMS/Flink roles) can potentially tamper with or flood these log objects, undermining the integrity of audit trails for the more sensitive processed dataset.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "IAM privilege sprawl across many service roles with wildcard resources",
+   "components": [
+    "IAM",
+    "Glue Crawler",
+    "Glue ETL",
+    "Flink",
+    "SageMaker",
+    "Redshift"
+   ],
+   "description": "Numerous service roles (`iotTopicRuleRole`, `flinkAppRole`, `glueCrawlerRole`, `glueEtlJobRole`, `sagemakerRole`, `redshiftRole`) are created with broad managed policies or wildcard resource ARNs rather than least-privilege, resource-scoped statements. A single compromised service (e.g., via the ETL code-overwrite threat) has multiple paths to assume broader data-plane access across S3, Glue, Timestream, and Kinesis, increasing blast radius of any one foothold.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of VPC isolation / VPC endpoints for data-in-transit",
+   "components": [
+    "Redshift",
+    "Glue ETL",
+    "S3 Raw Data",
+    "S3 Processed Data"
+   ],
+   "description": "No VPC or VPC endpoints are defined for Glue, S3, or (in non-prod) Redshift, meaning traffic between these services can traverse the public AWS backbone/internet paths rather than private links. This increases exposure to network-level interception or exfiltration via misrouted/public endpoints, particularly for the publicly accessible dev Redshift cluster.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Hardcoded/predictable resource naming enabling reconnaissance",
+   "components": [
+    "S3 Raw Data",
+    "S3 Processed Data",
+    "Redshift",
+    "Timestream"
+   ],
+   "description": "Bucket, cluster, and database names are deterministically derived from `appName-envName-account-region` with no random suffix beyond account/region, and are exposed via CloudFormation outputs (`RawDataBucketName`, `RedshiftClusterEndpoint`, etc.). An attacker who learns the naming convention from one exposed output or a leaked CDK template can predict other resource names/ARNs across environments to target IAM policies or attempt bucket-squatting/enumeration attacks.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Missing MFA/Secrets Manager rotation for Redshift master user",
+   "components": [
+    "Redshift"
+   ],
+   "description": "`masterUser.masterUsername` is hardcoded and the comment notes credentials 'should' go in Secrets Manager for production but no `masterPassword` secret or rotation schedule is actually configured in the CDK. If the default-generated secret is never rotated or is shared across environments, a leaked credential (e.g., from a misconfigured output or log) grants long-lived admin access to the full analytical warehouse.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Athena named query exposes internal schema/table naming",
+   "components": [
+    "Athena",
+    "Glue Catalog"
+   ],
+   "description": "The `ExampleAthenaQuery` named query and workgroup configuration are stored in the account and visible to any principal with `athena:GetNamedQuery` or console access to the workgroup, revealing internal table names and schema structure (`your_table_name_here` placeholder suggests real names would appear here in production). This reconnaissance information can help an attacker craft more targeted queries or identify high-value tables once broader catalog access is obtained.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"IoT device spoofing and telemetry injection via wildcard MQTT rule\",\"components\":[\"IoT Devices\",\"MQTT Protocol\",\"IoT Core\",\"IoT Rules Engine\",\"Kinesis Data Streams\",\"Timestream\"],\"description\":\"The IoT topic rule `SELECT * FROM 'iot/data'` accepts any payload published to that topic with no per-device certificate/policy scoping or schema validation enforced in the rule SQL, so a cloned or leaked device certificate (or a thing policy that is too permissive) lets an attacker publish arbitrary messages. These are pushed unchanged via `iotTopicRuleRole` into Kinesis and Timestream, poisoning raw data that later feeds SageMaker training and Grafana/QuickSight dashboards.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"ETL/Flink code-execution via shared raw S3 bucket\",\"components\":[\"S3 Raw Data\",\"Glue ETL\",\"Managed Flink\",\"Database Migration Service\"],\"description\":\"Glue ETL's `scriptLocation` and the Flink application's `s3ContentLocation` both live in `s3RawDataBucket`, the same bucket that raw IoT/DMS data is written to. Any principal or pipeline bug that grants write access to that bucket (e.g., an overly broad DMS/IoT role, a misconfigured bucket policy, or a compromised upstream credential) lets an attacker overwrite `etl_script.py` or the Flink zip, achieving code execution under the Glue/Flink service roles and pivoting into `s3ProcessedDataBucket` and Redshift.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Overly permissive SageMaker execution role (AmazonSageMakerFullAccess)\",\"components\":[\"SageMaker\",\"IAM\"],\"description\":\"`sagemakerRole` is attached the AWS-managed `AmazonSageMakerFullAccess` policy, which allows creating notebook instances and passing arbitrary IAM roles (`iam:PassRole` is implicit in many SageMaker actions). An attacker who compromises a SageMaker notebook or pipeline can launch a notebook instance, pass a more privileged role, and escalate to full account compromise, reading `s3ProcessedDataBucket` and Timestream data well beyond ML needs.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Publicly accessible Redshift cluster with static master username\",\"components\":[\"Redshift\",\"Database Migration Service\"],\"description\":\"`publiclyAccessible: !isProd` makes the Redshift cluster internet-facing in every non-prod environment, with no VPC specified (`vpc: undefined`) and a hardcoded `masterUsername: 'adminuser'`. Combined with processed renewable-energy data copied via `redshiftRole`/COPY from S3, an attacker scanning for exposed Redshift endpoints could brute-force or credential-stuff the master account and exfiltrate the full processed dataset.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Lake Formation governance not actually enforced\",\"components\":[\"Lake Formation\",\"Glue Catalog\",\"Athena\",\"QuickSight\"],\"description\":\"The architecture diagram shows Lake Formation gating the Glue Catalog, but the CDK stack never defines any `CfnPermission`/LF-tag based grants \u2014 IAM principals with plain `glue:GetTable`/`s3:GetObject` can bypass intended fine-grained, column/row-level restrictions. Any Athena or QuickSight user assuming a role with catalog read rights gets unrestricted access to all cataloged renewable-energy datasets, not just their authorized subset.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Unencrypted or weakly-encrypted data at rest (optional SSE-S3, no KMS CMK)\",\"components\":[\"S3 Raw Data\",\"S3 Processed Data\",\"Kinesis Data Streams\",\"Athena\"],\"description\":\"Encryption on S3 buckets and the Kinesis stream is gated entirely by the `enableEncryption` flag, defaulting to AWS-managed SSE-S3 rather than a customer-managed KMS key, so there is no key-policy-based access control or audit trail for decryption. If the flag is left false (a common dev-environment default) or KMS is skipped, an attacker with any S3 read permission (e.g., via a leaked role) can read raw sensor data and processed analytics data in clear text.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"DMS/SCT credential exposure during database migration\",\"components\":[\"Schema Conversion Tool\",\"Database Migration Service\",\"S3 Raw Data\",\"Redshift\"],\"description\":\"DMS requires source-database credentials and writes directly into `s3RawDataBucket` and Redshift, but the IaC gives no indication these credentials are stored in Secrets Manager with rotation; if stored as plaintext endpoint settings or in a less-protected parameter, an attacker who compromises the DMS replication instance or its IAM role can harvest source DB credentials and pivot to on-prem/legacy systems feeding the lake.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Glue Crawler/ETL role over-broad table-level access\",\"components\":[\"Glue Crawler\",\"Glue Catalog\",\"Glue ETL\"],\"description\":\"`glueEtlJobRole` is granted `glue:GetTable`, `UpdateTable`, `CreateTable` on `table/${database}/*` \u2014 i.e. every table in the catalog, not just the ones the job processes. A compromised Glue job (e.g., via the script-overwrite path above) can read/modify metadata for all tables in the data catalog, including ones later added for other business units, enabling silent schema tampering or metadata-based data exfiltration pointers.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Athena query log / result bucket information disclosure\",\"components\":[\"Athena\",\"S3 Processed Data\"],\"description\":\"Athena workgroup results are written to `s3://.../athena-query-results/` inside the processed bucket with only optional SSE-S3 encryption and no separate access-isolation from the processed dataset itself. Any principal with read access to `s3ProcessedDataBucket` (e.g., QuickSight's service role or a misconfigured bucket policy) can read historical query results, which may contain full result sets of sensitive queries run by other analysts.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"QuickSight/Grafana dashboard over-sharing and SPICE caching\",\"components\":[\"QuickSight\",\"Managed Grafana\",\"Athena\",\"S3 Processed Data\"],\"description\":\"QuickSight access is left as a manual post-deployment console step ('Enable QuickSight access...'), and Grafana connects to Athena without any described row-level security. Analysts or an attacker who obtains a QuickSight/Grafana viewer link can query and cache (SPICE) the entire processed dataset, then export or embed dashboards publicly, leaking renewable-energy production/consumption data that may be commercially or privacy sensitive.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"IoT Rule / Flink / Redshift roles enabling lateral movement via Timestream write\",\"components\":[\"IoT Rules Engine\",\"Timestream\",\"SageMaker\"],\"description\":\"The IoT rule role can write to the Timestream table directly (`timestream:WriteRecords` on the table ARN) and that same table feeds SageMaker training. A spoofed or compromised device (see threat #1) can inject crafted time-series records with malicious dimension values (e.g. `device_id` from `${topic(3)}`), which SageMaker ingests unvalidated, enabling a training-data poisoning attack against downstream ML models used for forecasting/anomaly detection.\",\"stride\":[\"Tampering\"]},{\"name\":\"Denial of Service via Kinesis/Athena resource exhaustion\",\"components\":[\"Kinesis Data Streams\",\"Athena\",\"Managed Flink\"],\"description\":\"The Kinesis stream is provisioned with a single shard and no auto-scaling, and while Athena enforces a 10GB per-query scan cutoff, there is no account-level concurrency/rate limiting shown. A flood of spoofed IoT messages (per threat #1) can throttle the single Kinesis shard, backing up Flink and starving legitimate telemetry, or an attacker with Athena access can run many large queries against `s3_processed` to drive up cost and degrade availability for other analysts.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Disabled access logging undermines incident response\",\"components\":[\"S3 Raw Data\",\"S3 Processed Data\",\"Athena\"],\"description\":\"Server access logging (`serverAccessLogsPrefix`) and CloudWatch metrics publishing for Athena are both conditioned on `props.enableLogging`, which defaults to false unless explicitly set via CDK context. Without this, an attacker who exfiltrates data from S3 or runs queries via Athena leaves no audit trail, making detection and forensic reconstruction of the breach significantly harder (repudiation).\",\"stride\":[\"Repudiation\"]},{\"name\":\"Cross-bucket log injection via S3ProcessedDataBucket logging to raw bucket\",\"components\":[\"S3 Raw Data\",\"S3 Processed Data\"],\"description\":\"When logging is enabled, processed-bucket access logs are written into the raw-data bucket (`serverAccessLogsBucket: s3RawDataBucket`). Any principal that can write to the raw bucket (a wider audience, including DMS/Flink roles) can potentially tamper with or flood these log objects, undermining the integrity of audit trails for the more sensitive processed dataset.\",\"stride\":[\"Tampering\",\"Repudiation\"]},{\"name\":\"IAM privilege sprawl across many service roles with wildcard resources\",\"components\":[\"IAM\",\"Glue Crawler\",\"Glue ETL\",\"Flink\",\"SageMaker\",\"Redshift\"],\"description\":\"Numerous service roles (`iotTopicRuleRole`, `flinkAppRole`, `glueCrawlerRole`, `glueEtlJobRole`, `sagemakerRole`, `redshiftRole`) are created with broad managed policies or wildcard resource ARNs rather than least-privilege, resource-scoped statements. A single compromised service (e.g., via the ETL code-overwrite threat) has multiple paths to assume broader data-plane access across S3, Glue, Timestream, and Kinesis, increasing blast radius of any one foothold.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"Lack of VPC isolation / VPC endpoints for data-in-transit\",\"components\":[\"Redshift\",\"Glue ETL\",\"S3 Raw Data\",\"S3 Processed Data\"],\"description\":\"No VPC or VPC endpoints are defined for Glue, S3, or (in non-prod) Redshift, meaning traffic between these services can traverse the public AWS backbone/internet paths rather than private links. This increases exposure to network-level interception or exfiltration via misrouted/public endpoints, particularly for the publicly accessible dev Redshift cluster.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Hardcoded/predictable resource naming enabling reconnaissance\",\"components\":[\"S3 Raw Data\",\"S3 Processed Data\",\"Redshift\",\"Timestream\"],\"description\":\"Bucket, cluster, and database names are deterministically derived from `appName-envName-account-region` with no random suffix beyond account/region, and are exposed via CloudFormation outputs (`RawDataBucketName`, `RedshiftClusterEndpoint`, etc.). An attacker who learns the naming convention from one exposed output or a leaked CDK template can predict other resource names/ARNs across environments to target IAM policies or attempt bucket-squatting/enumeration attacks.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]},{\"name\":\"Missing MFA/Secrets Manager rotation for Redshift master user\",\"components\":[\"Redshift\"],\"description\":\"`masterUser.masterUsername` is hardcoded and the comment notes credentials 'should' go in Secrets Manager for production but no `masterPassword` secret or rotation schedule is actually configured in the CDK. If the default-generated secret is never rotated or is shared across environments, a leaked credential (e.g., from a misconfigured output or log) grants long-lived admin access to the full analytical warehouse.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Athena named query exposes internal schema/table naming\",\"components\":[\"Athena\",\"Glue Catalog\"],\"description\":\"The `ExampleAthenaQuery` named query and workgroup configuration are stored in the account and visible to any principal with `athena:GetNamedQuery` or console access to the workgroup, revealing internal table names and schema structure (`your_table_name_here` placeholder suggests real names would appear here in production). This reconnaissance information can help an attacker craft more targeted queries or identify high-value tables once broader catalog access is obtained.\",\"stride\":[\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11748,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6519,
+    "output_tokens_details": {
+     "thinking_tokens": 2073
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11748,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6519,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11748,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11748
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,240 @@
+{
+ "system": "cost-management",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated/Unauthorized API Gateway Invocation",
+   "components": [
+    "APIGateway (Endpoint)",
+    "DataProcessorLambda",
+    "IAM Authentication (diagram)"
+   ],
+   "description": "The CDK LambdaRestApi is deployed with proxy:true and no authorizer (the IAM 'Authentication' step shown in the diagram is never implemented in code), so any caller on the internet can invoke the Cost Management API and reach the Lambda handler directly. An attacker can call the endpoint to read/write cost data in DynamoDB and S3, or trigger expensive Lambda/CostExplorer calls, without ever presenting valid credentials.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lambda Compromise Leading to Multi-Cloud Credential Theft via Secrets Manager",
+   "components": [
+    "Cost Collector Lambda",
+    "SecretsManager (Cloud Credentials)",
+    "Azure/GCP APIs"
+   ],
+   "description": "The Cost Collector Lambda retrieves long-lived AWS, Azure, and GCP credentials from a single Secrets Manager secret to perform multi-cloud cost pulls. A code-injection or dependency compromise in this one function (or an over-permissive execution role) gives an attacker credentials to pivot into Azure and GCP accounts as well as AWS, turning one weak Lambda into a cross-cloud breach.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Sensitive Data Leakage via API Gateway Full Request/Response Logging",
+   "components": [
+    "APIGateway (Endpoint)",
+    "Cloudwatch Logs"
+   ],
+   "description": "`dataTraceEnabled: true` on the API Gateway stage causes full request and response bodies (which may include cost figures, account IDs, or tokens passed through the proxy integration) to be written to CloudWatch Logs. Anyone with `logs:GetLogEvents` permission (overly broad IAM, or a compromised low-privilege principal) can read this sensitive data without ever touching the API or Lambda.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly Broad Lambda Execution Role (S3/DynamoDB grantReadWrite)",
+   "components": [
+    "LambdaExecutionRole",
+    "DataBucket (Raw/Processed)",
+    "DataTable"
+   ],
+   "description": "`dataBucket.grantReadWrite(lambdaExecutionRole)` and `dataTable.grantReadWriteData(...)` grant the Lambda full read/write over the entire bucket and table rather than scoping to specific prefixes or least-privilege actions. A single injected payload or logic flaw in the Lambda handler can be leveraged to exfiltrate, tamper with, or delete any cost record or raw report in the pipeline.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious/Tampered Cost Report Poisoning the Processing Pipeline",
+   "components": [
+    "Raw Cost Data S3 bucket",
+    "Cost Processor Lambda",
+    "Cost Analyzer Lambda"
+   ],
+   "description": "Cost and Usage Reports and collector output land in the Raw Data S3 bucket and are automatically parsed by the Processor/Analyzer Lambdas. If an attacker can write or replace objects in that bucket (via the overly broad IAM role above or a misconfigured bucket policy), they can inject malformed/crafted CSV/JSON to trigger parser vulnerabilities (deserialization, formula injection into Quicksight) or feed false cost data into the dashboard used for business decisions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No VPC Isolation / Unrestricted Egress for Lambdas",
+   "components": [
+    "Cost Collector Lambda",
+    "Cost Processor Lambda",
+    "Cost Analyzer Lambda"
+   ],
+   "description": "All three Lambdas run outside a VPC with default unrestricted outbound internet access (needed to reach Azure/GCP APIs), meaning a compromised function can exfiltrate stolen Secrets Manager credentials or cost data to any attacker-controlled endpoint with no network-layer egress filtering or VPC endpoint enforcement. There's no security group or NACL to detect/block anomalous outbound connections.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "API Gateway Lacking Throttling/Usage Plan Enables Denial of Service and Cost Amplification",
+   "components": [
+    "APIGateway (Endpoint)",
+    "DataProcessorLambda",
+    "CostExplorer API"
+   ],
+   "description": "No usage plan, API key, or throttling limits are configured on the LambdaRestApi. An attacker can flood the public endpoint, driving unbounded Lambda concurrency and downstream CostExplorer/Cost and Usage Report API calls, both degrading service availability and inflating the victim's AWS bill (CostExplorer API calls are not free).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge Scheduler Rule Tampering or Unauthorized Invocation",
+   "components": [
+    "Eventbridge (Scheduler)",
+    "Cost Collector Lambda"
+   ],
+   "description": "If the EventBridge rule's resource-based Lambda invoke permission or IAM policies are broader than necessary, an attacker with limited IAM access (e.g., `events:PutRule`/`lambda:InvokeFunction`) could modify the schedule or directly invoke the Cost Collector Lambda out-of-band, triggering unscheduled credential retrieval and external API calls, or disabling the rule to silently stop cost monitoring (repudiation of missed billing alerts).",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "AWS Organizations Data Exposure via Collector Lambda",
+   "components": [
+    "Cost Collector Lambda",
+    "Organizations"
+   ],
+   "description": "The collector queries AWS Organizations to enumerate linked accounts for cost aggregation. If the Lambda is compromised or its outputs are not access-controlled, an attacker gains a full map of the organization's account IDs, OU structure, and account email aliases \u2014 valuable reconnaissance for further social-engineering or cross-account attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of Secrets Rotation for Multi-Cloud Credentials",
+   "components": [
+    "SecretsManager (Cloud Credentials)"
+   ],
+   "description": "The Secrets Manager secret holding Azure/GCP API keys has no automatic rotation configured. Long-lived static multi-cloud credentials increase the value and window of exposure if leaked via logs, source control, or a compromised Lambda, since there's no automatic invalidation mechanism.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Quicksight Dashboard Over-Permissioned Data Access",
+   "components": [
+    "Quicksight (Cost Dashboard)",
+    "Processed Data S3 bucket",
+    "Cost Database"
+   ],
+   "description": "Quicksight pulls from the Processed Data bucket and DynamoDB cost table with no indication of row-level or column-level security policies scoped per admin/business unit. Any Quicksight user with dashboard access can view aggregated cost data across all linked accounts/business units, including sensitive spend details that should be siloed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 Versioning Without Object Lock/MFA Delete Enables Silent Data Tampering",
+   "components": [
+    "Raw/Processed Data S3 buckets"
+   ],
+   "description": "Buckets are versioned but have no S3 Object Lock or MFA-delete enabled. An attacker holding the broad Lambda role's S3 write permissions (or a compromised IAM principal) can overwrite or delete cost objects and their version history, corrupting the audit trail used for billing disputes or compliance without leaving a recoverable trace.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "AWS-Managed (SSE-S3) Encryption Instead of Customer-Managed KMS",
+   "components": [
+    "DataBucket",
+    "DataTable"
+   ],
+   "description": "Both S3 and DynamoDB use AWS-owned/managed encryption keys rather than a customer-managed KMS key, so there is no way to restrict decryption to specific IAM principals, no key-level CloudTrail audit of data access, and no ability to revoke access by disabling a key if credentials are compromised.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing WAF/Rate-Limiting on Publicly Exposed API Gateway",
+   "components": [
+    "APIGateway (Endpoint)"
+   ],
+   "description": "The REGIONAL API Gateway endpoint is internet-facing with no AWS WAF Web ACL attached, leaving it exposed to common web exploitation patterns (SQLi/NoSQLi payloads passed through the proxy to Lambda, credential stuffing, bot scraping) without any layer-7 filtering or IP reputation blocking.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Incomplete Monitoring Coverage Enables Undetected Compromise",
+   "components": [
+    "Cloudwatch (Monitoring)",
+    "Cost Collector Lambda",
+    "Cost Processor Lambda"
+   ],
+   "description": "Per the diagram, only the Analyzer Lambda is wired to CloudWatch monitoring; the Collector (which touches Secrets Manager and external cloud APIs) and Processor stages lack explicit alerting/metrics. This creates a blind spot where credential misuse or data tampering during collection/processing could go undetected and unattributed.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Non-Prod Environment Data Destruction via autoDeleteObjects/DESTROY Policy",
+   "components": [
+    "DataBucket",
+    "DataTable"
+   ],
+   "description": "In non-prod environments, `removalPolicy: DESTROY` and `autoDeleteObjects: true` mean any stack update/deletion (intentional or triggered by an attacker with `cloudformation:DeleteStack`/`UpdateStack` permission) permanently wipes all raw and processed cost data with no PITR safety net (PITR is prod-only), enabling an easy anti-forensic cover-up after an intrusion in dev/staging.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated/Unauthorized API Gateway Invocation\", \"components\": [\"APIGateway (Endpoint)\", \"DataProcessorLambda\", \"IAM Authentication (diagram)\"], \"description\": \"The CDK LambdaRestApi is deployed with proxy:true and no authorizer (the IAM 'Authentication' step shown in the diagram is never implemented in code), so any caller on the internet can invoke the Cost Management API and reach the Lambda handler directly. An attacker can call the endpoint to read/write cost data in DynamoDB and S3, or trigger expensive Lambda/CostExplorer calls, without ever presenting valid credentials.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Lambda Compromise Leading to Multi-Cloud Credential Theft via Secrets Manager\", \"components\": [\"Cost Collector Lambda\", \"SecretsManager (Cloud Credentials)\", \"Azure/GCP APIs\"], \"description\": \"The Cost Collector Lambda retrieves long-lived AWS, Azure, and GCP credentials from a single Secrets Manager secret to perform multi-cloud cost pulls. A code-injection or dependency compromise in this one function (or an over-permissive execution role) gives an attacker credentials to pivot into Azure and GCP accounts as well as AWS, turning one weak Lambda into a cross-cloud breach.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Sensitive Data Leakage via API Gateway Full Request/Response Logging\", \"components\": [\"APIGateway (Endpoint)\", \"Cloudwatch Logs\"], \"description\": \"`dataTraceEnabled: true` on the API Gateway stage causes full request and response bodies (which may include cost figures, account IDs, or tokens passed through the proxy integration) to be written to CloudWatch Logs. Anyone with `logs:GetLogEvents` permission (overly broad IAM, or a compromised low-privilege principal) can read this sensitive data without ever touching the API or Lambda.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly Broad Lambda Execution Role (S3/DynamoDB grantReadWrite)\", \"components\": [\"LambdaExecutionRole\", \"DataBucket (Raw/Processed)\", \"DataTable\"], \"description\": \"`dataBucket.grantReadWrite(lambdaExecutionRole)` and `dataTable.grantReadWriteData(...)` grant the Lambda full read/write over the entire bucket and table rather than scoping to specific prefixes or least-privilege actions. A single injected payload or logic flaw in the Lambda handler can be leveraged to exfiltrate, tamper with, or delete any cost record or raw report in the pipeline.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Malicious/Tampered Cost Report Poisoning the Processing Pipeline\", \"components\": [\"Raw Cost Data S3 bucket\", \"Cost Processor Lambda\", \"Cost Analyzer Lambda\"], \"description\": \"Cost and Usage Reports and collector output land in the Raw Data S3 bucket and are automatically parsed by the Processor/Analyzer Lambdas. If an attacker can write or replace objects in that bucket (via the overly broad IAM role above or a misconfigured bucket policy), they can inject malformed/crafted CSV/JSON to trigger parser vulnerabilities (deserialization, formula injection into Quicksight) or feed false cost data into the dashboard used for business decisions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No VPC Isolation / Unrestricted Egress for Lambdas\", \"components\": [\"Cost Collector Lambda\", \"Cost Processor Lambda\", \"Cost Analyzer Lambda\"], \"description\": \"All three Lambdas run outside a VPC with default unrestricted outbound internet access (needed to reach Azure/GCP APIs), meaning a compromised function can exfiltrate stolen Secrets Manager credentials or cost data to any attacker-controlled endpoint with no network-layer egress filtering or VPC endpoint enforcement. There's no security group or NACL to detect/block anomalous outbound connections.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"API Gateway Lacking Throttling/Usage Plan Enables Denial of Service and Cost Amplification\", \"components\": [\"APIGateway (Endpoint)\", \"DataProcessorLambda\", \"CostExplorer API\"], \"description\": \"No usage plan, API key, or throttling limits are configured on the LambdaRestApi. An attacker can flood the public endpoint, driving unbounded Lambda concurrency and downstream CostExplorer/Cost and Usage Report API calls, both degrading service availability and inflating the victim's AWS bill (CostExplorer API calls are not free).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"EventBridge Scheduler Rule Tampering or Unauthorized Invocation\", \"components\": [\"Eventbridge (Scheduler)\", \"Cost Collector Lambda\"], \"description\": \"If the EventBridge rule's resource-based Lambda invoke permission or IAM policies are broader than necessary, an attacker with limited IAM access (e.g., `events:PutRule`/`lambda:InvokeFunction`) could modify the schedule or directly invoke the Cost Collector Lambda out-of-band, triggering unscheduled credential retrieval and external API calls, or disabling the rule to silently stop cost monitoring (repudiation of missed billing alerts).\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"AWS Organizations Data Exposure via Collector Lambda\", \"components\": [\"Cost Collector Lambda\", \"Organizations\"], \"description\": \"The collector queries AWS Organizations to enumerate linked accounts for cost aggregation. If the Lambda is compromised or its outputs are not access-controlled, an attacker gains a full map of the organization's account IDs, OU structure, and account email aliases \u2014 valuable reconnaissance for further social-engineering or cross-account attacks.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lack of Secrets Rotation for Multi-Cloud Credentials\", \"components\": [\"SecretsManager (Cloud Credentials)\"], \"description\": \"The Secrets Manager secret holding Azure/GCP API keys has no automatic rotation configured. Long-lived static multi-cloud credentials increase the value and window of exposure if leaked via logs, source control, or a compromised Lambda, since there's no automatic invalidation mechanism.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Quicksight Dashboard Over-Permissioned Data Access\", \"components\": [\"Quicksight (Cost Dashboard)\", \"Processed Data S3 bucket\", \"Cost Database\"], \"description\": \"Quicksight pulls from the Processed Data bucket and DynamoDB cost table with no indication of row-level or column-level security policies scoped per admin/business unit. Any Quicksight user with dashboard access can view aggregated cost data across all linked accounts/business units, including sensitive spend details that should be siloed.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"S3 Versioning Without Object Lock/MFA Delete Enables Silent Data Tampering\", \"components\": [\"Raw/Processed Data S3 buckets\"], \"description\": \"Buckets are versioned but have no S3 Object Lock or MFA-delete enabled. An attacker holding the broad Lambda role's S3 write permissions (or a compromised IAM principal) can overwrite or delete cost objects and their version history, corrupting the audit trail used for billing disputes or compliance without leaving a recoverable trace.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"AWS-Managed (SSE-S3) Encryption Instead of Customer-Managed KMS\", \"components\": [\"DataBucket\", \"DataTable\"], \"description\": \"Both S3 and DynamoDB use AWS-owned/managed encryption keys rather than a customer-managed KMS key, so there is no way to restrict decryption to specific IAM principals, no key-level CloudTrail audit of data access, and no ability to revoke access by disabling a key if credentials are compromised.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Missing WAF/Rate-Limiting on Publicly Exposed API Gateway\", \"components\": [\"APIGateway (Endpoint)\"], \"description\": \"The REGIONAL API Gateway endpoint is internet-facing with no AWS WAF Web ACL attached, leaving it exposed to common web exploitation patterns (SQLi/NoSQLi payloads passed through the proxy to Lambda, credential stuffing, bot scraping) without any layer-7 filtering or IP reputation blocking.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Incomplete Monitoring Coverage Enables Undetected Compromise\", \"components\": [\"Cloudwatch (Monitoring)\", \"Cost Collector Lambda\", \"Cost Processor Lambda\"], \"description\": \"Per the diagram, only the Analyzer Lambda is wired to CloudWatch monitoring; the Collector (which touches Secrets Manager and external cloud APIs) and Processor stages lack explicit alerting/metrics. This creates a blind spot where credential misuse or data tampering during collection/processing could go undetected and unattributed.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Non-Prod Environment Data Destruction via autoDeleteObjects/DESTROY Policy\", \"components\": [\"DataBucket\", \"DataTable\"], \"description\": \"In non-prod environments, `removalPolicy: DESTROY` and `autoDeleteObjects: true` mean any stack update/deletion (intentional or triggered by an attacker with `cloudformation:DeleteStack`/`UpdateStack` permission) permanently wipes all raw and processed cost data with no PITR safety net (PITR is prod-only), enabling an easy anti-forensic cover-up after an intrusion in dev/staging.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 7406,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5669,
+    "output_tokens_details": {
+     "thinking_tokens": 2115
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 7406,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5669,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 7406,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 7406
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

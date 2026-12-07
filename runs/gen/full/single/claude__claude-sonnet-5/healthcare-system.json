@@ -1,0 +1,259 @@
+{
+ "system": "healthcare-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "PHI leakage via verbose API Gateway and Step Functions logging",
+   "components": [
+    "API Gateway (main)",
+    "Step Functions (ClassificationSM)",
+    "CloudWatch Logs"
+   ],
+   "description": "The main REST API has dataTraceEnabled:true and MethodLoggingLevel.INFO, and the classification state machine logs with includeExecutionData:true, meaning full request/response bodies and state transitions (which contain raw patient health records ingested from on-prem systems) are written to CloudWatch Logs. CloudWatch Logs are encrypted but broadly accessible to anyone with logs:GetLogEvents/read IAM permissions, turning a convenience feature into a large, loosely-governed PHI repository outside HealthLake's access controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive wildcard IAM policies on Lambda and Step Functions roles",
+   "components": [
+    "generalLambdaRole",
+    "syntacticLambda",
+    "classificationStateMachine",
+    "Textract",
+    "Comprehend"
+   ],
+   "description": "generalLambdaRole and the classification state machine role are granted textract:*, comprehend:*, sns:Publish and sqs:SendMessage on resources:['*']. A single compromised Lambda (e.g., via a malicious uploaded document triggering a dependency exploit) can call any Textract/Comprehend API account-wide or publish/exfiltrate data to attacker-controlled SNS topics/SQS queues outside this stack, far beyond what syntactic/semantic parsing requires.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing authentication/authorization on ingestion and processing API Gateways",
+   "components": [
+    "API Gateway (main ingestion)",
+    "syntacticApi",
+    "semanticApi"
+   ],
+   "description": "None of the three REST APIs (ingestion, syntactic, semantic) define a Cognito/Lambda authorizer, API key, or IAM auth \u2014 only WAF managed-rule filtering sits in front. An attacker who discovers the invoke URL (e.g. via leaked CloudFormation output 'ApiEndpoint') can directly POST crafted healthcare records into the EventBridge pipeline or invoke syntacticLambda/Comprehend without any identity check.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Confused-deputy cross-account abuse of SNS/SQS resource policies",
+   "components": [
+    "SNS NotificationTopic",
+    "SQS mainQueue",
+    "Comprehend service principal",
+    "EventBridge service principal"
+   ],
+   "description": "The SNS topic policy and mainQueue.grantSendMessages() grant comprehend.amazonaws.com and events.amazonaws.com publish/send rights without aws:SourceArn or aws:SourceAccount conditions. Any AWS customer who stands up their own Comprehend job or EventBridge rule referencing this topic/queue ARN (if leaked) can publish arbitrary messages into this healthcare pipeline's queue, injecting spoofed clinical notifications or triggering unwanted downstream processing.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Internet-facing ALB with permissive security group and cleartext HTTP",
+   "components": [
+    "elb (ApplicationLoadBalancer)",
+    "elbSG"
+   ],
+   "description": "elbSG allows ec2.Peer.anyIpv4() on both tcp/80 and tcp/443 with internetFacing:true, and the ALB sits in the data path from on-prem healthcare systems per the diagram (on_prem >> elb >> api). Because port 80 is open, PHI payloads transiting via HTTP can be intercepted or tampered with in a man-in-the-middle position, and the open 0.0.0.0/0 ingress with no listener/target restriction exposes an unauthenticated network entry point into the VPC.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unrestricted CORS configuration on the main ingestion API",
+   "components": [
+    "API Gateway (main)"
+   ],
+   "description": "defaultCorsPreflightOptions uses Cors.ALL_ORIGINS and Cors.ALL_METHODS. A malicious website loaded by a clinician or admin with valid session/API-key material in the browser could issue cross-origin requests to the healthcare ingestion endpoint, exfiltrating or injecting patient data via the victim's authenticated browser context (CSRF-style abuse of a healthcare API).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient WAF rule coverage enabling DoS and injection against ingestion endpoint",
+   "components": [
+    "AWS WAF (WebACL)",
+    "API Gateway (main)"
+   ],
+   "description": "The WebACL only attaches AWSManagedRulesCommonRuleSet with no rate-based rule, no AWSManagedRulesSQLiRuleSet, and no bot-control. An attacker can flood the healthcare ingestion API with high-volume requests (consuming Lambda/Step Functions/Comprehend concurrency and cost) or attempt SQLi/NoSQLi-style payloads against downstream DynamoDB/HealthLake queries without being rate-limited or filtered.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DMS endpoint credential exposure for source healthcare databases",
+   "components": [
+    "DMS",
+    "On-prem Healthcare Systems"
+   ],
+   "description": "DMS is used to replicate data from on-premises healthcare source databases but is left as a placeholder with no Secrets Manager integration or endpoint SSL enforcement defined in the CDK. If DMS endpoint connection strings/credentials are stored in plaintext endpoint settings or an overly permissive DMS IAM role, compromise of the DMS service or its role yields direct read access to the upstream EHR/EMR database.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unmanaged, out-of-band HealthLake FHIR datastore",
+   "components": [
+    "Amazon HealthLake"
+   ],
+   "description": "HealthLake is explicitly commented out and left to be created manually outside CDK ('pre-existing or managed outside this stack'). This creates configuration drift risk: the datastore may be created without the KMS CMK encryption, resource-based access policies, or VPC-only access controls intended for the rest of the stack, making it the weakest, least-audited link holding the most sensitive FHIR patient records.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "VPN/Direct Connect channel left unconfigured and unauthenticated in IaC",
+   "components": [
+    "VpnConnection",
+    "On-prem Healthcare Systems"
+   ],
+   "description": "The site-to-site VPN/Direct Connect that carries all inbound healthcare data is entirely commented out, meaning IPsec pre-shared keys, BGP authentication, and route filtering are managed manually outside version control. Weak PSKs or missing route/prefix restrictions on this link could allow a rogue on-prem network segment (or compromised partner clinic site) to inject traffic directly into the VPC, bypassing WAF entirely.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No VPC interface endpoints for S3/DynamoDB/Textract/Comprehend/SNS/SQS",
+   "components": [
+    "syntacticLambda",
+    "NAT Gateway",
+    "S3",
+    "DynamoDB",
+    "Textract",
+    "Comprehend"
+   ],
+   "description": "Lambda functions run in private subnets routing through a single NAT Gateway to reach AWS service APIs over the public AWS backbone rather than via PrivateLink/VPC endpoints. A compromised Lambda (via a malicious document processed by Textract) can use this NAT egress path to exfiltrate PHI to attacker infrastructure, since there's no VPC endpoint policy or security group restricting destinations.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 data bucket using SSE-S3 instead of customer-managed KMS key, no enforced TLS",
+   "components": [
+    "dataBucket (S3)"
+   ],
+   "description": "dataBucket uses BucketEncryption.S3_MANAGED rather than a CMK, and no bucket policy enforces aws:SecureTransport=true. This removes the ability to control/revoke access via key policy and independently audit decrypt events, and permits unencrypted HTTP access if a misconfigured client connects, risking PHI documents ingested from Textract/EventBridge being read by anyone with IAM s3:GetObject regardless of key-level controls.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "EventBridge rule re-targeting API Gateway creates injection/replay loop",
+   "components": [
+    "EventBridge (dataIngestionRule)",
+    "API Gateway (main)"
+   ],
+   "description": "dataIngestionRule.addTarget(new targets.ApiGateway(api)) causes EventBridge to call back into the same ingestion API that originally produced the event. A malformed or attacker-crafted event matching the 'com.healthcare.ingestion' source pattern can create an amplification loop (ingestion -> EventBridge -> API -> EventBridge...) that floods the pipeline and Comprehend/Textract usage, driving cost-based DoS or masking malicious payload injection as legitimate re-ingested traffic.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of EventBridge bus resource policy allows same-account event spoofing",
+   "components": [
+    "EventBridge (appName-Bus)",
+    "classifier (Step Functions/DynamoDB)"
+   ],
+   "description": "No resource-based policy restricts which principals/roles may call PutEvents on the custom event bus matching source 'com.healthcare.ingestion'. Any IAM principal in the account with events:PutEvents (e.g., a compromised unrelated Lambda or CI/CD role) can forge events that get routed into the classification Step Functions, DynamoDB metadata table, and ultimately HealthLake, poisoning clinical data pipelines.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "X-Ray tracing capturing PHI in Lambda/API Gateway/Step Functions traces",
+   "components": [
+    "syntacticLambda",
+    "API Gateway (main)",
+    "classificationStateMachine"
+   ],
+   "description": "tracing.ACTIVE / tracingEnabled:true is set broadly without defining trace sampling rules or data scrubbing, so X-Ray segments can capture request payload metadata (including patient identifiers passed as parameters) in the X-Ray console/API, which has a different IAM permission boundary (xray:GetTraceSummaries) than the primary data stores, becoming an overlooked PHI access path.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability bottleneck for the ingestion pipeline",
+   "components": [
+    "NAT Gateway",
+    "syntacticLambda",
+    "classificationStateMachine"
+   ],
+   "description": "maxAzs:2 with natGateways:1 means all private-subnet Lambda/Step Functions egress (to Textract, Comprehend, SNS, SQS) funnels through one NAT Gateway. An attacker performing a volumetric DoS against that NAT Gateway's elastic IP, or an AWS-side AZ failure, stalls the entire syntactic/semantic processing chain and any time-sensitive clinical data delivery (e.g., lab result interoperability SLAs).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient repudiation controls \u2014 no CloudTrail/data-event logging referenced",
+   "components": [
+    "S3 dataBucket",
+    "DynamoDB metadataTable",
+    "API Gateway (main)"
+   ],
+   "description": "The stack enables service-level logging (API Gateway access logs, Step Functions logs) but no CloudTrail trail or S3/DynamoDB data-event logging is defined to create an immutable, centrally retained audit trail of who accessed which patient record and when. Without this, insider misuse of overly broad IAM permissions (see wildcard roles) or external compromise cannot be reliably attributed or reconstructed for HIPAA breach investigations.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"PHI leakage via verbose API Gateway and Step Functions logging\", \"components\": [\"API Gateway (main)\", \"Step Functions (ClassificationSM)\", \"CloudWatch Logs\"], \"description\": \"The main REST API has dataTraceEnabled:true and MethodLoggingLevel.INFO, and the classification state machine logs with includeExecutionData:true, meaning full request/response bodies and state transitions (which contain raw patient health records ingested from on-prem systems) are written to CloudWatch Logs. CloudWatch Logs are encrypted but broadly accessible to anyone with logs:GetLogEvents/read IAM permissions, turning a convenience feature into a large, loosely-governed PHI repository outside HealthLake's access controls.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly permissive wildcard IAM policies on Lambda and Step Functions roles\", \"components\": [\"generalLambdaRole\", \"syntacticLambda\", \"classificationStateMachine\", \"Textract\", \"Comprehend\"], \"description\": \"generalLambdaRole and the classification state machine role are granted textract:*, comprehend:*, sns:Publish and sqs:SendMessage on resources:['*']. A single compromised Lambda (e.g., via a malicious uploaded document triggering a dependency exploit) can call any Textract/Comprehend API account-wide or publish/exfiltrate data to attacker-controlled SNS topics/SQS queues outside this stack, far beyond what syntactic/semantic parsing requires.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Missing authentication/authorization on ingestion and processing API Gateways\", \"components\": [\"API Gateway (main ingestion)\", \"syntacticApi\", \"semanticApi\"], \"description\": \"None of the three REST APIs (ingestion, syntactic, semantic) define a Cognito/Lambda authorizer, API key, or IAM auth \u2014 only WAF managed-rule filtering sits in front. An attacker who discovers the invoke URL (e.g. via leaked CloudFormation output 'ApiEndpoint') can directly POST crafted healthcare records into the EventBridge pipeline or invoke syntacticLambda/Comprehend without any identity check.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Confused-deputy cross-account abuse of SNS/SQS resource policies\", \"components\": [\"SNS NotificationTopic\", \"SQS mainQueue\", \"Comprehend service principal\", \"EventBridge service principal\"], \"description\": \"The SNS topic policy and mainQueue.grantSendMessages() grant comprehend.amazonaws.com and events.amazonaws.com publish/send rights without aws:SourceArn or aws:SourceAccount conditions. Any AWS customer who stands up their own Comprehend job or EventBridge rule referencing this topic/queue ARN (if leaked) can publish arbitrary messages into this healthcare pipeline's queue, injecting spoofed clinical notifications or triggering unwanted downstream processing.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Internet-facing ALB with permissive security group and cleartext HTTP\", \"components\": [\"elb (ApplicationLoadBalancer)\", \"elbSG\"], \"description\": \"elbSG allows ec2.Peer.anyIpv4() on both tcp/80 and tcp/443 with internetFacing:true, and the ALB sits in the data path from on-prem healthcare systems per the diagram (on_prem >> elb >> api). Because port 80 is open, PHI payloads transiting via HTTP can be intercepted or tampered with in a man-in-the-middle position, and the open 0.0.0.0/0 ingress with no listener/target restriction exposes an unauthenticated network entry point into the VPC.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Unrestricted CORS configuration on the main ingestion API\", \"components\": [\"API Gateway (main)\"], \"description\": \"defaultCorsPreflightOptions uses Cors.ALL_ORIGINS and Cors.ALL_METHODS. A malicious website loaded by a clinician or admin with valid session/API-key material in the browser could issue cross-origin requests to the healthcare ingestion endpoint, exfiltrating or injecting patient data via the victim's authenticated browser context (CSRF-style abuse of a healthcare API).\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Insufficient WAF rule coverage enabling DoS and injection against ingestion endpoint\", \"components\": [\"AWS WAF (WebACL)\", \"API Gateway (main)\"], \"description\": \"The WebACL only attaches AWSManagedRulesCommonRuleSet with no rate-based rule, no AWSManagedRulesSQLiRuleSet, and no bot-control. An attacker can flood the healthcare ingestion API with high-volume requests (consuming Lambda/Step Functions/Comprehend concurrency and cost) or attempt SQLi/NoSQLi-style payloads against downstream DynamoDB/HealthLake queries without being rate-limited or filtered.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"DMS endpoint credential exposure for source healthcare databases\", \"components\": [\"DMS\", \"On-prem Healthcare Systems\"], \"description\": \"DMS is used to replicate data from on-premises healthcare source databases but is left as a placeholder with no Secrets Manager integration or endpoint SSL enforcement defined in the CDK. If DMS endpoint connection strings/credentials are stored in plaintext endpoint settings or an overly permissive DMS IAM role, compromise of the DMS service or its role yields direct read access to the upstream EHR/EMR database.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unmanaged, out-of-band HealthLake FHIR datastore\", \"components\": [\"Amazon HealthLake\"], \"description\": \"HealthLake is explicitly commented out and left to be created manually outside CDK ('pre-existing or managed outside this stack'). This creates configuration drift risk: the datastore may be created without the KMS CMK encryption, resource-based access policies, or VPC-only access controls intended for the rest of the stack, making it the weakest, least-audited link holding the most sensitive FHIR patient records.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"VPN/Direct Connect channel left unconfigured and unauthenticated in IaC\", \"components\": [\"VpnConnection\", \"On-prem Healthcare Systems\"], \"description\": \"The site-to-site VPN/Direct Connect that carries all inbound healthcare data is entirely commented out, meaning IPsec pre-shared keys, BGP authentication, and route filtering are managed manually outside version control. Weak PSKs or missing route/prefix restrictions on this link could allow a rogue on-prem network segment (or compromised partner clinic site) to inject traffic directly into the VPC, bypassing WAF entirely.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"No VPC interface endpoints for S3/DynamoDB/Textract/Comprehend/SNS/SQS\", \"components\": [\"syntacticLambda\", \"NAT Gateway\", \"S3\", \"DynamoDB\", \"Textract\", \"Comprehend\"], \"description\": \"Lambda functions run in private subnets routing through a single NAT Gateway to reach AWS service APIs over the public AWS backbone rather than via PrivateLink/VPC endpoints. A compromised Lambda (via a malicious document processed by Textract) can use this NAT egress path to exfiltrate PHI to attacker infrastructure, since there's no VPC endpoint policy or security group restricting destinations.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"S3 data bucket using SSE-S3 instead of customer-managed KMS key, no enforced TLS\", \"components\": [\"dataBucket (S3)\"], \"description\": \"dataBucket uses BucketEncryption.S3_MANAGED rather than a CMK, and no bucket policy enforces aws:SecureTransport=true. This removes the ability to control/revoke access via key policy and independently audit decrypt events, and permits unencrypted HTTP access if a misconfigured client connects, risking PHI documents ingested from Textract/EventBridge being read by anyone with IAM s3:GetObject regardless of key-level controls.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"EventBridge rule re-targeting API Gateway creates injection/replay loop\", \"components\": [\"EventBridge (dataIngestionRule)\", \"API Gateway (main)\"], \"description\": \"dataIngestionRule.addTarget(new targets.ApiGateway(api)) causes EventBridge to call back into the same ingestion API that originally produced the event. A malformed or attacker-crafted event matching the 'com.healthcare.ingestion' source pattern can create an amplification loop (ingestion -> EventBridge -> API -> EventBridge...) that floods the pipeline and Comprehend/Textract usage, driving cost-based DoS or masking malicious payload injection as legitimate re-ingested traffic.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Lack of EventBridge bus resource policy allows same-account event spoofing\", \"components\": [\"EventBridge (appName-Bus)\", \"classifier (Step Functions/DynamoDB)\"], \"description\": \"No resource-based policy restricts which principals/roles may call PutEvents on the custom event bus matching source 'com.healthcare.ingestion'. Any IAM principal in the account with events:PutEvents (e.g., a compromised unrelated Lambda or CI/CD role) can forge events that get routed into the classification Step Functions, DynamoDB metadata table, and ultimately HealthLake, poisoning clinical data pipelines.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"X-Ray tracing capturing PHI in Lambda/API Gateway/Step Functions traces\", \"components\": [\"syntacticLambda\", \"API Gateway (main)\", \"classificationStateMachine\"], \"description\": \"tracing.ACTIVE / tracingEnabled:true is set broadly without defining trace sampling rules or data scrubbing, so X-Ray segments can capture request payload metadata (including patient identifiers passed as parameters) in the X-Ray console/API, which has a different IAM permission boundary (xray:GetTraceSummaries) than the primary data stores, becoming an overlooked PHI access path.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Single NAT Gateway as availability bottleneck for the ingestion pipeline\", \"components\": [\"NAT Gateway\", \"syntacticLambda\", \"classificationStateMachine\"], \"description\": \"maxAzs:2 with natGateways:1 means all private-subnet Lambda/Step Functions egress (to Textract, Comprehend, SNS, SQS) funnels through one NAT Gateway. An attacker performing a volumetric DoS against that NAT Gateway's elastic IP, or an AWS-side AZ failure, stalls the entire syntactic/semantic processing chain and any time-sensitive clinical data delivery (e.g., lab result interoperability SLAs).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insufficient repudiation controls \u2014 no CloudTrail/data-event logging referenced\", \"components\": [\"S3 dataBucket\", \"DynamoDB metadataTable\", \"API Gateway (main)\"], \"description\": \"The stack enables service-level logging (API Gateway access logs, Step Functions logs) but no CloudTrail trail or S3/DynamoDB data-event logging is defined to create an immutable, centrally retained audit trail of who accessed which patient record and when. Without this, insider misuse of overly broad IAM permissions (see wildcard roles) or external compromise cannot be reliably attributed or reconstructed for HIPAA breach investigations.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10276,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7294,
+    "output_tokens_details": {
+     "thinking_tokens": 3109
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10276,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7294,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10276,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10276
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,281 @@
+{
+ "system": "kanban-board-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Broken Object-Level Authorization (IDOR) across Board/Card/User data",
+   "components": [
+    "board_lambda (BoardManagementLambda)",
+    "card_lambda (CardManagementLambda)",
+    "user_lambda (UserManagementLambda)",
+    "boardTable (DynamoDB)"
+   ],
+   "description": "All Lambda handlers are stub implementations with zero authorization logic \u2014 they never check the Cognito claims (sub/userRole) against the board/card ownership encoded in the DynamoDB PK/SK before reading or writing. Any authenticated user can supply another tenant's boardId/cardId and read, modify, or delete data belonging to other users.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-privileged shared IAM access to single DynamoDB table",
+   "components": [
+    "boardTable",
+    "board_lambda",
+    "card_lambda",
+    "user_lambda",
+    "activity_lambda"
+   ],
+   "description": "boardTable.grantReadWriteData() is called for all four business Lambdas, giving each function full read/write over every item type in the single-table design (boards, cards, users, activity), not just the rows it needs. A single compromised Lambda (e.g. via a dependency vulnerability) grants an attacker full read/write to all user, board and card data in the system.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing input validation / injection in business logic Lambdas",
+   "components": [
+    "board_lambda",
+    "card_lambda",
+    "user_lambda",
+    "activity_lambda"
+   ],
+   "description": "Handlers only log the raw API Gateway event and return a canned 200 response with 'TODO' comments \u2014 no schema validation, size limits, or sanitization exists for any field that will eventually be written to DynamoDB or passed to SQS. This enables NoSQL/attribute-injection into DynamoDB keys, oversized payload DoS, and stored XSS payloads that later surface in notifications or the web client.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No AWS WAF on CloudFront or API Gateway",
+   "components": [
+    "cdn (CloudFront)",
+    "api (API Gateway)"
+   ],
+   "description": "The distribution and REST API have no AWS WAF WebACL attached, leaving the /api/* behavior and Cognito-authenticated endpoints unprotected against SQLi/XSS payloads, credential-stuffing bursts against login, and generic L7 flood/bot traffic. Attackers can hammer endpoints directly without rate-limiting or managed rule-set filtering.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data logged to CloudWatch via console.log(event)",
+   "components": [
+    "board_lambda",
+    "card_lambda",
+    "user_lambda",
+    "activity_lambda",
+    "notification_lambda",
+    "CloudWatch Logs"
+   ],
+   "description": "Every handler logs the full incoming API Gateway event, which includes the Authorization header (Cognito JWT), cookies, and request bodies containing PII. Anyone with CloudWatch Logs read access (including over-broad IAM roles or a future log-aggregation integration) can harvest valid bearer tokens and replay them to hijack sessions.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis cluster without AUTH token or transit encryption",
+   "components": [
+    "cacheCluster (ElastiCache Redis)",
+    "board_lambda",
+    "card_lambda"
+   ],
+   "description": "The CfnCacheCluster is created without TransitEncryptionEnabled, AtRestEncryptionEnabled, or an AUTH token, and only network-layer security-group rules protect it. Session data cached here (e.g. session tokens, user context) is sent and stored in plaintext, so any actor who obtains network access inside the VPC (compromised Lambda, SSRF, or pivot from NAT-exposed resource) can sniff or dump session state and hijack live sessions.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS configuration",
+   "components": [
+    "staticAssetsBucket (S3)",
+    "api (API Gateway defaultCorsPreflightOptions)"
+   ],
+   "description": "Both the S3 bucket CORS policy and the API Gateway default CORS preflight allow allowedOrigins:['*'] / Cors.ALL_ORIGINS together with Authorization headers permitted. A malicious third-party site can perform cross-origin XHR/fetch calls using a victim's stored Cognito token (e.g., stolen via XSS or local storage) directly against the API, enabling CSRF-like data exfiltration or state-changing requests.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito implicit grant flow enabled",
+   "components": [
+    "userPoolClient (Cognito User Pool Client)"
+   ],
+   "description": "The OAuth config enables implicitCodeFlow alongside authorizationCodeGrant. Implicit-flow tokens are returned in the URL fragment, which can leak via browser history, the Referer header, or proxy logs, letting an attacker who gains access to the browser history or network logs steal the user's id/access token without needing credentials.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unrestricted self-signup with no bot protection on Cognito",
+   "components": [
+    "userPool (Cognito)",
+    "auth"
+   ],
+   "description": "selfSignUpEnabled is true with no CAPTCHA/WAF/AdvancedSecurity enforcement guaranteed (advancedSecurityMode is conditional on a flag that may be OFF), and account recovery is email-only. Attackers can script mass fake account creation, perform credential-stuffing/account-enumeration against the SignUp/ForgotPassword APIs, and abuse free authenticated API quota.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "API Gateway reachable directly, bypassing CloudFront protections",
+   "components": [
+    "api (API Gateway execute-api endpoint)",
+    "cdn (CloudFront RestApiOrigin)"
+   ],
+   "description": "CloudFront's additionalBehavior for /api/* forwards to RestApiOrigin(api), but API Gateway's default execute-api.amazonaws.com URL remains publicly invokable with no origin-verify secret header or resource policy restricting callers to CloudFront. An attacker can call the API Gateway endpoint directly, bypassing any CloudFront-level WAF, geo-restriction, or caching controls that an operator assumes are enforced.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unvalidated activity events propagated through SQS to notifications",
+   "components": [
+    "activity_lambda",
+    "event_queue (SQS)",
+    "notification_lambda"
+   ],
+   "description": "activity_lambda is a stub that would forward user-supplied activity content to the SQS event_queue, and notification_lambda just logs record.body and claims to send notifications without sanitizing content. A malicious user can craft activity payloads (e.g., card titles, comments) containing script/HTML that is later rendered unsanitized in an email/push notification, achieving stored XSS or notification-channel injection against other users.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lambda default allow-all outbound egress via NAT Gateway enables data exfiltration",
+   "components": [
+    "lambdaElastiCacheSecurityGroup",
+    "vpc NAT Gateway",
+    "board_lambda",
+    "card_lambda",
+    "user_lambda",
+    "activity_lambda"
+   ],
+   "description": "CDK's default SecurityGroup has allowAllOutbound=true and all business Lambdas sit in private-with-egress subnets routed through a single NAT Gateway to the internet. If any Lambda is compromised (via a malicious npm dependency or injected code), it can exfiltrate DynamoDB/cache contents to an attacker-controlled external endpoint with no network-layer egress filtering to stop it.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability single point of failure",
+   "components": [
+    "vpc (NAT Gateway, natGateways:1)",
+    "board_lambda",
+    "card_lambda"
+   ],
+   "description": "Only one NAT Gateway is provisioned for the VPC; all VPC-bound Lambdas depend on it for internet/AWS-service reachability (e.g., DynamoDB over public endpoints since no VPC Gateway Endpoint is configured). An attacker-induced or natural NAT Gateway failure/throttling event causes a denial of service across all business-logic Lambdas simultaneously.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB GSI enables cross-entity enumeration when combined with weak authorization",
+   "components": [
+    "boardTable TypeIndex (GSI1PK/GSI1SK)",
+    "board_lambda",
+    "card_lambda",
+    "user_lambda"
+   ],
+   "description": "The global secondary index indexes all item types together by GSI1PK/GSI1SK, and because handlers lack per-item authorization, a compromised or malicious client can query the GSI directly through any Lambda's broad table permissions to enumerate every board, card, and user record system-wide, not just those the authenticated user owns.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient audit trail / repudiation due to stub activity tracking",
+   "components": [
+    "activity_lambda (ActivityTrackingLambda)",
+    "monitoring (CloudWatch)"
+   ],
+   "description": "activity_lambda is a placeholder that logs to CloudWatch but never actually persists structured, user-attributed audit records to DynamoDB or the event queue as intended. This lack of a reliable, tamper-evident audit log lets malicious or compromised users perform actions (board/card deletion, privilege changes) without any accountable trace for incident response.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Predictable/guessable S3 bucket naming aids recon",
+   "components": [
+    "staticAssetsBucket",
+    "S3AccessLogsBucket",
+    "CloudFrontAccessLogsBucket"
+   ],
+   "description": "Bucket names are deterministically built from appName, AWS account ID, region, and environment (e.g. 'kanbanboardapp-static-assets-<account>-<region>-dev'), which can be derived by an attacker who knows or guesses the account ID, enabling targeted bucket enumeration/probing even though BlockPublicAccess is enabled, and aiding reconnaissance for future misconfiguration exploitation.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Legacy CloudFront Origin Access Identity (OAI) instead of OAC",
+   "components": [
+    "originAccessIdentity (CloudFront OAI)",
+    "staticAssetsBucket"
+   ],
+   "description": "The stack uses the deprecated CloudFront Origin Access Identity mechanism rather than Origin Access Control (OAC), which has known limitations (no support for SSE-KMS, weaker signing) and AWS recommends migrating away from it. A misconfiguration or future bucket policy change is more likely to inadvertently expose static web assets (and S3 access logs) publicly compared to an OAC setup.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Denial-of-wallet via unrestricted Lambda/DynamoDB on-demand scaling",
+   "components": [
+    "board_lambda",
+    "card_lambda",
+    "boardTable (PAY_PER_REQUEST)",
+    "api (API Gateway)"
+   ],
+   "description": "No reserved/provisioned concurrency limits, API Gateway usage plans/throttling, or per-user rate limiting are configured, and DynamoDB runs in on-demand billing mode. A self-signed-up attacker (or botnet using many free Cognito accounts) can flood authenticated endpoints to drive Lambda invocation and DynamoDB request costs up sharply, a classic denial-of-wallet attack.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\":[{\"name\":\"Broken Object-Level Authorization (IDOR) across Board/Card/User data\",\"components\":[\"board_lambda (BoardManagementLambda)\",\"card_lambda (CardManagementLambda)\",\"user_lambda (UserManagementLambda)\",\"boardTable (DynamoDB)\"],\"description\":\"All Lambda handlers are stub implementations with zero authorization logic \u2014 they never check the Cognito claims (sub/userRole) against the board/card ownership encoded in the DynamoDB PK/SK before reading or writing. Any authenticated user can supply another tenant's boardId/cardId and read, modify, or delete data belonging to other users.\",\"stride\":[\"Tampering\",\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Over-privileged shared IAM access to single DynamoDB table\",\"components\":[\"boardTable\",\"board_lambda\",\"card_lambda\",\"user_lambda\",\"activity_lambda\"],\"description\":\"boardTable.grantReadWriteData() is called for all four business Lambdas, giving each function full read/write over every item type in the single-table design (boards, cards, users, activity), not just the rows it needs. A single compromised Lambda (e.g. via a dependency vulnerability) grants an attacker full read/write to all user, board and card data in the system.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Missing input validation / injection in business logic Lambdas\",\"components\":[\"board_lambda\",\"card_lambda\",\"user_lambda\",\"activity_lambda\"],\"description\":\"Handlers only log the raw API Gateway event and return a canned 200 response with 'TODO' comments \u2014 no schema validation, size limits, or sanitization exists for any field that will eventually be written to DynamoDB or passed to SQS. This enables NoSQL/attribute-injection into DynamoDB keys, oversized payload DoS, and stored XSS payloads that later surface in notifications or the web client.\",\"stride\":[\"Tampering\",\"Denial of Service\"]},{\"name\":\"No AWS WAF on CloudFront or API Gateway\",\"components\":[\"cdn (CloudFront)\",\"api (API Gateway)\"],\"description\":\"The distribution and REST API have no AWS WAF WebACL attached, leaving the /api/* behavior and Cognito-authenticated endpoints unprotected against SQLi/XSS payloads, credential-stuffing bursts against login, and generic L7 flood/bot traffic. Attackers can hammer endpoints directly without rate-limiting or managed rule-set filtering.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"Sensitive data logged to CloudWatch via console.log(event)\",\"components\":[\"board_lambda\",\"card_lambda\",\"user_lambda\",\"activity_lambda\",\"notification_lambda\",\"CloudWatch Logs\"],\"description\":\"Every handler logs the full incoming API Gateway event, which includes the Authorization header (Cognito JWT), cookies, and request bodies containing PII. Anyone with CloudWatch Logs read access (including over-broad IAM roles or a future log-aggregation integration) can harvest valid bearer tokens and replay them to hijack sessions.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"ElastiCache Redis cluster without AUTH token or transit encryption\",\"components\":[\"cacheCluster (ElastiCache Redis)\",\"board_lambda\",\"card_lambda\"],\"description\":\"The CfnCacheCluster is created without TransitEncryptionEnabled, AtRestEncryptionEnabled, or an AUTH token, and only network-layer security-group rules protect it. Session data cached here (e.g. session tokens, user context) is sent and stored in plaintext, so any actor who obtains network access inside the VPC (compromised Lambda, SSRF, or pivot from NAT-exposed resource) can sniff or dump session state and hijack live sessions.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]},{\"name\":\"Overly permissive CORS configuration\",\"components\":[\"staticAssetsBucket (S3)\",\"api (API Gateway defaultCorsPreflightOptions)\"],\"description\":\"Both the S3 bucket CORS policy and the API Gateway default CORS preflight allow allowedOrigins:['*'] / Cors.ALL_ORIGINS together with Authorization headers permitted. A malicious third-party site can perform cross-origin XHR/fetch calls using a victim's stored Cognito token (e.g., stolen via XSS or local storage) directly against the API, enabling CSRF-like data exfiltration or state-changing requests.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"Cognito implicit grant flow enabled\",\"components\":[\"userPoolClient (Cognito User Pool Client)\"],\"description\":\"The OAuth config enables implicitCodeFlow alongside authorizationCodeGrant. Implicit-flow tokens are returned in the URL fragment, which can leak via browser history, the Referer header, or proxy logs, letting an attacker who gains access to the browser history or network logs steal the user's id/access token without needing credentials.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]},{\"name\":\"Unrestricted self-signup with no bot protection on Cognito\",\"components\":[\"userPool (Cognito)\",\"auth\"],\"description\":\"selfSignUpEnabled is true with no CAPTCHA/WAF/AdvancedSecurity enforcement guaranteed (advancedSecurityMode is conditional on a flag that may be OFF), and account recovery is email-only. Attackers can script mass fake account creation, perform credential-stuffing/account-enumeration against the SignUp/ForgotPassword APIs, and abuse free authenticated API quota.\",\"stride\":[\"Spoofing\",\"Denial of Service\"]},{\"name\":\"API Gateway reachable directly, bypassing CloudFront protections\",\"components\":[\"api (API Gateway execute-api endpoint)\",\"cdn (CloudFront RestApiOrigin)\"],\"description\":\"CloudFront's additionalBehavior for /api/* forwards to RestApiOrigin(api), but API Gateway's default execute-api.amazonaws.com URL remains publicly invokable with no origin-verify secret header or resource policy restricting callers to CloudFront. An attacker can call the API Gateway endpoint directly, bypassing any CloudFront-level WAF, geo-restriction, or caching controls that an operator assumes are enforced.\",\"stride\":[\"Spoofing\",\"Denial of Service\"]},{\"name\":\"Unvalidated activity events propagated through SQS to notifications\",\"components\":[\"activity_lambda\",\"event_queue (SQS)\",\"notification_lambda\"],\"description\":\"activity_lambda is a stub that would forward user-supplied activity content to the SQS event_queue, and notification_lambda just logs record.body and claims to send notifications without sanitizing content. A malicious user can craft activity payloads (e.g., card titles, comments) containing script/HTML that is later rendered unsanitized in an email/push notification, achieving stored XSS or notification-channel injection against other users.\",\"stride\":[\"Tampering\",\"Spoofing\"]},{\"name\":\"Lambda default allow-all outbound egress via NAT Gateway enables data exfiltration\",\"components\":[\"lambdaElastiCacheSecurityGroup\",\"vpc NAT Gateway\",\"board_lambda\",\"card_lambda\",\"user_lambda\",\"activity_lambda\"],\"description\":\"CDK's default SecurityGroup has allowAllOutbound=true and all business Lambdas sit in private-with-egress subnets routed through a single NAT Gateway to the internet. If any Lambda is compromised (via a malicious npm dependency or injected code), it can exfiltrate DynamoDB/cache contents to an attacker-controlled external endpoint with no network-layer egress filtering to stop it.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Single NAT Gateway as availability single point of failure\",\"components\":[\"vpc (NAT Gateway, natGateways:1)\",\"board_lambda\",\"card_lambda\"],\"description\":\"Only one NAT Gateway is provisioned for the VPC; all VPC-bound Lambdas depend on it for internet/AWS-service reachability (e.g., DynamoDB over public endpoints since no VPC Gateway Endpoint is configured). An attacker-induced or natural NAT Gateway failure/throttling event causes a denial of service across all business-logic Lambdas simultaneously.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"DynamoDB GSI enables cross-entity enumeration when combined with weak authorization\",\"components\":[\"boardTable TypeIndex (GSI1PK/GSI1SK)\",\"board_lambda\",\"card_lambda\",\"user_lambda\"],\"description\":\"The global secondary index indexes all item types together by GSI1PK/GSI1SK, and because handlers lack per-item authorization, a compromised or malicious client can query the GSI directly through any Lambda's broad table permissions to enumerate every board, card, and user record system-wide, not just those the authenticated user owns.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Insufficient audit trail / repudiation due to stub activity tracking\",\"components\":[\"activity_lambda (ActivityTrackingLambda)\",\"monitoring (CloudWatch)\"],\"description\":\"activity_lambda is a placeholder that logs to CloudWatch but never actually persists structured, user-attributed audit records to DynamoDB or the event queue as intended. This lack of a reliable, tamper-evident audit log lets malicious or compromised users perform actions (board/card deletion, privilege changes) without any accountable trace for incident response.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Predictable/guessable S3 bucket naming aids recon\",\"components\":[\"staticAssetsBucket\",\"S3AccessLogsBucket\",\"CloudFrontAccessLogsBucket\"],\"description\":\"Bucket names are deterministically built from appName, AWS account ID, region, and environment (e.g. 'kanbanboardapp-static-assets-<account>-<region>-dev'), which can be derived by an attacker who knows or guesses the account ID, enabling targeted bucket enumeration/probing even though BlockPublicAccess is enabled, and aiding reconnaissance for future misconfiguration exploitation.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Legacy CloudFront Origin Access Identity (OAI) instead of OAC\",\"components\":[\"originAccessIdentity (CloudFront OAI)\",\"staticAssetsBucket\"],\"description\":\"The stack uses the deprecated CloudFront Origin Access Identity mechanism rather than Origin Access Control (OAC), which has known limitations (no support for SSE-KMS, weaker signing) and AWS recommends migrating away from it. A misconfiguration or future bucket policy change is more likely to inadvertently expose static web assets (and S3 access logs) publicly compared to an OAC setup.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Denial-of-wallet via unrestricted Lambda/DynamoDB on-demand scaling\",\"components\":[\"board_lambda\",\"card_lambda\",\"boardTable (PAY_PER_REQUEST)\",\"api (API Gateway)\"],\"description\":\"No reserved/provisioned concurrency limits, API Gateway usage plans/throttling, or per-user rate limiting are configured, and DynamoDB runs in on-demand billing mode. A self-signed-up attacker (or botnet using many free Cognito accounts) can flood authenticated endpoints to drive Lambda invocation and DynamoDB request costs up sharply, a classic denial-of-wallet attack.\",\"stride\":[\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14076,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7132,
+    "output_tokens_details": {
+     "thinking_tokens": 3203
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14076,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7132,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14076,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14076
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

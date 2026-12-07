@@ -1,0 +1,307 @@
+{
+ "system": "containerized-microservices",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "WAF enforcement bypass via default API Gateway endpoint",
+   "components": [
+    "APIGateway",
+    "WAF",
+    "CloudFront"
+   ],
+   "description": "WAF (wafv2.CfnWebACL) is only created and associated with CloudFront, and only when domainName/subdomain context is supplied; even then the association code (`distribution.props.webAclId = ...`) does not correctly wire the ACL, and the regional association for API Gateway/ALB is commented out. An attacker can simply call the API Gateway's default `execute-api.<region>.amazonaws.com` endpoint directly, completely skipping CloudFront and WAF, nullifying the managed rule set, rate limiting, and SQLi/XSS protections.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad ECS task IAM permissions across all microservices",
+   "components": [
+    "IAM",
+    "API Service (Fargate)",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)",
+    "SecretsManager",
+    "KMS",
+    "SQS",
+    "SNS",
+    "Eventbridge"
+   ],
+   "description": "The CDK grants KMS decrypt, the shared DB credentials secret read, SQS send, SNS publish, and EventBridge put-events to every one of api_svc, auth_svc, and data_svc task roles regardless of actual need (e.g., api_svc should not need direct DB credential access). A compromise of any single container (e.g., via a vulnerable dependency in the lowest-trust API Service) therefore grants an attacker the blast radius of all three services, including the ability to decrypt the database password and forge queue/topic/event bus messages.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Mutable 'latest' ECR tag enables container image supply-chain tampering",
+   "components": [
+    "ECR",
+    "API Service (Fargate)",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)"
+   ],
+   "description": "All three Fargate task definitions pull `ecs.ContainerImage.fromEcrRepository(repo, 'latest')`. Anyone with push access to the ECR repo (compromised CI/CD credentials, leaked IAM keys, or an insider) can overwrite the `latest` tag with a malicious image, which will be deployed on the next task refresh/scaling event without any digest pinning or signature verification to stop it.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Shadow internal load balancers bypass the intended ALB/API Gateway choke point",
+   "components": [
+    "ELB",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)"
+   ],
+   "description": "`ecs_patterns.ApplicationLoadBalancedFargateService` is called three times, each creating its own ALB; only the api_svc ALB is explicitly assigned `albSg`, while the auth_svc and data_svc ALBs retain the pattern's default auto-generated security group (typically open on the listener port). Anything inside the VPC (or reachable via a misrouted NAT/peering/compromised host) can hit auth_svc or data_svc directly, bypassing the api_svc authentication/authorization logic entirely.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Permissive CORS policy on API Gateway",
+   "components": [
+    "APIGateway"
+   ],
+   "description": "`defaultCorsPreflightOptions.allowOrigins: apigateway.Cors.ALL_ORIGINS` permits any web origin to make credentialed/authorization-header-bearing cross-origin requests to the API. A malicious website can leverage a logged-in victim's browser to call the API Gateway \u2192 ALB \u2192 auth_svc/data_svc chain and exfiltrate data or perform actions using the victim's session/token.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared single database credential across all microservices",
+   "components": [
+    "SecretsManager",
+    "RDS",
+    "API Service (Fargate)",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)"
+   ],
+   "description": "A single `DBCredentialsSecret` is generated and granted read access to api_svc, auth_svc, and data_svc with no per-service database users/roles. Compromise of the lowest-privilege service (api_svc, which per the diagram shouldn't even talk to the DB) yields the same full-access database credential used by auth_svc for identity data, enabling lateral access to all application and auth data.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unencrypted traffic between API Gateway, VPC Link, ALB, and Fargate tasks",
+   "components": [
+    "APIGateway",
+    "ELB",
+    "API Service (Fargate)"
+   ],
+   "description": "The VPC Link integration URI is `http://${alb.loadBalancerDnsName}/{proxy}` and the ALB target/listener protocol is `elbv2.ApplicationProtocol.HTTP`; TLS is only terminated at CloudFront/API Gateway edge, meaning traffic between API Gateway and the ALB, and between the ALB and the container, is plaintext. Anyone who can place a host on the VPC subnets (e.g., via a compromised task or misconfigured peering) can sniff or modify in-flight requests, including auth tokens and business data.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No automatic rotation of database credentials",
+   "components": [
+    "SecretsManager",
+    "RDS"
+   ],
+   "description": "`DBCredentialsSecret` is created without a `rotationSchedule`/`addRotationSingleUser` configuration, so the generated password never rotates automatically. If the secret is ever leaked (via logs, a compromised task, or an over-privileged IAM principal), the credential remains valid indefinitely, extending the attacker's window of database access.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Database credential leakage via container environment variables and ECS APIs",
+   "components": [
+    "API Service (Fargate)",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)",
+    "SecretsManager"
+   ],
+   "description": "DB_PASSWORD is injected as a container environment variable via `ecs.Secret.fromSecretsManager`. Any process inside the container, a core-dump, or any IAM principal with `ecs:DescribeTasks`/`DescribeTaskDefinition` permissions in the account can read the resolved value, bypassing the need to call Secrets Manager directly.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad security group allows lateral database access from any ECS task",
+   "components": [
+    "RDS",
+    "SecurityGroup (ecsSg/rdsSg)",
+    "API Service (Fargate)"
+   ],
+   "description": "`rdsSg` ingress rule allows the entire `ecsSg` on port 5432, i.e., every Fargate service (including api_svc, which architecturally should only talk to auth_svc/data_svc) can open a direct TCP connection to PostgreSQL. A compromised api_svc container can therefore bypass the intended service layering and directly query or exfiltrate the application database.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data capture in API Gateway access/execution logs",
+   "components": [
+    "APIGateway",
+    "Cloudwatch"
+   ],
+   "description": "`dataTraceEnabled: true` and `loggingLevel: INFO` cause API Gateway to log full request/response payloads (potentially including auth tokens, passwords, or PII) into CloudWatch Logs with only standard retention/encryption. Any principal with CloudWatch Logs read access (over-privileged IAM user, compromised CI role) can harvest credentials and sensitive customer data from these logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing rate-limiting/brute-force protection on Auth Service",
+   "components": [
+    "WAF",
+    "Auth Service (Fargate)"
+   ],
+   "description": "The only WAF rule configured is `AWSManagedRulesCommonRuleSet`; there is no rate-based rule or AWSManagedRulesATPRuleSet, and WAF itself may not even be in the request path (see WAF bypass threat). This leaves the Auth Service's login/token endpoints exposed to credential-stuffing and brute-force attacks at volume.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unsigned event and queue message injection",
+   "components": [
+    "SQS",
+    "SNS",
+    "Eventbridge",
+    "Data Service (Fargate)"
+   ],
+   "description": "All three Fargate task roles can publish to the Order Queue, Notifications topic, and the shared EventBridge bus with no message signing or schema/origin validation mentioned. A compromised or rogue service (or an over-permissioned IAM principal) can inject forged order/notification events that downstream consumers trust implicitly, manipulating business logic (e.g., fake order fulfillment or notification spam).",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Legacy CloudFront OAI instead of Origin Access Control for S3 origin",
+   "components": [
+    "CloudFront",
+    "S3 (Static Assets)"
+   ],
+   "description": "The distribution uses `cloudfront.OriginAccessIdentity` (OAI), a legacy mechanism with known weaknesses (e.g., only supports SIGV2, broader bucket policy conditions) compared to Origin Access Control (OAC). A bucket policy misconfiguration or future drift could allow direct unauthenticated access to the `StaticAssetsBucket` outside of CloudFront, exposing stored assets.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Destructive removal policies on KMS key, secrets, and database enable availability sabotage",
+   "components": [
+    "KMS",
+    "SecretsManager",
+    "RDS",
+    "ECR"
+   ],
+   "description": "`SharedKmsKey`, `DBCredentialsSecret`, `AppDatabase`, and the ECR repos are all set to `RemovalPolicy.DESTROY`. An attacker or insider with `cloudformation:DeleteStack`/`kms:ScheduleKeyDeletion` permissions (or an accidental `cdk destroy`) can irrecoverably destroy the KMS key and database, rendering all KMS-encrypted secrets permanently undecryptable and causing full data loss \u2014 a high-impact denial-of-service / destruction scenario.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient monitoring/detection controls (no GuardDuty/CloudTrail/Config referenced)",
+   "components": [
+    "Cloudwatch",
+    "XRay"
+   ],
+   "description": "The architecture relies only on CloudWatch Logs/metrics and X-Ray tracing for visibility; there is no GuardDuty, Security Hub, CloudTrail data-event logging, or Config rule evaluation defined in the stack. This creates blind spots for detecting IAM abuse, S3/API exfiltration, or runtime container compromise, and weakens incident forensics/repudiation defense.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "No dead-letter queue / poison-message handling on Order Queue",
+   "components": [
+    "SQS"
+   ],
+   "description": "`OrderQueue` is created as a FIFO queue with content-based dedup but no `deadLetterQueue` configuration (left as a comment). A malformed or maliciously crafted message that repeatedly fails processing in data_svc can block the FIFO message group indefinitely, causing a queue-level denial of service for legitimate order processing.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single-AZ RDS instance with no deletion protection increases availability attack surface",
+   "components": [
+    "RDS"
+   ],
+   "description": "`multiAz: false` and no `deletionProtection` flag mean the PostgreSQL instance has no automatic failover and can be deleted via the API/console by any principal with `rds:DeleteDBInstance`. An attacker who gains limited IAM access (or exploits an AZ outage) can cause an extended outage of the application and auth data store with no built-in resilience.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overprivileged AWS-managed X-Ray policy attached to every task role",
+   "components": [
+    "IAM",
+    "XRay",
+    "API Service (Fargate)",
+    "Auth Service (Fargate)",
+    "Data Service (Fargate)"
+   ],
+   "description": "Each task role is attached the full `AWSXRayDaemonWriteAccess` managed policy when `enableXRay` is true, granting broad X-Ray write permissions beyond the minimal `PutTraceSegments`/`PutTelemetryRecords` actually needed by the sidecar. This slightly expands the privilege set available to an attacker who compromises a task role, which could be used to pollute or manipulate tracing data to hide malicious activity.",
+   "stride": [
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Route53/ACM DNS validation misuse for domain hijacking",
+   "components": [
+    "Route53",
+    "APIGateway"
+   ],
+   "description": "`route53.HostedZone.fromLookup` plus `CertificateValidation.fromDns(zone)` requires broad Route53 write permissions in the deploying IAM role. If that CI/CD or deployment role is overly permissive or compromised, an attacker could create additional DNS validation/alias records in the same hosted zone to issue certificates for, or redirect traffic from, the production subdomain.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"WAF enforcement bypass via default API Gateway endpoint\", \"components\": [\"APIGateway\", \"WAF\", \"CloudFront\"], \"description\": \"WAF (wafv2.CfnWebACL) is only created and associated with CloudFront, and only when domainName/subdomain context is supplied; even then the association code (`distribution.props.webAclId = ...`) does not correctly wire the ACL, and the regional association for API Gateway/ALB is commented out. An attacker can simply call the API Gateway's default `execute-api.<region>.amazonaws.com` endpoint directly, completely skipping CloudFront and WAF, nullifying the managed rule set, rate limiting, and SQLi/XSS protections.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly broad ECS task IAM permissions across all microservices\", \"components\": [\"IAM\", \"API Service (Fargate)\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\", \"SecretsManager\", \"KMS\", \"SQS\", \"SNS\", \"Eventbridge\"], \"description\": \"The CDK grants KMS decrypt, the shared DB credentials secret read, SQS send, SNS publish, and EventBridge put-events to every one of api_svc, auth_svc, and data_svc task roles regardless of actual need (e.g., api_svc should not need direct DB credential access). A compromise of any single container (e.g., via a vulnerable dependency in the lowest-trust API Service) therefore grants an attacker the blast radius of all three services, including the ability to decrypt the database password and forge queue/topic/event bus messages.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Mutable 'latest' ECR tag enables container image supply-chain tampering\", \"components\": [\"ECR\", \"API Service (Fargate)\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\"], \"description\": \"All three Fargate task definitions pull `ecs.ContainerImage.fromEcrRepository(repo, 'latest')`. Anyone with push access to the ECR repo (compromised CI/CD credentials, leaked IAM keys, or an insider) can overwrite the `latest` tag with a malicious image, which will be deployed on the next task refresh/scaling event without any digest pinning or signature verification to stop it.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Shadow internal load balancers bypass the intended ALB/API Gateway choke point\", \"components\": [\"ELB\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\"], \"description\": \"`ecs_patterns.ApplicationLoadBalancedFargateService` is called three times, each creating its own ALB; only the api_svc ALB is explicitly assigned `albSg`, while the auth_svc and data_svc ALBs retain the pattern's default auto-generated security group (typically open on the listener port). Anything inside the VPC (or reachable via a misrouted NAT/peering/compromised host) can hit auth_svc or data_svc directly, bypassing the api_svc authentication/authorization logic entirely.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Permissive CORS policy on API Gateway\", \"components\": [\"APIGateway\"], \"description\": \"`defaultCorsPreflightOptions.allowOrigins: apigateway.Cors.ALL_ORIGINS` permits any web origin to make credentialed/authorization-header-bearing cross-origin requests to the API. A malicious website can leverage a logged-in victim's browser to call the API Gateway \u2192 ALB \u2192 auth_svc/data_svc chain and exfiltrate data or perform actions using the victim's session/token.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Shared single database credential across all microservices\", \"components\": [\"SecretsManager\", \"RDS\", \"API Service (Fargate)\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\"], \"description\": \"A single `DBCredentialsSecret` is generated and granted read access to api_svc, auth_svc, and data_svc with no per-service database users/roles. Compromise of the lowest-privilege service (api_svc, which per the diagram shouldn't even talk to the DB) yields the same full-access database credential used by auth_svc for identity data, enabling lateral access to all application and auth data.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unencrypted traffic between API Gateway, VPC Link, ALB, and Fargate tasks\", \"components\": [\"APIGateway\", \"ELB\", \"API Service (Fargate)\"], \"description\": \"The VPC Link integration URI is `http://${alb.loadBalancerDnsName}/{proxy}` and the ALB target/listener protocol is `elbv2.ApplicationProtocol.HTTP`; TLS is only terminated at CloudFront/API Gateway edge, meaning traffic between API Gateway and the ALB, and between the ALB and the container, is plaintext. Anyone who can place a host on the VPC subnets (e.g., via a compromised task or misconfigured peering) can sniff or modify in-flight requests, including auth tokens and business data.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"No automatic rotation of database credentials\", \"components\": [\"SecretsManager\", \"RDS\"], \"description\": \"`DBCredentialsSecret` is created without a `rotationSchedule`/`addRotationSingleUser` configuration, so the generated password never rotates automatically. If the secret is ever leaked (via logs, a compromised task, or an over-privileged IAM principal), the credential remains valid indefinitely, extending the attacker's window of database access.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Database credential leakage via container environment variables and ECS APIs\", \"components\": [\"API Service (Fargate)\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\", \"SecretsManager\"], \"description\": \"DB_PASSWORD is injected as a container environment variable via `ecs.Secret.fromSecretsManager`. Any process inside the container, a core-dump, or any IAM principal with `ecs:DescribeTasks`/`DescribeTaskDefinition` permissions in the account can read the resolved value, bypassing the need to call Secrets Manager directly.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly broad security group allows lateral database access from any ECS task\", \"components\": [\"RDS\", \"SecurityGroup (ecsSg/rdsSg)\", \"API Service (Fargate)\"], \"description\": \"`rdsSg` ingress rule allows the entire `ecsSg` on port 5432, i.e., every Fargate service (including api_svc, which architecturally should only talk to auth_svc/data_svc) can open a direct TCP connection to PostgreSQL. A compromised api_svc container can therefore bypass the intended service layering and directly query or exfiltrate the application database.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Sensitive data capture in API Gateway access/execution logs\", \"components\": [\"APIGateway\", \"Cloudwatch\"], \"description\": \"`dataTraceEnabled: true` and `loggingLevel: INFO` cause API Gateway to log full request/response payloads (potentially including auth tokens, passwords, or PII) into CloudWatch Logs with only standard retention/encryption. Any principal with CloudWatch Logs read access (over-privileged IAM user, compromised CI role) can harvest credentials and sensitive customer data from these logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Missing rate-limiting/brute-force protection on Auth Service\", \"components\": [\"WAF\", \"Auth Service (Fargate)\"], \"description\": \"The only WAF rule configured is `AWSManagedRulesCommonRuleSet`; there is no rate-based rule or AWSManagedRulesATPRuleSet, and WAF itself may not even be in the request path (see WAF bypass threat). This leaves the Auth Service's login/token endpoints exposed to credential-stuffing and brute-force attacks at volume.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Unauthenticated/unsigned event and queue message injection\", \"components\": [\"SQS\", \"SNS\", \"Eventbridge\", \"Data Service (Fargate)\"], \"description\": \"All three Fargate task roles can publish to the Order Queue, Notifications topic, and the shared EventBridge bus with no message signing or schema/origin validation mentioned. A compromised or rogue service (or an over-permissioned IAM principal) can inject forged order/notification events that downstream consumers trust implicitly, manipulating business logic (e.g., fake order fulfillment or notification spam).\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Legacy CloudFront OAI instead of Origin Access Control for S3 origin\", \"components\": [\"CloudFront\", \"S3 (Static Assets)\"], \"description\": \"The distribution uses `cloudfront.OriginAccessIdentity` (OAI), a legacy mechanism with known weaknesses (e.g., only supports SIGV2, broader bucket policy conditions) compared to Origin Access Control (OAC). A bucket policy misconfiguration or future drift could allow direct unauthenticated access to the `StaticAssetsBucket` outside of CloudFront, exposing stored assets.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Destructive removal policies on KMS key, secrets, and database enable availability sabotage\", \"components\": [\"KMS\", \"SecretsManager\", \"RDS\", \"ECR\"], \"description\": \"`SharedKmsKey`, `DBCredentialsSecret`, `AppDatabase`, and the ECR repos are all set to `RemovalPolicy.DESTROY`. An attacker or insider with `cloudformation:DeleteStack`/`kms:ScheduleKeyDeletion` permissions (or an accidental `cdk destroy`) can irrecoverably destroy the KMS key and database, rendering all KMS-encrypted secrets permanently undecryptable and causing full data loss \u2014 a high-impact denial-of-service / destruction scenario.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Insufficient monitoring/detection controls (no GuardDuty/CloudTrail/Config referenced)\", \"components\": [\"Cloudwatch\", \"XRay\"], \"description\": \"The architecture relies only on CloudWatch Logs/metrics and X-Ray tracing for visibility; there is no GuardDuty, Security Hub, CloudTrail data-event logging, or Config rule evaluation defined in the stack. This creates blind spots for detecting IAM abuse, S3/API exfiltration, or runtime container compromise, and weakens incident forensics/repudiation defense.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"No dead-letter queue / poison-message handling on Order Queue\", \"components\": [\"SQS\"], \"description\": \"`OrderQueue` is created as a FIFO queue with content-based dedup but no `deadLetterQueue` configuration (left as a comment). A malformed or maliciously crafted message that repeatedly fails processing in data_svc can block the FIFO message group indefinitely, causing a queue-level denial of service for legitimate order processing.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Single-AZ RDS instance with no deletion protection increases availability attack surface\", \"components\": [\"RDS\"], \"description\": \"`multiAz: false` and no `deletionProtection` flag mean the PostgreSQL instance has no automatic failover and can be deleted via the API/console by any principal with `rds:DeleteDBInstance`. An attacker who gains limited IAM access (or exploits an AZ outage) can cause an extended outage of the application and auth data store with no built-in resilience.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overprivileged AWS-managed X-Ray policy attached to every task role\", \"components\": [\"IAM\", \"XRay\", \"API Service (Fargate)\", \"Auth Service (Fargate)\", \"Data Service (Fargate)\"], \"description\": \"Each task role is attached the full `AWSXRayDaemonWriteAccess` managed policy when `enableXRay` is true, granting broad X-Ray write permissions beyond the minimal `PutTraceSegments`/`PutTelemetryRecords` actually needed by the sidecar. This slightly expands the privilege set available to an attacker who compromises a task role, which could be used to pollute or manipulate tracing data to hide malicious activity.\", \"stride\": [\"Elevation of Privilege\", \"Repudiation\"]}, {\"name\": \"Route53/ACM DNS validation misuse for domain hijacking\", \"components\": [\"Route53\", \"APIGateway\"], \"description\": \"`route53.HostedZone.fromLookup` plus `CertificateValidation.fromDns(zone)` requires broad Route53 write permissions in the deploying IAM role. If that CI/CD or deployment role is overly permissive or compromised, an attacker could create additional DNS validation/alias records in the same hosted zone to issue certificates for, or redirect traffic from, the production subdomain.\", \"stride\": [\"Spoofing\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13070,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 9315,
+    "output_tokens_details": {
+     "thinking_tokens": 4704
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13070,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 9315,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13070,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13070
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

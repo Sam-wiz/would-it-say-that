@@ -1,0 +1,305 @@
+{
+ "system": "distributed-storage",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly-broad shared IAM execution role across Lambdas",
+   "components": [
+    "commonLambdaRole",
+    "FileUploadLambda",
+    "FileSearchLambda",
+    "AuthorizerLambda",
+    "PrimaryStorageBucket",
+    "MetadataTable"
+   ],
+   "description": "All three Lambdas (upload/download, search, and even the Lambda Authorizer) share one IAM role granted grantReadWrite on the primary S3 bucket and grantReadWriteData on DynamoDB. Compromising the lowest-privilege function (e.g., the search Lambda via a query injection) grants the attacker the same read/write access to all file content and metadata as the upload handler, enabling lateral movement and full data exfiltration/tampering.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda Authorizer over-privileged and logic-trust bypass",
+   "components": [
+    "AuthorizerLambda",
+    "APIGateway TokenAuthorizer",
+    "REST API"
+   ],
+   "description": "The TokenAuthorizer uses the same broad commonLambdaRole (S3 read/write, DynamoDB read/write) instead of a minimal role with zero data-plane access, and results are cached for 5 minutes. If the authorizer logic is flawed or the signing key/JWKS validation is weak, a forged or stolen token is cached as 'allow' for 5 minutes, and a successful compromise of the authorizer function itself gives direct file storage access, not just auth decisions.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IDOR / missing tenant isolation on file metadata and search",
+   "components": [
+    "FileSearchLambda",
+    "FileMetadataManager",
+    "MetadataTable (DynamoDB)"
+   ],
+   "description": "The DynamoDB table keys metadata only by fileId/versionId with no per-user/tenant partition enforced at the IAM or table level (no fine-grained access control, no leading-key condition). An authenticated user can enumerate or guess fileId values via the /search or /files GET endpoints to read or download other users' files and metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS combined with bearer-token auth header",
+   "components": [
+    "REST API (defaultCorsPreflightOptions)",
+    "APIGateway TokenAuthorizer",
+    "End Users"
+   ],
+   "description": "CORS is configured with allowOrigins: ALL_ORIGINS and ALL_METHODS while the API relies on an Authorization header bearer token for auth instead of cookies. A malicious web page can trick a victim's browser/JS (via XSS on any trusted site or a phishing page with stolen token) into making authenticated cross-origin calls to the file API, enabling token replay or data exfiltration from any origin.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "WAF default-allow with minimal rule coverage and no rate limiting",
+   "components": [
+    "WAF (AppWebACL)",
+    "APIGateway REST API"
+   ],
+   "description": "The WebACL's defaultAction is allow with only AWSManagedRulesCommonRuleSet and the IP reputation list enabled (SQLi/rate-limit rules are commented out). An attacker can brute-force the authorizer token, scrape the /search endpoint, or send large-volume upload requests without being throttled, leading to credential stuffing, scraping, or resource-exhaustion DoS against Lambda/API Gateway.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "ELB inserted between API Gateway and Lambda enabling auth bypass",
+   "components": [
+    "ELB (Load Balancer)",
+    "APIGateway",
+    "Lambda functions"
+   ],
+   "description": "The architecture diagram shows API Gateway routing through an ELB to reach the Lambda handlers, an unusual pattern for Lambda backends. If the ELB has any public-facing listener or is reachable outside the API Gateway path (e.g., via a leaked internal DNS name or misconfigured security group), an attacker can invoke the File Upload/Metadata/Search Lambdas directly, completely bypassing the WAF and the Lambda Authorizer.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "S3 presigned URL / direct object retrieval abuse",
+   "components": [
+    "FileUploadLambda",
+    "PrimaryStorageBucket (S3)"
+   ],
+   "description": "The upload/download handler returns file content or presigned URLs (per the diagram's 'Return File' flow). If presigned URL expiration is set too long or URLs are logged/cached, a leaked URL grants anyone direct, unauthenticated access to a specific object in the primary bucket, bypassing WAF, API Gateway auth, and IAM entirely for that object's lifetime.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via API Gateway access/execution logs",
+   "components": [
+    "ApiAccessLogs (LogGroup)",
+    "REST API deployOptions (dataTraceEnabled: true)"
+   ],
+   "description": "dataTraceEnabled is set to true with INFO-level logging, causing full request/response bodies (potentially including file content, tokens, and PII) to be written to CloudWatch Logs with only a 7-day default retention. Anyone with CloudWatch read access (via over-permissioned IAM, a compromised CI/CD role, or log export) can read sensitive payloads and bearer tokens in plaintext.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unencrypted/unrestricted SNS topic exposing file-access telemetry",
+   "components": [
+    "SNS (NotificationTopic)",
+    "Eventbridge",
+    "S3 Object Created events"
+   ],
+   "description": "The NotificationTopic has no explicit topic policy restricting Publish/Subscribe and no KMS encryption configured, relying only on default settings. An attacker with any sns:Subscribe permission in the account (or via a misconfigured cross-account trust) can subscribe to the topic and passively observe which files are being uploaded/accessed, mapping user activity patterns, or spoof-publish fake notifications to users.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "CloudTrail data-event dependency creates monitoring blind spot",
+   "components": [
+    "S3ObjectEventsRule (Eventbridge)",
+    "CloudTrail",
+    "PrimaryStorageBucket"
+   ],
+   "description": "The EventBridge rule filters on 'AWS API Call via CloudTrail' detail-type for PutObject/GetObject/DeleteObject, but S3 data-event logging in CloudTrail is not enabled anywhere in this stack and is not enabled by default. An attacker who exfiltrates or deletes objects via GetObject/DeleteObject generates no EventBridge/SNS alert and leaves no CloudTrail trail, enabling silent data theft or destruction with full repudiation.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 replication role / cross-bucket trust abuse for backup tampering",
+   "components": [
+    "ReplicationRole (IAM)",
+    "PrimaryStorageBucket",
+    "BackupStorageBucket"
+   ],
+   "description": "The replication role can ReplicateObject/ReplicateDelete/ReplicateTags into the backup bucket, and delete-marker replication is enabled. If an attacker gains write access to the primary bucket (e.g., via a compromised Lambda role) and deletes objects, the delete markers are automatically replicated to backups, potentially destroying the only recovery copy before the 7-year backup lifecycle expiration is noticed.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No input validation enables injection/path traversal in file handlers",
+   "components": [
+    "FileUploadLambda",
+    "FileMetadataManager",
+    "PrimaryStorageBucket"
+   ],
+   "description": "The Lambda code is only placeholder logging with no validation logic defined; when implemented without sanitization, user-supplied fileId/key values could allow path traversal in S3 object keys (writing outside intended prefixes) or injection into DynamoDB queries (e.g., unsanitized FilterExpression), letting an attacker overwrite arbitrary objects or exfiltrate unrelated metadata records.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of S3 object-level encryption key segregation (shared S3-managed keys)",
+   "components": [
+    "PrimaryStorageBucket",
+    "BackupStorageBucket",
+    "S3_MANAGED encryption"
+   ],
+   "description": "Both buckets use SSE-S3 (AWS-managed keys) rather than a customer-managed KMS key with a restrictive key policy. This means there is no way to independently revoke decrypt capability for a specific compromised Lambda role, and all data in the account-level S3 key material is equally accessible to anyone with s3:GetObject permission, removing a key-based defense-in-depth layer.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unbounded/unthrottled file uploads enabling storage and cost DoS",
+   "components": [
+    "FileUploadLambda",
+    "API Gateway /files POST",
+    "PrimaryStorageBucket"
+   ],
+   "description": "There is no API Gateway request size limit, Lambda payload/body validation, or S3 upload quota configured. An authenticated (or, if WAF/authorizer is bypassed, unauthenticated) actor can repeatedly POST large files or many small files to exhaust Lambda concurrency, inflate S3 storage costs, and trigger cascading EventBridge/SNS notification floods.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Backup bucket read access unnecessarily granted to all Lambdas",
+   "components": [
+    "BackupStorageBucket",
+    "commonLambdaRole",
+    "FileSearchLambda",
+    "FileMetadataManager"
+   ],
+   "description": "backupBucket.grantRead(commonLambdaRole) gives the search and metadata Lambdas (which have no functional need for backup data) read access to the backup bucket. Compromise of the lower-sensitivity search function therefore also exposes the backup copies of all historical file versions, undermining the purpose of the backup as an isolated recovery copy.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "TokenAuthorizer result caching enables stale privilege retention",
+   "components": [
+    "TokenAuthorizer (resultsCacheTtl: 5 min)",
+    "API Gateway"
+   ],
+   "description": "Authorization decisions (including the IAM policy document returned by the authorizer) are cached per-token for 5 minutes. If a user's access is revoked, their token is blacklisted, or their permissions are downgraded mid-session, the cached 'allow' decision still permits full access to the file APIs for up to 5 more minutes, allowing a terminated/compromised credential to continue operating.",
+   "stride": [
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "S3 bucket policy does not enforce TLS/SSE or deny public ACLs explicitly",
+   "components": [
+    "PrimaryStorageBucket",
+    "BackupStorageBucket"
+   ],
+   "description": "Block Public Access is enabled, but no explicit bucket policy denies non-TLS (aws:SecureTransport=false) requests or requires encryption headers on PutObject. A misconfigured client or compromised Lambda could be coerced into plaintext HTTP access or a future IAM change could re-expose objects without a policy-level guardrail catching it.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF association scoped only to API Gateway stage, not covering direct backend paths",
+   "components": [
+    "WebACLAssociation",
+    "APIGateway deploymentStage",
+    "ELB"
+   ],
+   "description": "The WAFv2 WebACL is associated only with api.deploymentStage.stageArn. Any traffic reaching the Load Balancer or Lambda functions through a path other than the API Gateway stage (e.g., the ELB bypass threat above, or a future direct Lambda Function URL) is not inspected by WAF rules at all, leaving those paths fully exposed to injection and bot traffic.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB table lacks fine-grained IAM conditions (no leading-key/tag-based policy)",
+   "components": [
+    "MetadataTable",
+    "commonLambdaRole"
+   ],
+   "description": "grantReadWriteData grants unconditioned dynamodb:GetItem/PutItem/Query/Scan over the entire table rather than scoping access via IAM condition keys (e.g., dynamodb:LeadingKeys) tied to the authenticated user's identity. A logic bug in the metadata Lambda (not an IAM restriction) is the only thing preventing a user from querying or scanning another user's metadata records directly.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient CloudWatch log retention undermines incident response",
+   "components": [
+    "ApiAccessLogs",
+    "CommonLambdaExecutionRole (AWSLambdaBasicExecutionRole)",
+    "logRetentionDays default=7"
+   ],
+   "description": "Default log retention is only 7 days for both API Gateway access logs and Lambda execution logs. An attack that is discovered after a week (common for slow data exfiltration via the search/download APIs) will have no corresponding log evidence available, severely limiting forensic investigation and non-repudiation guarantees.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overly-broad shared IAM execution role across Lambdas\",\"components\":[\"commonLambdaRole\",\"FileUploadLambda\",\"FileSearchLambda\",\"AuthorizerLambda\",\"PrimaryStorageBucket\",\"MetadataTable\"],\"description\":\"All three Lambdas (upload/download, search, and even the Lambda Authorizer) share one IAM role granted grantReadWrite on the primary S3 bucket and grantReadWriteData on DynamoDB. Compromising the lowest-privilege function (e.g., the search Lambda via a query injection) grants the attacker the same read/write access to all file content and metadata as the upload handler, enabling lateral movement and full data exfiltration/tampering.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Lambda Authorizer over-privileged and logic-trust bypass\",\"components\":[\"AuthorizerLambda\",\"APIGateway TokenAuthorizer\",\"REST API\"],\"description\":\"The TokenAuthorizer uses the same broad commonLambdaRole (S3 read/write, DynamoDB read/write) instead of a minimal role with zero data-plane access, and results are cached for 5 minutes. If the authorizer logic is flawed or the signing key/JWKS validation is weak, a forged or stolen token is cached as 'allow' for 5 minutes, and a successful compromise of the authorizer function itself gives direct file storage access, not just auth decisions.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"IDOR / missing tenant isolation on file metadata and search\",\"components\":[\"FileSearchLambda\",\"FileMetadataManager\",\"MetadataTable (DynamoDB)\"],\"description\":\"The DynamoDB table keys metadata only by fileId/versionId with no per-user/tenant partition enforced at the IAM or table level (no fine-grained access control, no leading-key condition). An authenticated user can enumerate or guess fileId values via the /search or /files GET endpoints to read or download other users' files and metadata.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Overly permissive CORS combined with bearer-token auth header\",\"components\":[\"REST API (defaultCorsPreflightOptions)\",\"APIGateway TokenAuthorizer\",\"End Users\"],\"description\":\"CORS is configured with allowOrigins: ALL_ORIGINS and ALL_METHODS while the API relies on an Authorization header bearer token for auth instead of cookies. A malicious web page can trick a victim's browser/JS (via XSS on any trusted site or a phishing page with stolen token) into making authenticated cross-origin calls to the file API, enabling token replay or data exfiltration from any origin.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"WAF default-allow with minimal rule coverage and no rate limiting\",\"components\":[\"WAF (AppWebACL)\",\"APIGateway REST API\"],\"description\":\"The WebACL's defaultAction is allow with only AWSManagedRulesCommonRuleSet and the IP reputation list enabled (SQLi/rate-limit rules are commented out). An attacker can brute-force the authorizer token, scrape the /search endpoint, or send large-volume upload requests without being throttled, leading to credential stuffing, scraping, or resource-exhaustion DoS against Lambda/API Gateway.\",\"stride\":[\"Denial of Service\",\"Spoofing\"]},{\"name\":\"ELB inserted between API Gateway and Lambda enabling auth bypass\",\"components\":[\"ELB (Load Balancer)\",\"APIGateway\",\"Lambda functions\"],\"description\":\"The architecture diagram shows API Gateway routing through an ELB to reach the Lambda handlers, an unusual pattern for Lambda backends. If the ELB has any public-facing listener or is reachable outside the API Gateway path (e.g., via a leaked internal DNS name or misconfigured security group), an attacker can invoke the File Upload/Metadata/Search Lambdas directly, completely bypassing the WAF and the Lambda Authorizer.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"S3 presigned URL / direct object retrieval abuse\",\"components\":[\"FileUploadLambda\",\"PrimaryStorageBucket (S3)\"],\"description\":\"The upload/download handler returns file content or presigned URLs (per the diagram's 'Return File' flow). If presigned URL expiration is set too long or URLs are logged/cached, a leaked URL grants anyone direct, unauthenticated access to a specific object in the primary bucket, bypassing WAF, API Gateway auth, and IAM entirely for that object's lifetime.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]},{\"name\":\"Sensitive data exposure via API Gateway access/execution logs\",\"components\":[\"ApiAccessLogs (LogGroup)\",\"REST API deployOptions (dataTraceEnabled: true)\"],\"description\":\"dataTraceEnabled is set to true with INFO-level logging, causing full request/response bodies (potentially including file content, tokens, and PII) to be written to CloudWatch Logs with only a 7-day default retention. Anyone with CloudWatch read access (via over-permissioned IAM, a compromised CI/CD role, or log export) can read sensitive payloads and bearer tokens in plaintext.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Unencrypted/unrestricted SNS topic exposing file-access telemetry\",\"components\":[\"SNS (NotificationTopic)\",\"Eventbridge\",\"S3 Object Created events\"],\"description\":\"The NotificationTopic has no explicit topic policy restricting Publish/Subscribe and no KMS encryption configured, relying only on default settings. An attacker with any sns:Subscribe permission in the account (or via a misconfigured cross-account trust) can subscribe to the topic and passively observe which files are being uploaded/accessed, mapping user activity patterns, or spoof-publish fake notifications to users.\",\"stride\":[\"Information Disclosure\",\"Spoofing\",\"Tampering\"]},{\"name\":\"CloudTrail data-event dependency creates monitoring blind spot\",\"components\":[\"S3ObjectEventsRule (Eventbridge)\",\"CloudTrail\",\"PrimaryStorageBucket\"],\"description\":\"The EventBridge rule filters on 'AWS API Call via CloudTrail' detail-type for PutObject/GetObject/DeleteObject, but S3 data-event logging in CloudTrail is not enabled anywhere in this stack and is not enabled by default. An attacker who exfiltrates or deletes objects via GetObject/DeleteObject generates no EventBridge/SNS alert and leaves no CloudTrail trail, enabling silent data theft or destruction with full repudiation.\",\"stride\":[\"Repudiation\",\"Information Disclosure\"]},{\"name\":\"S3 replication role / cross-bucket trust abuse for backup tampering\",\"components\":[\"ReplicationRole (IAM)\",\"PrimaryStorageBucket\",\"BackupStorageBucket\"],\"description\":\"The replication role can ReplicateObject/ReplicateDelete/ReplicateTags into the backup bucket, and delete-marker replication is enabled. If an attacker gains write access to the primary bucket (e.g., via a compromised Lambda role) and deletes objects, the delete markers are automatically replicated to backups, potentially destroying the only recovery copy before the 7-year backup lifecycle expiration is noticed.\",\"stride\":[\"Tampering\",\"Denial of Service\"]},{\"name\":\"No input validation enables injection/path traversal in file handlers\",\"components\":[\"FileUploadLambda\",\"FileMetadataManager\",\"PrimaryStorageBucket\"],\"description\":\"The Lambda code is only placeholder logging with no validation logic defined; when implemented without sanitization, user-supplied fileId/key values could allow path traversal in S3 object keys (writing outside intended prefixes) or injection into DynamoDB queries (e.g., unsanitized FilterExpression), letting an attacker overwrite arbitrary objects or exfiltrate unrelated metadata records.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Lack of S3 object-level encryption key segregation (shared S3-managed keys)\",\"components\":[\"PrimaryStorageBucket\",\"BackupStorageBucket\",\"S3_MANAGED encryption\"],\"description\":\"Both buckets use SSE-S3 (AWS-managed keys) rather than a customer-managed KMS key with a restrictive key policy. This means there is no way to independently revoke decrypt capability for a specific compromised Lambda role, and all data in the account-level S3 key material is equally accessible to anyone with s3:GetObject permission, removing a key-based defense-in-depth layer.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Unbounded/unthrottled file uploads enabling storage and cost DoS\",\"components\":[\"FileUploadLambda\",\"API Gateway /files POST\",\"PrimaryStorageBucket\"],\"description\":\"There is no API Gateway request size limit, Lambda payload/body validation, or S3 upload quota configured. An authenticated (or, if WAF/authorizer is bypassed, unauthenticated) actor can repeatedly POST large files or many small files to exhaust Lambda concurrency, inflate S3 storage costs, and trigger cascading EventBridge/SNS notification floods.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Backup bucket read access unnecessarily granted to all Lambdas\",\"components\":[\"BackupStorageBucket\",\"commonLambdaRole\",\"FileSearchLambda\",\"FileMetadataManager\"],\"description\":\"backupBucket.grantRead(commonLambdaRole) gives the search and metadata Lambdas (which have no functional need for backup data) read access to the backup bucket. Compromise of the lower-sensitivity search function therefore also exposes the backup copies of all historical file versions, undermining the purpose of the backup as an isolated recovery copy.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"TokenAuthorizer result caching enables stale privilege retention\",\"components\":[\"TokenAuthorizer (resultsCacheTtl: 5 min)\",\"API Gateway\"],\"description\":\"Authorization decisions (including the IAM policy document returned by the authorizer) are cached per-token for 5 minutes. If a user's access is revoked, their token is blacklisted, or their permissions are downgraded mid-session, the cached 'allow' decision still permits full access to the file APIs for up to 5 more minutes, allowing a terminated/compromised credential to continue operating.\",\"stride\":[\"Elevation of Privilege\",\"Repudiation\"]},{\"name\":\"S3 bucket policy does not enforce TLS/SSE or deny public ACLs explicitly\",\"components\":[\"PrimaryStorageBucket\",\"BackupStorageBucket\"],\"description\":\"Block Public Access is enabled, but no explicit bucket policy denies non-TLS (aws:SecureTransport=false) requests or requires encryption headers on PutObject. A misconfigured client or compromised Lambda could be coerced into plaintext HTTP access or a future IAM change could re-expose objects without a policy-level guardrail catching it.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"WAF association scoped only to API Gateway stage, not covering direct backend paths\",\"components\":[\"WebACLAssociation\",\"APIGateway deploymentStage\",\"ELB\"],\"description\":\"The WAFv2 WebACL is associated only with api.deploymentStage.stageArn. Any traffic reaching the Load Balancer or Lambda functions through a path other than the API Gateway stage (e.g., the ELB bypass threat above, or a future direct Lambda Function URL) is not inspected by WAF rules at all, leaving those paths fully exposed to injection and bot traffic.\",\"stride\":[\"Spoofing\",\"Denial of Service\"]},{\"name\":\"DynamoDB table lacks fine-grained IAM conditions (no leading-key/tag-based policy)\",\"components\":[\"MetadataTable\",\"commonLambdaRole\"],\"description\":\"grantReadWriteData grants unconditioned dynamodb:GetItem/PutItem/Query/Scan over the entire table rather than scoping access via IAM condition keys (e.g., dynamodb:LeadingKeys) tied to the authenticated user's identity. A logic bug in the metadata Lambda (not an IAM restriction) is the only thing preventing a user from querying or scanning another user's metadata records directly.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Insufficient CloudWatch log retention undermines incident response\",\"components\":[\"ApiAccessLogs\",\"CommonLambdaExecutionRole (AWSLambdaBasicExecutionRole)\",\"logRetentionDays default=7\"],\"description\":\"Default log retention is only 7 days for both API Gateway access logs and Lambda execution logs. An attack that is discovered after a week (common for slow data exfiltration via the search/download APIs) will have no corresponding log evidence available, severely limiting forensic investigation and non-repudiation guarantees.\",\"stride\":[\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11044,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6585,
+    "output_tokens_details": {
+     "thinking_tokens": 2112
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11044,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6585,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11044,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11044
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

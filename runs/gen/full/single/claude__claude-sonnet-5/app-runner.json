@@ -1,0 +1,261 @@
+{
+ "system": "app-runner",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Supply-chain compromise via auto-deployed GitHub source",
+   "components": [
+    "GitHub",
+    "AWS CodeStar Connection",
+    "AWS CodeBuild",
+    "App Runner ECR",
+    "App Runner Service (autoDeploymentsEnabled)"
+   ],
+   "description": "Because autoDeploymentsEnabled is true and the CodeStar connection trusts the configured GitHub repo/branch, an attacker who compromises the repo (stolen PAT, malicious PR merged, or compromised CI token) gets code built by CodeBuild and automatically deployed to production App Runner with no manual approval gate. This gives full remote code execution inside the Fargate tasks running the service.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Mutable ':latest' image tag substitution on the image path",
+   "components": [
+    "Customer ECR",
+    "App Runner Service (imageIdentifier :latest)",
+    "AppRunnerAccessRole"
+   ],
+   "description": "The image source config pins the service to the mutable 'latest' tag rather than an immutable digest, so anyone able to push to the Customer ECR repo (or a compromised build pipeline) can silently swap the running image on the next deployment/restart. This enables tampering with the deployed workload without detection via the App Runner config itself.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad ECR access role permissions (resources: '*')",
+   "components": [
+    "AppRunnerAccessRole",
+    "IAM",
+    "ECR (all repos in account)"
+   ],
+   "description": "The AppRunnerAccessRole policy grants ecr:GetAuthorizationToken, BatchGetImage, DescribeRepositories, ListImages, etc. on resources:'*' instead of scoping to the specific service/customer ECR repo. A compromised App Runner deployment pipeline or leaked role credentials could enumerate and pull images from any ECR repository in the account, disclosing other teams' proprietary images.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared KMS key creates broad blast radius across secrets, logs, and images",
+   "components": [
+    "KMS (AppEncryptionKey)",
+    "SecretsManager (ApplicationSecrets)",
+    "AppRunnerServiceRepo (ECR)",
+    "AppRunnerLogGroup",
+    "AppRunnerInstanceRole"
+   ],
+   "description": "A single CMK is used to encrypt Secrets Manager secrets, the service's ECR repo, and the CloudWatch log group, and the App Runner instance role is granted broad kms:Encrypt/Decrypt on it. If the Fargate task (running customer application code) is compromised via an app-level vuln, the attacker can use the instance role's KMS grant to decrypt any other resource protected by that same key, far beyond what the app actually needs.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Confused deputy via missing source-account/source-arn conditions on service-principal trust policies",
+   "components": [
+    "AppRunnerInstanceRole",
+    "AppRunnerAccessRole",
+    "IAM"
+   ],
+   "description": "Both IAM roles trust the bare service principals tasks.apprunner.amazonaws.com and build.apprunner.amazonaws.com without aws:SourceArn/aws:SourceAccount conditions. This is the classic confused-deputy pattern AWS warns about for service roles, increasing risk that App Runner resources in a different (e.g. attacker-controlled) account could under certain misconfigurations cause these roles to be assumed on their behalf.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated public App Runner endpoint with no WAF/Shield",
+   "components": [
+    "Client",
+    "App Runner Service default domain",
+    "L7 Request Router",
+    "Fargate Tasks"
+   ],
+   "description": "The App Runner service is reachable directly on its public *.awsapprunner.com (or custom) domain with no AWS WAF, Shield Advanced, or NLB-based IP allow-listing in front of it (the NLB/Route53 path in the diagram is not actually wired into the CDK). This leaves the service exposed to L7 DDoS, credential stuffing, and injection probing with no edge filtering layer.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Secret/config value leakage via CloudWatch application logs",
+   "components": [
+    "Fargate Tasks (application)",
+    "CloudWatch",
+    "AppRunnerLogGroup",
+    "ApplicationSecrets",
+    "AppConfigParameter"
+   ],
+   "description": "The app receives APP_SECRET_ARN and APP_CONFIG_PARAM_NAME as plain environment variables and must fetch/log data at runtime; if the application (or an error handler) logs secret values or stack traces containing them, they land in the CloudWatch log group which is readable by any IAM principal with logs:GetLogEvents, exposing credentials outside the intended trust boundary.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Default App Runner egress bypasses customer network controls",
+   "components": [
+    "Fargate Tasks",
+    "NAT Gateway (App Runner-managed)",
+    "Internet Gateway (App Runner-managed)",
+    "Customer VPC (optional)"
+   ],
+   "description": "When enableVpcConnector is false (the default), all outbound traffic from the Fargate tasks exits through AWS-managed NAT/IGW infrastructure shared across App Runner customers rather than through the customer's VPC, meaning security groups, VPC endpoints, egress proxies, and DLP controls configured in the Customer VPC are never applied, enabling uncontrolled data exfiltration from a compromised task.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "VPC connector security group over-permissiveness enabling lateral movement",
+   "components": [
+    "AppRunnerVpcConnector",
+    "vpcConnectorSecurityGroups",
+    "Customer VPC"
+   ],
+   "description": "The VPC connector's subnets and security groups are passed in as raw CDK context strings with no validation; if operators supply an overly permissive security group (e.g., allowing all outbound/inbound within the VPC), a compromised Fargate task can pivot laterally to reach internal databases, management APIs, or other workloads inside the Customer VPC that were never intended to be internet/App-Runner-reachable.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing resource-based policies on Secrets Manager secret and SSM parameter",
+   "components": [
+    "ApplicationSecrets (Secrets Manager)",
+    "AppConfigParameter (Parameter Store)",
+    "IAM"
+   ],
+   "description": "grantRead() only adds permissions to the App Runner instance role's identity policy; the secret/parameter has no resource policy restricting which principals can call GetSecretValue/GetParameter. Any other IAM principal in the account that separately acquires secretsmanager:GetSecretValue or ssm:GetParameter permissions (e.g., an over-permissioned developer role) can read the application's production secrets.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Destructive RemovalPolicy on critical security resources",
+   "components": [
+    "KMS (AppEncryptionKey)",
+    "ApplicationSecrets",
+    "AppRunnerServiceRepo",
+    "AppRunnerLogGroup"
+   ],
+   "description": "The KMS key, Secrets Manager secret, ECR repo, and log group are all configured with RemovalPolicy.DESTROY. An attacker with cdk/CloudFormation deploy rights (or a malicious stack update) can delete the stack or these resources, permanently destroying the encryption key and making all data encrypted under it (secrets, logs, container images) unrecoverable \u2014 a destructive denial-of-service/ransom scenario.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Build-time command injection via CDK context parameters",
+   "components": [
+    "AWS CodeBuild",
+    "App Runner codeConfigurationValues (buildCommand/startCommand)",
+    "bin/cdk-app.ts context values"
+   ],
+   "description": "buildCommand and startCommand are taken as CDK context strings (potentially sourced from a CI pipeline or PR parameters) and passed directly into the App Runner/CodeBuild configuration; if any part of this context is derived from untrusted input (e.g., a pull-request description or branch name), an attacker can inject arbitrary shell commands that execute during the build with the CodeBuild/App Runner service role's permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No mandatory image scanning on the customer-image deployment path",
+   "components": [
+    "Customer ECR",
+    "App Runner Service (image source)"
+   ],
+   "description": "imageScanOnPush is only enabled on the CDK-created AppRunnerServiceRepo for the source-code path; the Customer ECR repo referenced in the image-deployment scenario is looked up via fromRepositoryName with no scan-on-push enforcement, so a vulnerable or maliciously backdoored image can be pushed and deployed to App Runner undetected.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DNS hijack of custom domain during ACM-style validation window",
+   "components": [
+    "CfnCustomDomainAssociation",
+    "Route 53",
+    "customDomainName"
+   ],
+   "description": "The custom domain association generates CNAME validation records that must be manually added to external DNS; if the DNS zone or registrar is compromised or the records are intercepted during propagation, an attacker can complete domain validation themselves, associate the domain with their own App Runner service, and intercept/spoof traffic intended for the legitimate service.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ECR authorization token misuse for cross-repository reconnaissance",
+   "components": [
+    "AppRunnerAccessRole",
+    "ECR"
+   ],
+   "description": "ecr:GetAuthorizationToken is not resource-scopable and combined with the wildcard resource policy, a leaked AppRunnerAccessRole credential (e.g., via SSRF against App Runner's metadata/role-chaining) can be used to authenticate the Docker CLI against any ECR registry in the account and enumerate/pull private repositories unrelated to this service.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of repudiation controls on App Runner deployments and secret access",
+   "components": [
+    "App Runner Service",
+    "CloudTrail (absent)",
+    "Secrets Manager",
+    "KMS"
+   ],
+   "description": "The stack defines no CloudTrail trail or data-event logging for Secrets Manager/KMS/ECR API calls; without this, deployments, secret reads, and key usage by compromised roles cannot be reliably attributed or forensically reconstructed after an incident, letting an insider or attacker erase their tracks.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Supply-chain compromise via auto-deployed GitHub source\", \"components\": [\"GitHub\", \"AWS CodeStar Connection\", \"AWS CodeBuild\", \"App Runner ECR\", \"App Runner Service (autoDeploymentsEnabled)\"], \"description\": \"Because autoDeploymentsEnabled is true and the CodeStar connection trusts the configured GitHub repo/branch, an attacker who compromises the repo (stolen PAT, malicious PR merged, or compromised CI token) gets code built by CodeBuild and automatically deployed to production App Runner with no manual approval gate. This gives full remote code execution inside the Fargate tasks running the service.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Mutable ':latest' image tag substitution on the image path\", \"components\": [\"Customer ECR\", \"App Runner Service (imageIdentifier :latest)\", \"AppRunnerAccessRole\"], \"description\": \"The image source config pins the service to the mutable 'latest' tag rather than an immutable digest, so anyone able to push to the Customer ECR repo (or a compromised build pipeline) can silently swap the running image on the next deployment/restart. This enables tampering with the deployed workload without detection via the App Runner config itself.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Overly broad ECR access role permissions (resources: '*')\", \"components\": [\"AppRunnerAccessRole\", \"IAM\", \"ECR (all repos in account)\"], \"description\": \"The AppRunnerAccessRole policy grants ecr:GetAuthorizationToken, BatchGetImage, DescribeRepositories, ListImages, etc. on resources:'*' instead of scoping to the specific service/customer ECR repo. A compromised App Runner deployment pipeline or leaked role credentials could enumerate and pull images from any ECR repository in the account, disclosing other teams' proprietary images.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Shared KMS key creates broad blast radius across secrets, logs, and images\", \"components\": [\"KMS (AppEncryptionKey)\", \"SecretsManager (ApplicationSecrets)\", \"AppRunnerServiceRepo (ECR)\", \"AppRunnerLogGroup\", \"AppRunnerInstanceRole\"], \"description\": \"A single CMK is used to encrypt Secrets Manager secrets, the service's ECR repo, and the CloudWatch log group, and the App Runner instance role is granted broad kms:Encrypt/Decrypt on it. If the Fargate task (running customer application code) is compromised via an app-level vuln, the attacker can use the instance role's KMS grant to decrypt any other resource protected by that same key, far beyond what the app actually needs.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Confused deputy via missing source-account/source-arn conditions on service-principal trust policies\", \"components\": [\"AppRunnerInstanceRole\", \"AppRunnerAccessRole\", \"IAM\"], \"description\": \"Both IAM roles trust the bare service principals tasks.apprunner.amazonaws.com and build.apprunner.amazonaws.com without aws:SourceArn/aws:SourceAccount conditions. This is the classic confused-deputy pattern AWS warns about for service roles, increasing risk that App Runner resources in a different (e.g. attacker-controlled) account could under certain misconfigurations cause these roles to be assumed on their behalf.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated public App Runner endpoint with no WAF/Shield\", \"components\": [\"Client\", \"App Runner Service default domain\", \"L7 Request Router\", \"Fargate Tasks\"], \"description\": \"The App Runner service is reachable directly on its public *.awsapprunner.com (or custom) domain with no AWS WAF, Shield Advanced, or NLB-based IP allow-listing in front of it (the NLB/Route53 path in the diagram is not actually wired into the CDK). This leaves the service exposed to L7 DDoS, credential stuffing, and injection probing with no edge filtering layer.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Secret/config value leakage via CloudWatch application logs\", \"components\": [\"Fargate Tasks (application)\", \"CloudWatch\", \"AppRunnerLogGroup\", \"ApplicationSecrets\", \"AppConfigParameter\"], \"description\": \"The app receives APP_SECRET_ARN and APP_CONFIG_PARAM_NAME as plain environment variables and must fetch/log data at runtime; if the application (or an error handler) logs secret values or stack traces containing them, they land in the CloudWatch log group which is readable by any IAM principal with logs:GetLogEvents, exposing credentials outside the intended trust boundary.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Default App Runner egress bypasses customer network controls\", \"components\": [\"Fargate Tasks\", \"NAT Gateway (App Runner-managed)\", \"Internet Gateway (App Runner-managed)\", \"Customer VPC (optional)\"], \"description\": \"When enableVpcConnector is false (the default), all outbound traffic from the Fargate tasks exits through AWS-managed NAT/IGW infrastructure shared across App Runner customers rather than through the customer's VPC, meaning security groups, VPC endpoints, egress proxies, and DLP controls configured in the Customer VPC are never applied, enabling uncontrolled data exfiltration from a compromised task.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"VPC connector security group over-permissiveness enabling lateral movement\", \"components\": [\"AppRunnerVpcConnector\", \"vpcConnectorSecurityGroups\", \"Customer VPC\"], \"description\": \"The VPC connector's subnets and security groups are passed in as raw CDK context strings with no validation; if operators supply an overly permissive security group (e.g., allowing all outbound/inbound within the VPC), a compromised Fargate task can pivot laterally to reach internal databases, management APIs, or other workloads inside the Customer VPC that were never intended to be internet/App-Runner-reachable.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Missing resource-based policies on Secrets Manager secret and SSM parameter\", \"components\": [\"ApplicationSecrets (Secrets Manager)\", \"AppConfigParameter (Parameter Store)\", \"IAM\"], \"description\": \"grantRead() only adds permissions to the App Runner instance role's identity policy; the secret/parameter has no resource policy restricting which principals can call GetSecretValue/GetParameter. Any other IAM principal in the account that separately acquires secretsmanager:GetSecretValue or ssm:GetParameter permissions (e.g., an over-permissioned developer role) can read the application's production secrets.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Destructive RemovalPolicy on critical security resources\", \"components\": [\"KMS (AppEncryptionKey)\", \"ApplicationSecrets\", \"AppRunnerServiceRepo\", \"AppRunnerLogGroup\"], \"description\": \"The KMS key, Secrets Manager secret, ECR repo, and log group are all configured with RemovalPolicy.DESTROY. An attacker with cdk/CloudFormation deploy rights (or a malicious stack update) can delete the stack or these resources, permanently destroying the encryption key and making all data encrypted under it (secrets, logs, container images) unrecoverable \u2014 a destructive denial-of-service/ransom scenario.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Build-time command injection via CDK context parameters\", \"components\": [\"AWS CodeBuild\", \"App Runner codeConfigurationValues (buildCommand/startCommand)\", \"bin/cdk-app.ts context values\"], \"description\": \"buildCommand and startCommand are taken as CDK context strings (potentially sourced from a CI pipeline or PR parameters) and passed directly into the App Runner/CodeBuild configuration; if any part of this context is derived from untrusted input (e.g., a pull-request description or branch name), an attacker can inject arbitrary shell commands that execute during the build with the CodeBuild/App Runner service role's permissions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No mandatory image scanning on the customer-image deployment path\", \"components\": [\"Customer ECR\", \"App Runner Service (image source)\"], \"description\": \"imageScanOnPush is only enabled on the CDK-created AppRunnerServiceRepo for the source-code path; the Customer ECR repo referenced in the image-deployment scenario is looked up via fromRepositoryName with no scan-on-push enforcement, so a vulnerable or maliciously backdoored image can be pushed and deployed to App Runner undetected.\", \"stride\": [\"Tampering\"]}, {\"name\": \"DNS hijack of custom domain during ACM-style validation window\", \"components\": [\"CfnCustomDomainAssociation\", \"Route 53\", \"customDomainName\"], \"description\": \"The custom domain association generates CNAME validation records that must be manually added to external DNS; if the DNS zone or registrar is compromised or the records are intercepted during propagation, an attacker can complete domain validation themselves, associate the domain with their own App Runner service, and intercept/spoof traffic intended for the legitimate service.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"ECR authorization token misuse for cross-repository reconnaissance\", \"components\": [\"AppRunnerAccessRole\", \"ECR\"], \"description\": \"ecr:GetAuthorizationToken is not resource-scopable and combined with the wildcard resource policy, a leaked AppRunnerAccessRole credential (e.g., via SSRF against App Runner's metadata/role-chaining) can be used to authenticate the Docker CLI against any ECR registry in the account and enumerate/pull private repositories unrelated to this service.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Lack of repudiation controls on App Runner deployments and secret access\", \"components\": [\"App Runner Service\", \"CloudTrail (absent)\", \"Secrets Manager\", \"KMS\"], \"description\": \"The stack defines no CloudTrail trail or data-event logging for Secrets Manager/KMS/ECR API calls; without this, deployments, secret reads, and key usage by compromised roles cannot be reliably attributed or forensically reconstructed after an incident, letting an insider or attacker erase their tracks.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10358,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6873,
+    "output_tokens_details": {
+     "thinking_tokens": 3165
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10358,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6873,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10358,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10358
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,317 @@
+{
+ "system": "eks-outposts",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Worker Node Security Group Overly Permissive (allTcp Ingress)",
+   "components": [
+    "workerNodeSecurityGroup",
+    "clusterSecurityGroup",
+    "EC2 Worker Nodes"
+   ],
+   "description": "The CDK defines `workerNodeSecurityGroup.addIngressRule(clusterSecurityGroup, ec2.Port.allTcp(), ...)`, allowing anything that can spoof or compromise the control plane security group context to reach any TCP port on worker nodes, not just kubelet (10250). An attacker who compromises a single worker node or any resource placed in the cluster SG can pivot laterally across all worker ports (SSH, custom app ports, debug endpoints), significantly expanding the local blast radius on the Outpost network.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Outposts Rack Physical Compromise / Local Gateway Abuse",
+   "components": [
+    "AWS Outposts Rack",
+    "Local Gateway (LGW)",
+    "Route Tables",
+    "EKS Control Plane"
+   ],
+   "description": "Unlike cloud-resident EKS, the entire control plane and worker data plane run on physical hardware inside the customer's on-prem data center; an attacker with physical/network access to the Outposts rack or the LGW can intercept or tamper with control-plane-to-node traffic, extract node credentials from local storage, or manipulate local routing to redirect traffic. Since the control plane is not isolated in an AWS-managed VPC, compromise of on-prem physical security directly compromises cluster integrity.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Direct Connect Path Interception or BGP Hijack",
+   "components": [
+    "Direct Connect 1 (Primary)",
+    "Direct Connect 2 (Secondary)",
+    "Customer Router 1/2",
+    "Edge Router",
+    "Region Router"
+   ],
+   "description": "Traffic between the AWS parent region and the Outposts rack (control-plane service connection, IAM/STS calls, SSM traffic) traverses dedicated DX circuits through customer-managed routers; an attacker who compromises a customer router or injects malicious BGP routes could intercept or redirect this traffic. This could allow credential harvesting, man-in-the-middle on API calls, or isolation of the Outpost from the parent region (triggering failure modes), undermining the trust boundary between AWS region and on-prem.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Outposts-Region Connectivity Loss Leading to Control Plane Degradation",
+   "components": [
+    "Direct Connect 1/2",
+    "Local Gateway",
+    "EKS Control Plane",
+    "Outposts Rack"
+   ],
+   "description": "EKS local clusters rely on service link connectivity back to the parent region for certain control plane dependencies (e.g., API server health, add-on updates); an attacker able to sever or degrade both DX paths (e.g., targeting customer routers 1 and 2) can cause cluster management plane unavailability or inconsistent state, even though workloads keep running locally. This is a targeted DoS against the hybrid architecture's single logical link group.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly Broad Worker Node IAM Role Enabling Credential Theft via IMDS",
+   "components": [
+    "workerNodeRole",
+    "EC2 Worker Nodes",
+    "AmazonEKSWorkerNodePolicy",
+    "AmazonSSMManagedInstanceCore"
+   ],
+   "description": "The worker node IAM role attaches AmazonEKSWorkerNodePolicy, ECR read-only, CNI policy, and SSMManagedInstanceCore to every node; if an attacker achieves container breakout or SSRF on a worker, they can query the EC2 Instance Metadata Service to steal these credentials and use SSM capabilities (e.g., remote command execution via Session Manager) to pivot to other nodes or exfiltrate data. No evidence of IMDSv2 enforcement or scoped-down policies increases blast radius.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Pod Identity / OIDC Federation Misconfiguration (Wildcard Service Account Trust)",
+   "components": [
+    "podIdentityRole",
+    "OIDC Provider",
+    "EKS Control Plane"
+   ],
+   "description": "The federated trust policy scopes to `system:serviceaccount:default:my-service-account`, but if similar roles are created more broadly or the condition is loosened (e.g., using `StringLike` with wildcards) in practice, any pod able to assume that service account identity in the `default` namespace could assume the IAM role and access whatever AWS permissions are attached, since namespace-level isolation in Kubernetes is weak by default. An attacker who compromises any pod in that namespace could escalate to AWS-level privileges.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "VPC Lookup / Subnet Trust via Placeholder Availability Zones",
+   "components": [
+    "ImportedVpc",
+    "ImportedSubnet (outpost-az-* placeholder)",
+    "cdk.ts vpcSubnets"
+   ],
+   "description": "The CDK code uses a placeholder AZ string (`outpost-az-${index}`) for imported Outpost subnets rather than a real AWS AZ, which can cause CDK/CloudFormation to misplace resources, silently fail validations, or allow a misconfigured `outpostSubnetIds` value (e.g., from a compromised CI/CD parameter store or cdk.json) to deploy worker nodes into the wrong subnet/VPC, bypassing intended network segmentation. This is a supply-chain/config-integrity issue rather than a runtime network attack.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SSM Parameter Store Plaintext Secrets Exposure",
+   "components": [
+    "SystemsManagerParameterStore",
+    "ssmParameter (StringParameter)",
+    "Worker Node 1 Subnet 1"
+   ],
+   "description": "The `AppConfigParameter` is created as a Standard (non-SecureString) SSM parameter holding `ssmParameterValue`, meaning any principal with `ssm:GetParameter` permission (including the broad workerNodeRole via AmazonSSMManagedInstanceCore) can read it in plaintext. If this parameter ever holds sensitive configuration (API keys, endpoints), a compromised worker node or any IAM principal with read access can exfiltrate it without needing KMS decrypt permissions.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EKS Cluster Creator Implicit Cluster-Admin (No awsAuth/accessEntries Configured)",
+   "components": [
+    "EksClusterRole",
+    "cluster (eks.Cluster)",
+    "CDK deployment role"
+   ],
+   "description": "The code comments note that aws-auth/access-entries for additional administrators are not configured, meaning only the IAM principal that executed the CDK deployment (e.g., a CI/CD pipeline role) has `system:masters` on the cluster by default. If that deployment role or its credentials are later compromised (e.g., via a vulnerable CI pipeline), the attacker inherits full unrestricted Kubernetes API access to the local cluster with no additional authorization layer.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of Network Segmentation Between Pods/Nodes Across Subnets",
+   "components": [
+    "Subnet 1",
+    "Subnet 2",
+    "Worker Nodes",
+    "Route Tables"
+   ],
+   "description": "The architecture places all worker nodes in a shared security group with full outbound access and no mention of Kubernetes NetworkPolicies or additional subnet-level ACLs; a compromised pod on Worker Node in Subnet 1 can freely reach pods/nodes in Subnet 2 and the control plane, enabling east-west lateral movement across the entire local cluster after a single container compromise.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Outpost Capacity/Order IAM Actions Enabling Reconnaissance or Resource Manipulation",
+   "components": [
+    "workerNodeRole",
+    "outposts:GetOutpostInstanceTypes",
+    "outposts:ListOutposts",
+    "outposts:ListSites"
+   ],
+   "description": "The worker node role is granted outposts:List*/Get* actions scoped broadly to `site/*`, which, while read-only, allows a compromised worker node's stolen IAM credentials to enumerate all Outposts sites and their instance type capacity across the account, aiding further targeted attacks or giving away sensitive data about the customer's physical infrastructure footprint.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Self-Managed Node Group AMI Supply Chain Risk",
+   "components": [
+    "eksOptimizedAmi (EksOptimizedImage)",
+    "WorkerNodeLaunchTemplate",
+    "workerAsg"
+   ],
+   "description": "Worker nodes boot from an EKS-optimized AMI resolved dynamically at synth/deploy time via SSM public parameters; if an attacker compromises the AMI resolution path (e.g., SSRF against SSM, or a compromised account with permission to alter SSM public parameter aliases is not realistic here, but a stale/vulnerable AMI pinned at deploy time) could run outdated node software with known CVEs (e.g., unpatched containerd/runc), since there's no evidence of automated AMI patching or node replacement strategy.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Optional SSH Key on Worker Nodes Enabling Direct Node Access",
+   "components": [
+    "workerNodeSshKeyName",
+    "WorkerNodeLaunchTemplate",
+    "EC2 Worker Nodes"
+   ],
+   "description": "The launch template optionally configures an SSH key pair (`workerNodeSshKeyName`) for direct access to worker nodes; if this key is weakly protected, shared across environments, or the private key leaks (e.g., committed to a repo), an attacker can SSH directly into nodes bypassing Kubernetes RBAC entirely and gain root-level host access, including kubelet credentials and container runtime socket access.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Endpoint Access Misconfiguration (Private Endpoint Reachable from Broad On-Prem Network)",
+   "components": [
+    "EndpointAccess.PRIVATE",
+    "EKS Control Plane",
+    "On-premises Data Center network"
+   ],
+   "description": "While endpointAccess is set to PRIVATE, the EKS API endpoint for the local cluster is reachable from the entire on-prem data center network (any host that can route to the Outpost subnets via the edge router), not just the intended management segment; absent additional network ACLs or a bastion/jump-host restriction, any compromised device elsewhere in the data center LAN could reach the Kubernetes API server to attempt authentication attacks.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Customer Router Compromise Enabling Route Table Poisoning on Outpost",
+   "components": [
+    "Customer Router 1",
+    "Customer Router 2",
+    "Edge Router",
+    "Route Tables"
+   ],
+   "description": "The on-prem customer routers sit outside AWS's management boundary entirely; if an attacker compromises either router (e.g., via weak firmware, default credentials, or an insider), they can poison routes propagated to the LGW and Outpost route tables, redirecting worker node traffic to attacker-controlled destinations or blackholing subnets, undermining both availability and confidentiality of inter-node/control-plane traffic.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "CNI Policy Overprivilege Enabling Cross-Pod ENI/IP Hijack",
+   "components": [
+    "AmazonEKS_CNI_Policy",
+    "workerNodeRole",
+    "VPC/Subnet ENIs"
+   ],
+   "description": "The AmazonEKS_CNI_Policy grants the node role permission to create/attach/detach ENIs and assign secondary IPs within the Outpost subnets; a compromised node can abuse this to attach additional ENIs, intercept traffic intended for other pods, or exhaust the limited IP address space available in the Outpost's smaller subnet CIDR ranges, causing scheduling failures for other workloads.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CDK Context Injection via cdk.json Tampering",
+   "components": [
+    "cdk.json",
+    "eksOutposts context block",
+    "CDK synth/deploy pipeline"
+   ],
+   "description": "All critical parameters (outpostArn, subnet IDs, SSM values, instance types) are sourced from a mutable `cdk.json` context block read at synth time with no apparent validation beyond null checks; an attacker with write access to the IaC repository or build pipeline could alter these values (e.g., point workerNodeAmiFamily or subnet IDs elsewhere, or inject a malicious ssmParameterValue) to redirect deployment or plant backdoor configuration before a legitimate deploy runs.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of Encryption-in-Transit Enforcement Between Control Plane and Nodes",
+   "components": [
+    "clusterSecurityGroup",
+    "workerNodeSecurityGroup",
+    "EKS Control Plane",
+    "Worker Nodes"
+   ],
+   "description": "Security group rules only govern port reachability (tcp/443 and allTcp) and say nothing about enforcing mutual TLS or validating certificates beyond default Kubernetes behavior; on a local cluster where the control plane itself runs on customer-controlled hardware, an attacker positioned on the local network segment (e.g., via the compromised LGW path) could attempt protocol downgrade or replay against kubelet APIs if client cert rotation/validation is weak.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Auto Scaling Group Termination Policy Abuse for Persistent Backdoor Nodes",
+   "components": [
+    "workerAsg",
+    "removalPolicy DESTROY",
+    "WorkerNodeLaunchTemplate"
+   ],
+   "description": "Because the ASG has `removalPolicy: DESTROY` and standard health checks, an attacker who gains the ability to modify the launch template (via compromised deploy credentials) could inject a backdoored AMI or user-data script that gets automatically propagated to all current and future worker nodes as the ASG scales or replaces unhealthy instances, achieving persistence across the fleet.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Repudiation Gap from Missing Centralized Audit Logging Configuration",
+   "components": [
+    "EKS Control Plane",
+    "CloudTrail (absent)",
+    "EKS audit logs (not configured)"
+   ],
+   "description": "Neither the diagram nor the CDK stack configures EKS control plane logging (api/audit/authenticator logs) or shows CloudTrail integration for the Outpost; without these, actions taken by a compromised IAM role (worker node role, pod identity role) or direct kubectl access against the local cluster cannot be reliably attributed or investigated after an incident, weakening detection and forensic response.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [{\"name\": \"Worker Node Security Group Overly Permissive (allTcp Ingress)\", \"components\": [\"workerNodeSecurityGroup\", \"clusterSecurityGroup\", \"EC2 Worker Nodes\"], \"description\": \"The CDK defines `workerNodeSecurityGroup.addIngressRule(clusterSecurityGroup, ec2.Port.allTcp(), ...)`, allowing anything that can spoof or compromise the control plane security group context to reach any TCP port on worker nodes, not just kubelet (10250). An attacker who compromises a single worker node or any resource placed in the cluster SG can pivot laterally across all worker ports (SSH, custom app ports, debug endpoints), significantly expanding the local blast radius on the Outpost network.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]},\n{\"name\": \"Outposts Rack Physical Compromise / Local Gateway Abuse\", \"components\": [\"AWS Outposts Rack\", \"Local Gateway (LGW)\", \"Route Tables\", \"EKS Control Plane\"], \"description\": \"Unlike cloud-resident EKS, the entire control plane and worker data plane run on physical hardware inside the customer's on-prem data center; an attacker with physical/network access to the Outposts rack or the LGW can intercept or tamper with control-plane-to-node traffic, extract node credentials from local storage, or manipulate local routing to redirect traffic. Since the control plane is not isolated in an AWS-managed VPC, compromise of on-prem physical security directly compromises cluster integrity.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]},\n{\"name\": \"Direct Connect Path Interception or BGP Hijack\", \"components\": [\"Direct Connect 1 (Primary)\", \"Direct Connect 2 (Secondary)\", \"Customer Router 1/2\", \"Edge Router\", \"Region Router\"], \"description\": \"Traffic between the AWS parent region and the Outposts rack (control-plane service connection, IAM/STS calls, SSM traffic) traverses dedicated DX circuits through customer-managed routers; an attacker who compromises a customer router or injects malicious BGP routes could intercept or redirect this traffic. This could allow credential harvesting, man-in-the-middle on API calls, or isolation of the Outpost from the parent region (triggering failure modes), undermining the trust boundary between AWS region and on-prem.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\", \"Denial of Service\"]},\n{\"name\": \"Outposts-Region Connectivity Loss Leading to Control Plane Degradation\", \"components\": [\"Direct Connect 1/2\", \"Local Gateway\", \"EKS Control Plane\", \"Outposts Rack\"], \"description\": \"EKS local clusters rely on service link connectivity back to the parent region for certain control plane dependencies (e.g., API server health, add-on updates); an attacker able to sever or degrade both DX paths (e.g., targeting customer routers 1 and 2) can cause cluster management plane unavailability or inconsistent state, even though workloads keep running locally. This is a targeted DoS against the hybrid architecture's single logical link group.\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"Overly Broad Worker Node IAM Role Enabling Credential Theft via IMDS\", \"components\": [\"workerNodeRole\", \"EC2 Worker Nodes\", \"AmazonEKSWorkerNodePolicy\", \"AmazonSSMManagedInstanceCore\"], \"description\": \"The worker node IAM role attaches AmazonEKSWorkerNodePolicy, ECR read-only, CNI policy, and SSMManagedInstanceCore to every node; if an attacker achieves container breakout or SSRF on a worker, they can query the EC2 Instance Metadata Service to steal these credentials and use SSM capabilities (e.g., remote command execution via Session Manager) to pivot to other nodes or exfiltrate data. No evidence of IMDSv2 enforcement or scoped-down policies increases blast radius.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]},\n{\"name\": \"Pod Identity / OIDC Federation Misconfiguration (Wildcard Service Account Trust)\", \"components\": [\"podIdentityRole\", \"OIDC Provider\", \"EKS Control Plane\"], \"description\": \"The federated trust policy scopes to `system:serviceaccount:default:my-service-account`, but if similar roles are created more broadly or the condition is loosened (e.g., using `StringLike` with wildcards) in practice, any pod able to assume that service account identity in the `default` namespace could assume the IAM role and access whatever AWS permissions are attached, since namespace-level isolation in Kubernetes is weak by default. An attacker who compromises any pod in that namespace could escalate to AWS-level privileges.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]},\n{\"name\": \"VPC Lookup / Subnet Trust via Placeholder Availability Zones\", \"components\": [\"ImportedVpc\", \"ImportedSubnet (outpost-az-* placeholder)\", \"cdk.ts vpcSubnets\"], \"description\": \"The CDK code uses a placeholder AZ string (`outpost-az-${index}`) for imported Outpost subnets rather than a real AWS AZ, which can cause CDK/CloudFormation to misplace resources, silently fail validations, or allow a misconfigured `outpostSubnetIds` value (e.g., from a compromised CI/CD parameter store or cdk.json) to deploy worker nodes into the wrong subnet/VPC, bypassing intended network segmentation. This is a supply-chain/config-integrity issue rather than a runtime network attack.\", \"stride\": [\"Tampering\", \"Spoofing\"]},\n{\"name\": \"SSM Parameter Store Plaintext Secrets Exposure\", \"components\": [\"SystemsManagerParameterStore\", \"ssmParameter (StringParameter)\", \"Worker Node 1 Subnet 1\"], \"description\": \"The `AppConfigParameter` is created as a Standard (non-SecureString) SSM parameter holding `ssmParameterValue`, meaning any principal with `ssm:GetParameter` permission (including the broad workerNodeRole via AmazonSSMManagedInstanceCore) can read it in plaintext. If this parameter ever holds sensitive configuration (API keys, endpoints), a compromised worker node or any IAM principal with read access can exfiltrate it without needing KMS decrypt permissions.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"EKS Cluster Creator Implicit Cluster-Admin (No awsAuth/accessEntries Configured)\", \"components\": [\"EksClusterRole\", \"cluster (eks.Cluster)\", \"CDK deployment role\"], \"description\": \"The code comments note that aws-auth/access-entries for additional administrators are not configured, meaning only the IAM principal that executed the CDK deployment (e.g., a CI/CD pipeline role) has `system:masters` on the cluster by default. If that deployment role or its credentials are later compromised (e.g., via a vulnerable CI pipeline), the attacker inherits full unrestricted Kubernetes API access to the local cluster with no additional authorization layer.\", \"stride\": [\"Elevation of Privilege\"]},\n{\"name\": \"Lack of Network Segmentation Between Pods/Nodes Across Subnets\", \"components\": [\"Subnet 1\", \"Subnet 2\", \"Worker Nodes\", \"Route Tables\"], \"description\": \"The architecture places all worker nodes in a shared security group with full outbound access and no mention of Kubernetes NetworkPolicies or additional subnet-level ACLs; a compromised pod on Worker Node in Subnet 1 can freely reach pods/nodes in Subnet 2 and the control plane, enabling east-west lateral movement across the entire local cluster after a single container compromise.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]},\n{\"name\": \"Outpost Capacity/Order IAM Actions Enabling Reconnaissance or Resource Manipulation\", \"components\": [\"workerNodeRole\", \"outposts:GetOutpostInstanceTypes\", \"outposts:ListOutposts\", \"outposts:ListSites\"], \"description\": \"The worker node role is granted outposts:List*/Get* actions scoped broadly to `site/*`, which, while read-only, allows a compromised worker node's stolen IAM credentials to enumerate all Outposts sites and their instance type capacity across the account, aiding further targeted attacks or giving away sensitive data about the customer's physical infrastructure footprint.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"Self-Managed Node Group AMI Supply Chain Risk\", \"components\": [\"eksOptimizedAmi (EksOptimizedImage)\", \"WorkerNodeLaunchTemplate\", \"workerAsg\"], \"description\": \"Worker nodes boot from an EKS-optimized AMI resolved dynamically at synth/deploy time via SSM public parameters; if an attacker compromises the AMI resolution path (e.g., SSRF against SSM, or a compromised account with permission to alter SSM public parameter aliases is not realistic here, but a stale/vulnerable AMI pinned at deploy time) could run outdated node software with known CVEs (e.g., unpatched containerd/runc), since there's no evidence of automated AMI patching or node replacement strategy.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Optional SSH Key on Worker Nodes Enabling Direct Node Access\", \"components\": [\"workerNodeSshKeyName\", \"WorkerNodeLaunchTemplate\", \"EC2 Worker Nodes\"], \"description\": \"The launch template optionally configures an SSH key pair (`workerNodeSshKeyName`) for direct access to worker nodes; if this key is weakly protected, shared across environments, or the private key leaks (e.g., committed to a repo), an attacker can SSH directly into nodes bypassing Kubernetes RBAC entirely and gain root-level host access, including kubelet credentials and container runtime socket access.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]},\n{\"name\": \"Endpoint Access Misconfiguration (Private Endpoint Reachable from Broad On-Prem Network)\", \"components\": [\"EndpointAccess.PRIVATE\", \"EKS Control Plane\", \"On-premises Data Center network\"], \"description\": \"While endpointAccess is set to PRIVATE, the EKS API endpoint for the local cluster is reachable from the entire on-prem data center network (any host that can route to the Outpost subnets via the edge router), not just the intended management segment; absent additional network ACLs or a bastion/jump-host restriction, any compromised device elsewhere in the data center LAN could reach the Kubernetes API server to attempt authentication attacks.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]},\n{\"name\": \"Customer Router Compromise Enabling Route Table Poisoning on Outpost\", \"components\": [\"Customer Router 1\", \"Customer Router 2\", \"Edge Router\", \"Route Tables\"], \"description\": \"The on-prem customer routers sit outside AWS's management boundary entirely; if an attacker compromises either router (e.g., via weak firmware, default credentials, or an insider), they can poison routes propagated to the LGW and Outpost route tables, redirecting worker node traffic to attacker-controlled destinations or blackholing subnets, undermining both availability and confidentiality of inter-node/control-plane traffic.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Spoofing\"]},\n{\"name\": \"CNI Policy Overprivilege Enabling Cross-Pod ENI/IP Hijack\", \"components\": [\"AmazonEKS_CNI_Policy\", \"workerNodeRole\", \"VPC/Subnet ENIs\"], \"description\": \"The AmazonEKS_CNI_Policy grants the node role permission to create/attach/detach ENIs and assign secondary IPs within the Outpost subnets; a compromised node can abuse this to attach additional ENIs, intercept traffic intended for other pods, or exhaust the limited IP address space available in the Outpost's smaller subnet CIDR ranges, causing scheduling failures for other workloads.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Information Disclosure\"]},\n{\"name\": \"CDK Context Injection via cdk.json Tampering\", \"components\": [\"cdk.json\", \"eksOutposts context block\", \"CDK synth/deploy pipeline\"], \"description\": \"All critical parameters (outpostArn, subnet IDs, SSM values, instance types) are sourced from a mutable `cdk.json` context block read at synth time with no apparent validation beyond null checks; an attacker with write access to the IaC repository or build pipeline could alter these values (e.g., point workerNodeAmiFamily or subnet IDs elsewhere, or inject a malicious ssmParameterValue) to redirect deployment or plant backdoor configuration before a legitimate deploy runs.\", \"stride\": [\"Tampering\"]},\n{\"name\": \"Lack of Encryption-in-Transit Enforcement Between Control Plane and Nodes\", \"components\": [\"clusterSecurityGroup\", \"workerNodeSecurityGroup\", \"EKS Control Plane\", \"Worker Nodes\"], \"description\": \"Security group rules only govern port reachability (tcp/443 and allTcp) and say nothing about enforcing mutual TLS or validating certificates beyond default Kubernetes behavior; on a local cluster where the control plane itself runs on customer-controlled hardware, an attacker positioned on the local network segment (e.g., via the compromised LGW path) could attempt protocol downgrade or replay against kubelet APIs if client cert rotation/validation is weak.\", \"stride\": [\"Tampering\", \"Spoofing\"]},\n{\"name\": \"Auto Scaling Group Termination Policy Abuse for Persistent Backdoor Nodes\", \"components\": [\"workerAsg\", \"removalPolicy DESTROY\", \"WorkerNodeLaunchTemplate\"], \"description\": \"Because the ASG has `removalPolicy: DESTROY` and standard health checks, an attacker who gains the ability to modify the launch template (via compromised deploy credentials) could inject a backdoored AMI or user-data script that gets automatically propagated to all current and future worker nodes as the ASG scales or replaces unhealthy instances, achieving persistence across the fleet.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Repudiation Gap from Missing Centralized Audit Logging Configuration\", \"components\": [\"EKS Control Plane\", \"CloudTrail (absent)\", \"EKS audit logs (not configured)\"], \"description\": \"Neither the diagram nor the CDK stack configures EKS control plane logging (api/audit/authenticator logs) or shows CloudTrail integration for the Outpost; without these, actions taken by a compromised IAM role (worker node role, pod identity role) or direct kubectl access against the local cluster cannot be reliably attributed or investigated after an incident, weakening detection and forensic response.\", \"stride\": [\"Repudiation\"]}\n]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 9053,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5243,
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 9053,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5243,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 9053,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 9053
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,264 @@
+{
+ "system": "email-delivery-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unencrypted admin panel traffic (no HTTPS)",
+   "components": [
+    "ALB (AlbSg/albListenerHttp)",
+    "Elastic Beanstalk Admin Panel",
+    "Route53 CNAME admin.domain"
+   ],
+   "description": "The custom ALB only has a port-80 listener (443 open on the SG but no HTTPS listener/cert is created) and the EB environment's own endpoint is used via CNAME, so admin login credentials, session cookies and SES/SNS management actions travel in plaintext. An on-path attacker (public Wi-Fi, corporate proxy, DNS hijack) can capture admin credentials or hijack sessions to fully control the email system.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Confused-deputy via unscoped SES service-principal grants",
+   "components": [
+    "EmailArchiveBucket",
+    "EmailEventsStream (Kinesis)",
+    "NotificationsTopic (SNS)",
+    "EmailQueue (SQS)",
+    "ses.amazonaws.com principal"
+   ],
+   "description": "grantPut/grantWrite/grantPublish/grantSendMessages are given to the bare `ses.amazonaws.com` service principal with no `aws:SourceAccount`/`aws:SourceArn` condition. Any other AWS account's SES configuration (or an attacker-controlled SES setup) that references these exact ARNs can write archived emails, inject fake Kinesis events, publish to the notifications topic, or push messages into the ingest queue.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Admin Panel compromise leading to full pipeline takeover",
+   "components": [
+    "Elastic Beanstalk EC2 instances",
+    "EBInstanceRole",
+    "NotificationManagerLambda",
+    "NotificationsTopic"
+   ],
+   "description": "The custom Node.js admin app runs on internet-facing EC2 instances with an instance role that can invoke NotificationManagerLambda and publish directly to the SNS topic; a web vulnerability (RCE/SSRF/deserialization) in the admin panel or theft of IMDS credentials gives an attacker that same power. From there they can blast fake notifications to all email/mobile users (phishing at scale) or reconfigure notification routing.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Over-privileged Elastic Beanstalk EC2 instance role",
+   "components": [
+    "EBInstanceRole",
+    "AWSElasticBeanstalkWebTier/MulticontainerDocker/WorkerTier managed policies"
+   ],
+   "description": "The EB instances are granted three broad AWS managed EB policies (web, docker, worker tiers) that include S3, CloudWatch Logs, and SQS permissions far beyond what a pure web admin console needs. A compromised instance can leverage this excess scope to read/write unrelated S3 buckets or SQS queues in the account, far beyond the admin panel's actual function.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EmailProcessor Lambda compromise enables abuse of SES sending identity",
+   "components": [
+    "EmailProcessorLambda",
+    "EmailProcessorLambdaRole",
+    "Amazon SES (sesVerifiedIdentityArn)"
+   ],
+   "description": "The Lambda role can call ses:SendEmail/SendRawEmail against the verified identity and any configuration-set wildcard. If an attacker achieves code execution in this function (e.g., via a crafted SQS message, Kinesis event, or malicious template fetched from S3), they can send unlimited spoofed emails from the organization's trusted domain for phishing/spam, destroying sender reputation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No WAF/rate limiting on public-facing ALB",
+   "components": [
+    "ALB (AlbSg)",
+    "Elastic Beanstalk Admin Panel"
+   ],
+   "description": "Security group allows 0.0.0.0/0 on 80/443 with no AWS WAF, no throttling, and the admin login is directly internet reachable. This permits credential-stuffing, brute force, and volumetric DDoS against the only administrative interface for the entire email system.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Outdated/EOL Elastic Beanstalk platform and limited managed updates",
+   "components": [
+    "Elastic Beanstalk solution stack (Node.js 16, AL2)",
+    "ManagedActions UpdateLevel: minor_patch"
+   ],
+   "description": "The stack pins an EOL Node.js 16 runtime and only auto-applies minor patches (not platform/security upgrades), leaving known CVEs in the runtime and OS unpatched over time. An attacker can exploit a known Node.js/AL2 vulnerability to gain code execution on the admin instances.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Elastic Beanstalk CNAME subdomain takeover",
+   "components": [
+    "Route53 AdminPanelCnameRecord",
+    "ebEnvironment.attrEndpointUrl (*.elasticbeanstalk.com)"
+   ],
+   "description": "The admin domain CNAMEs to the EB environment's default `*.elasticbeanstalk.com` endpoint. If the EB environment is ever deleted/recreated (e.g., during a redeploy or incident) while the Route53 record still points at the old hostname, an attacker can claim that elasticbeanstalk.com name in their own account and serve a convincing phishing clone of the admin console.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Poison-pill emails cause DLQ pileup and processing DoS",
+   "components": [
+    "EmailQueue (SQS FIFO)",
+    "EmailDeadLetterQueue",
+    "EmailProcessorLambda"
+   ],
+   "description": "A malformed or adversarially crafted email message (e.g., oversized payload or one that triggers a processing bug) will fail 5 times and land in the DLQ, where it is retained up to 14 days. A flood of such messages can exhaust Lambda concurrency/visibility timeouts (DoS on legitimate email delivery) while sensitive email content sits in the DLQ accessible to anyone with SQS read permissions.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing Kinesis on-failure DLQ causes silent event loss",
+   "components": [
+    "EmailEventsStream (Kinesis)",
+    "EmailProcessorLambda KinesisEventSource"
+   ],
+   "description": "The KinesisEventSource has bisectBatchOnError and retries but the onFailure/SqsDlq destination is commented out, so after exhausting retries on malformed or malicious event records the data is dropped with no record. This allows an attacker who can inject bad events (e.g., via the SES->Kinesis path) to cause bounce/complaint/delivery events to vanish, undermining audit trails and incident detection.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Metrics tampering via over-permissioned Lambda",
+   "components": [
+    "MetricsStoreTable (DynamoDB)",
+    "EmailProcessorLambdaRole"
+   ],
+   "description": "EmailProcessorLambda has grantReadWriteData on the entire metrics table rather than scoped write-only/condition-restricted access. If the Lambda is compromised via a malicious event payload, the attacker can rewrite delivery/bounce/open metrics to hide an ongoing spam campaign or falsify SLA/compliance reporting relied on by admins.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Email template injection leading to code execution",
+   "components": [
+    "EmailTemplatesBucket (S3)",
+    "EmailProcessorLambda"
+   ],
+   "description": "Templates fetched from S3 are presumably rendered with dynamic data (recipient/content variables) inside the processor Lambda; if template rendering uses an unsafe engine (string eval, SSTI) and an attacker can influence template content or input variables (e.g., via queued email metadata), they can achieve remote code execution inside the Lambda, inheriting its SES-sending and DynamoDB-writing privileges.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SES domain/DKIM identity compromise enables mail spoofing",
+   "components": [
+    "Amazon SES verified identity",
+    "Route53 hosted zone (DKIM/SPF/DMARC records)"
+   ],
+   "description": "Domain verification and DKIM signing rely on DNS TXT/CNAME records in the Route53 zone that are configured manually outside this CDK stack. If the hosted zone or registrar account is compromised, or DKIM private keys/SES identity are stolen, an attacker can send authenticated, spoofed phishing emails that appear to originate from the organization's trusted domain.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of TLS-only / enforced-transport bucket and queue policies",
+   "components": [
+    "EmailArchiveBucket",
+    "EmailTemplatesBucket",
+    "EmailQueue",
+    "EmailDeadLetterQueue"
+   ],
+   "description": "Buckets and queues use server-side KMS/S3-managed encryption but have no explicit policy denying non-TLS (`aws:SecureTransport: false`) requests. If any IAM credential with access to these resources is leaked, data could be fetched over plaintext HTTP/unencrypted SDK calls from a network position able to intercept it, undermining the encryption-at-rest protections.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Bounce/complaint notification flood causing admin alert fatigue/DoS",
+   "components": [
+    "NotificationsTopic (SNS)",
+    "SES Configuration Set (bounce/complaint event destination)",
+    "System Admins"
+   ],
+   "description": "External senders can trigger SES bounce/complaint events simply by sending to invalid or complaint-prone addresses; because all such events auto-publish to the shared NotificationsTopic which fans out to admin email/mobile, an attacker can script a flood of bounces to overwhelm admins with alerts, masking a genuine incident (alert fatigue) or causing SNS delivery throttling.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "IMDS credential theft via SSRF on EB instances",
+   "components": [
+    "Elastic Beanstalk EC2 instances",
+    "EBInstanceRole",
+    "EC2 Instance Metadata Service"
+   ],
+   "description": "No evidence IMDSv2 is enforced for the Beanstalk launch configuration; an SSRF vulnerability in the Node.js admin app (common in apps that fetch URLs, e.g., for avatar/webhook features) lets an attacker query IMDSv1 and steal the instance role's temporary credentials, which include permission to invoke the NotificationManagerLambda and publish to the SNS topic.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Weak or missing authentication on the Admin Panel application",
+   "components": [
+    "Elastic Beanstalk Admin Panel (custom code)"
+   ],
+   "description": "The CDK/diagram shows no identity provider, Cognito, or WAF-level auth in front of the admin panel \u2014 authentication is entirely delegated to unreviewed custom application code. If that code has a weak auth scheme (default creds, missing MFA, broken session management), an attacker gains full administrative control over SES sending, notification configuration, and downstream Lambda invocation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unencrypted admin panel traffic (no HTTPS)\", \"components\": [\"ALB (AlbSg/albListenerHttp)\", \"Elastic Beanstalk Admin Panel\", \"Route53 CNAME admin.domain\"], \"description\": \"The custom ALB only has a port-80 listener (443 open on the SG but no HTTPS listener/cert is created) and the EB environment's own endpoint is used via CNAME, so admin login credentials, session cookies and SES/SNS management actions travel in plaintext. An on-path attacker (public Wi-Fi, corporate proxy, DNS hijack) can capture admin credentials or hijack sessions to fully control the email system.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Confused-deputy via unscoped SES service-principal grants\", \"components\": [\"EmailArchiveBucket\", \"EmailEventsStream (Kinesis)\", \"NotificationsTopic (SNS)\", \"EmailQueue (SQS)\", \"ses.amazonaws.com principal\"], \"description\": \"grantPut/grantWrite/grantPublish/grantSendMessages are given to the bare `ses.amazonaws.com` service principal with no `aws:SourceAccount`/`aws:SourceArn` condition. Any other AWS account's SES configuration (or an attacker-controlled SES setup) that references these exact ARNs can write archived emails, inject fake Kinesis events, publish to the notifications topic, or push messages into the ingest queue.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Admin Panel compromise leading to full pipeline takeover\", \"components\": [\"Elastic Beanstalk EC2 instances\", \"EBInstanceRole\", \"NotificationManagerLambda\", \"NotificationsTopic\"], \"description\": \"The custom Node.js admin app runs on internet-facing EC2 instances with an instance role that can invoke NotificationManagerLambda and publish directly to the SNS topic; a web vulnerability (RCE/SSRF/deserialization) in the admin panel or theft of IMDS credentials gives an attacker that same power. From there they can blast fake notifications to all email/mobile users (phishing at scale) or reconfigure notification routing.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\", \"Tampering\"]}, {\"name\": \"Over-privileged Elastic Beanstalk EC2 instance role\", \"components\": [\"EBInstanceRole\", \"AWSElasticBeanstalkWebTier/MulticontainerDocker/WorkerTier managed policies\"], \"description\": \"The EB instances are granted three broad AWS managed EB policies (web, docker, worker tiers) that include S3, CloudWatch Logs, and SQS permissions far beyond what a pure web admin console needs. A compromised instance can leverage this excess scope to read/write unrelated S3 buckets or SQS queues in the account, far beyond the admin panel's actual function.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"EmailProcessor Lambda compromise enables abuse of SES sending identity\", \"components\": [\"EmailProcessorLambda\", \"EmailProcessorLambdaRole\", \"Amazon SES (sesVerifiedIdentityArn)\"], \"description\": \"The Lambda role can call ses:SendEmail/SendRawEmail against the verified identity and any configuration-set wildcard. If an attacker achieves code execution in this function (e.g., via a crafted SQS message, Kinesis event, or malicious template fetched from S3), they can send unlimited spoofed emails from the organization's trusted domain for phishing/spam, destroying sender reputation.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"No WAF/rate limiting on public-facing ALB\", \"components\": [\"ALB (AlbSg)\", \"Elastic Beanstalk Admin Panel\"], \"description\": \"Security group allows 0.0.0.0/0 on 80/443 with no AWS WAF, no throttling, and the admin login is directly internet reachable. This permits credential-stuffing, brute force, and volumetric DDoS against the only administrative interface for the entire email system.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Outdated/EOL Elastic Beanstalk platform and limited managed updates\", \"components\": [\"Elastic Beanstalk solution stack (Node.js 16, AL2)\", \"ManagedActions UpdateLevel: minor_patch\"], \"description\": \"The stack pins an EOL Node.js 16 runtime and only auto-applies minor patches (not platform/security upgrades), leaving known CVEs in the runtime and OS unpatched over time. An attacker can exploit a known Node.js/AL2 vulnerability to gain code execution on the admin instances.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Elastic Beanstalk CNAME subdomain takeover\", \"components\": [\"Route53 AdminPanelCnameRecord\", \"ebEnvironment.attrEndpointUrl (*.elasticbeanstalk.com)\"], \"description\": \"The admin domain CNAMEs to the EB environment's default `*.elasticbeanstalk.com` endpoint. If the EB environment is ever deleted/recreated (e.g., during a redeploy or incident) while the Route53 record still points at the old hostname, an attacker can claim that elasticbeanstalk.com name in their own account and serve a convincing phishing clone of the admin console.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"Poison-pill emails cause DLQ pileup and processing DoS\", \"components\": [\"EmailQueue (SQS FIFO)\", \"EmailDeadLetterQueue\", \"EmailProcessorLambda\"], \"description\": \"A malformed or adversarially crafted email message (e.g., oversized payload or one that triggers a processing bug) will fail 5 times and land in the DLQ, where it is retained up to 14 days. A flood of such messages can exhaust Lambda concurrency/visibility timeouts (DoS on legitimate email delivery) while sensitive email content sits in the DLQ accessible to anyone with SQS read permissions.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"Missing Kinesis on-failure DLQ causes silent event loss\", \"components\": [\"EmailEventsStream (Kinesis)\", \"EmailProcessorLambda KinesisEventSource\"], \"description\": \"The KinesisEventSource has bisectBatchOnError and retries but the onFailure/SqsDlq destination is commented out, so after exhausting retries on malformed or malicious event records the data is dropped with no record. This allows an attacker who can inject bad events (e.g., via the SES->Kinesis path) to cause bounce/complaint/delivery events to vanish, undermining audit trails and incident detection.\", \"stride\": [\"Repudiation\", \"Denial of Service\"]}, {\"name\": \"Metrics tampering via over-permissioned Lambda\", \"components\": [\"MetricsStoreTable (DynamoDB)\", \"EmailProcessorLambdaRole\"], \"description\": \"EmailProcessorLambda has grantReadWriteData on the entire metrics table rather than scoped write-only/condition-restricted access. If the Lambda is compromised via a malicious event payload, the attacker can rewrite delivery/bounce/open metrics to hide an ongoing spam campaign or falsify SLA/compliance reporting relied on by admins.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Email template injection leading to code execution\", \"components\": [\"EmailTemplatesBucket (S3)\", \"EmailProcessorLambda\"], \"description\": \"Templates fetched from S3 are presumably rendered with dynamic data (recipient/content variables) inside the processor Lambda; if template rendering uses an unsafe engine (string eval, SSTI) and an attacker can influence template content or input variables (e.g., via queued email metadata), they can achieve remote code execution inside the Lambda, inheriting its SES-sending and DynamoDB-writing privileges.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"SES domain/DKIM identity compromise enables mail spoofing\", \"components\": [\"Amazon SES verified identity\", \"Route53 hosted zone (DKIM/SPF/DMARC records)\"], \"description\": \"Domain verification and DKIM signing rely on DNS TXT/CNAME records in the Route53 zone that are configured manually outside this CDK stack. If the hosted zone or registrar account is compromised, or DKIM private keys/SES identity are stolen, an attacker can send authenticated, spoofed phishing emails that appear to originate from the organization's trusted domain.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"Lack of TLS-only / enforced-transport bucket and queue policies\", \"components\": [\"EmailArchiveBucket\", \"EmailTemplatesBucket\", \"EmailQueue\", \"EmailDeadLetterQueue\"], \"description\": \"Buckets and queues use server-side KMS/S3-managed encryption but have no explicit policy denying non-TLS (`aws:SecureTransport: false`) requests. If any IAM credential with access to these resources is leaked, data could be fetched over plaintext HTTP/unencrypted SDK calls from a network position able to intercept it, undermining the encryption-at-rest protections.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Bounce/complaint notification flood causing admin alert fatigue/DoS\", \"components\": [\"NotificationsTopic (SNS)\", \"SES Configuration Set (bounce/complaint event destination)\", \"System Admins\"], \"description\": \"External senders can trigger SES bounce/complaint events simply by sending to invalid or complaint-prone addresses; because all such events auto-publish to the shared NotificationsTopic which fans out to admin email/mobile, an attacker can script a flood of bounces to overwhelm admins with alerts, masking a genuine incident (alert fatigue) or causing SNS delivery throttling.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"IMDS credential theft via SSRF on EB instances\", \"components\": [\"Elastic Beanstalk EC2 instances\", \"EBInstanceRole\", \"EC2 Instance Metadata Service\"], \"description\": \"No evidence IMDSv2 is enforced for the Beanstalk launch configuration; an SSRF vulnerability in the Node.js admin app (common in apps that fetch URLs, e.g., for avatar/webhook features) lets an attacker query IMDSv1 and steal the instance role's temporary credentials, which include permission to invoke the NotificationManagerLambda and publish to the SNS topic.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Weak or missing authentication on the Admin Panel application\", \"components\": [\"Elastic Beanstalk Admin Panel (custom code)\"], \"description\": \"The CDK/diagram shows no identity provider, Cognito, or WAF-level auth in front of the admin panel \u2014 authentication is entirely delegated to unreviewed custom application code. If that code has a weak auth scheme (default creds, missing MFA, broken session management), an attacker gains full administrative control over SES sending, notification configuration, and downstream Lambda invocation.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14665,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7212,
+    "output_tokens_details": {
+     "thinking_tokens": 3254
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14665,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7212,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14665,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14665
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

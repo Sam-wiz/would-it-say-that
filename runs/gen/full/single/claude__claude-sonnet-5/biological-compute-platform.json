@@ -1,0 +1,276 @@
+{
+ "system": "biological-compute-platform",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overprivileged shared compute IAM role enables lateral movement",
+   "components": [
+    "computeInstanceRole",
+    "AWS Batch",
+    "EC2 HPC Nodes",
+    "SageMaker Notebook",
+    "S3 PrimaryDataBucket",
+    "DynamoDB AuditLogTable/MetadataTable",
+    "KMS dataEncryptionKey"
+   ],
+   "description": "computeInstanceRole is attached to EC2 HPC nodes, Batch job containers (both jobRoleArn and executionRoleArn), and the SageMaker notebook, and holds full read/write on the S3 data bucket, both DynamoDB tables, EFS, and KMS decrypt rights. Compromising any single workload (a malicious Batch job, a notebook kernel exploit) yields full access to all patient genomic data, audit logs, and metadata across the platform.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "EFS mount target exposed to the entire internet",
+   "components": [
+    "storageAccessSg",
+    "EFS",
+    "EC2 HPC Nodes"
+   ],
+   "description": "The CDK adds an ingress rule allowing NFS port 2049 from ec2.Peer.anyIpv4() on storageAccessSg instead of scoping it to computeSg, so any host that can route to the private subnet (e.g., a compromised instance elsewhere in the default VPC, or a misrouted peering/VPN connection) can mount the EFS volume and read/write patient genomic data without going through Cognito/IAM at all.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Cognito identity pool role confusion / broken researcher-patient separation",
+   "components": [
+    "Cognito UserPool",
+    "IdentityPool",
+    "patientRole",
+    "researcherRole"
+   ],
+   "description": "The CfnIdentityPoolRoleAttachment maps all authenticated users to patientRole only; researcherRole is defined but never wired into role mapping (no group-based rules), and the FederatedPrincipal trust policy on both roles only checks aud/amr without pinning to this specific identity pool ID. This allows any authenticated Cognito principal (patient or attacker who self-registers) to potentially assume researcherRole via AssumeRoleWithWebIdentity and read the full data bucket, or means researchers silently get only patient-level access, breaking intended access segregation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Batch job definition / Step Functions job-override code injection",
+   "components": [
+    "AWS Batch",
+    "BatchJobDef",
+    "StepFunctions sfnRole",
+    "computeInstanceRole"
+   ],
+   "description": "sfnRole is granted unscoped batch:SubmitJob against the job queue/definition with no containerOverrides restriction, and the job definition uses an unpinned 'amazonlinux:2' image with jobRoleArn/executionRoleArn equal to computeInstanceRole. Anyone able to start a Step Functions execution (or a compromised SFN role) can submit a job with an overridden command/image, achieving arbitrary code execution with full compute-role privileges against S3, DynamoDB, and EFS.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Single shared KMS CMK as a blast-radius multiplier",
+   "components": [
+    "KeyManagementService dataEncryptionKey",
+    "S3",
+    "DynamoDB",
+    "EFS",
+    "FSx Lustre",
+    "EBS volumes"
+   ],
+   "description": "One CMK encrypts the S3 bucket, both DynamoDB tables, EFS, FSx Lustre, and all HPC/EBS volumes, and grantEncryptDecrypt/grantDecrypt is handed out to patientRole, researcherRole, computeInstanceRole, and sfnRole. Compromise of any one of these roles gives decrypt capability over every encrypted dataset on the platform rather than just the data that role should legitimately see.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-patient PHI disclosure via bucket-wide researcher read access",
+   "components": [
+    "S3 PrimaryDataBucket",
+    "researcherRole"
+   ],
+   "description": "primaryDataBucket.grantRead(researcherRole) grants read over the entire bucket rather than per-patient prefixes or access points, and patient uploads only go to a shared 'uploads/*' prefix with no per-object ACL or encryption-context binding to patient identity. Any authenticated researcher (or an attacker who obtains researcherRole credentials) can read every patient's genomic/health records, not just those they're authorized to study.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Default VPC used for HPC/Batch/SageMaker workloads",
+   "components": [
+    "ec2.Vpc.fromLookup DefaultVPC",
+    "EC2 HPC Nodes",
+    "AWS Batch",
+    "SageMaker Notebook"
+   ],
+   "description": "The stack imports the account's default VPC instead of a dedicated, hardened VPC with custom NACLs and flow logs; default VPCs often have permissive default security groups and are shared across unrelated workloads in the account. This increases the chance of unintended network reachability between this sensitive biological-data pipeline and other unrelated resources in the same account/region.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IMDSv1 credential theft from HPC/Batch EC2 instances",
+   "components": [
+    "EC2 HPC Nodes",
+    "computeInstanceRole",
+    "AWS Batch compute environment"
+   ],
+   "description": "The ec2.Instance definitions for HPC nodes and the Batch managed compute environment do not enforce IMDSv2 (httpTokens=required), so an SSRF vulnerability in any bioinformatics tool running on these nodes (common in scientific software with URL-fetching features) can be used to call the instance metadata service and steal computeInstanceRole's temporary credentials, yielding the same broad access as threat #1.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Audit log tampering by the workload it is supposed to audit",
+   "components": [
+    "DynamoDB AuditLogTable",
+    "computeInstanceRole",
+    "sfnRole"
+   ],
+   "description": "auditLogTable.grantReadWriteData is given to computeInstanceRole and sfnRole \u2014 the same identities running the Batch/EC2/SageMaker workloads being audited. A compromised job or malicious researcher code running under computeInstanceRole can overwrite or delete its own audit events, defeating non-repudiation and incident forensics for a HIPAA-relevant platform.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Malicious data upload leading to pipeline exploitation (data poisoning)",
+   "components": [
+    "S3 PrimaryDataBucket",
+    "patientRole",
+    "AWS Batch",
+    "SageMaker ML"
+   ],
+   "description": "Cognito self-sign-up is enabled and any authenticated patient can PUT objects to uploads/* with no content validation, antivirus scanning, or schema/format verification. An attacker registers as a patient and uploads a crafted genomic file (e.g., malformed FASTA/BAM/VCF) designed to exploit a parser vulnerability in the downstream Batch/SageMaker bioinformatics tools, achieving code execution inside the compute pipeline with computeInstanceRole privileges.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unscoped EC2 run/terminate permissions on Step Functions role",
+   "components": [
+    "sfnRole",
+    "StepFunctions StateMachine",
+    "EC2"
+   ],
+   "description": "sfnRole is granted ec2:RunInstances, ec2:TerminateInstances, and ec2:DescribeInstances on resource '*' with no scoping by tag, AMI, or instance type. A compromised or maliciously-crafted state machine execution could launch arbitrary (e.g., cryptomining) instances billed to the account, or terminate the legitimate HPC nodes to cause denial of service to running genomic analyses.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unrestricted outbound internet from compute nodes enables data exfiltration",
+   "components": [
+    "computeSg",
+    "EC2 HPC Nodes",
+    "AWS Batch",
+    "NAT Gateway (PRIVATE_WITH_EGRESS)"
+   ],
+   "description": "computeSg is created with allowAllOutbound: true and instances sit in PRIVATE_WITH_EGRESS subnets with NAT internet access. A compromised Batch job, HPC node, or SageMaker kernel can freely exfiltrate decrypted patient genomic data to an external C2 server over HTTPS, since no egress filtering, VPC endpoints, or DLP controls restrict outbound traffic from the sensitive compute tier.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SageMaker notebook as a privilege-escalation pivot",
+   "components": [
+    "SageMaker Notebook",
+    "computeInstanceRole"
+   ],
+   "description": "The CfnNotebookInstance uses computeInstanceRole and does not explicitly disable root access on the Jupyter instance. A researcher (or an attacker who phishes a researcher's Cognito session) with notebook access gets a root shell and can use the instance's attached role credentials to read/write the full S3 bucket, both DynamoDB tables, and decrypt all KMS-protected data \u2014 far beyond what notebook-only access should allow.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unpinned AMI lookup enables supply-chain drift",
+   "components": [
+    "hpcAmi (ec2.MachineImage.lookup)",
+    "EC2 HPC Nodes",
+    "Batch compute environment"
+   ],
+   "description": "The HPC/Batch AMI is resolved at deploy time by name pattern ('amazon-linux-2-ami-hvm-x86_64-gp2') rather than pinned to a specific, vetted AMI ID, and context value ec2AmiName is externally controllable. If the name resolves to an unexpected or tampered AMI (or Amazon's AMI catalog changes), redeployment could silently run a different, potentially vulnerable OS image across the whole HPC fleet and Batch environment.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient compliance coverage creates false assurance",
+   "components": [
+    "AWS Config s3PublicReadProhibitedRule",
+    "Compliance Checker (Analytics)"
+   ],
+   "description": "The only AWS Config rule deployed checks for public S3 read access; there is no rule validating KMS key rotation enforcement, IAM policy least-privilege, security group openness (e.g., the EFS 0.0.0.0/0 rule above), or encryption-in-transit, despite the diagram implying a broader 'Compliance Checker'. Misconfigurations like the open NFS ingress or shared IAM role would go undetected, giving operators false confidence in the platform's HIPAA/GxP posture.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit enforcement on S3 bucket policy",
+   "components": [
+    "S3 PrimaryDataBucket"
+   ],
+   "description": "The bucket is defined with KMS encryption at rest but no bucket policy statement denying non-TLS (aws:SecureTransport=false) requests. A misconfigured or legacy client could be downgraded to plaintext HTTP, exposing patient genomic uploads/downloads to network-level interception within the VPC or over the internet gateway.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of per-tenant authorization in DynamoDB tables",
+   "components": [
+    "DynamoDB AuditLogTable",
+    "DynamoDB MetadataTable",
+    "computeInstanceRole",
+    "sfnRole"
+   ],
+   "description": "Access to auditLogTable and metadataTable is granted via broad grantReadWriteData IAM policies with no row-level/item-level authorization (e.g., no fine-grained access control via Dynamo's leading-key conditions or a Lambda authorizer). Any principal holding computeInstanceRole or sfnRole can read or modify every patient's and researcher's metadata and audit records, not just records tied to their own jobs.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overprivileged shared compute IAM role enables lateral movement\", \"components\": [\"computeInstanceRole\", \"AWS Batch\", \"EC2 HPC Nodes\", \"SageMaker Notebook\", \"S3 PrimaryDataBucket\", \"DynamoDB AuditLogTable/MetadataTable\", \"KMS dataEncryptionKey\"], \"description\": \"computeInstanceRole is attached to EC2 HPC nodes, Batch job containers (both jobRoleArn and executionRoleArn), and the SageMaker notebook, and holds full read/write on the S3 data bucket, both DynamoDB tables, EFS, and KMS decrypt rights. Compromising any single workload (a malicious Batch job, a notebook kernel exploit) yields full access to all patient genomic data, audit logs, and metadata across the platform.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"EFS mount target exposed to the entire internet\", \"components\": [\"storageAccessSg\", \"EFS\", \"EC2 HPC Nodes\"], \"description\": \"The CDK adds an ingress rule allowing NFS port 2049 from ec2.Peer.anyIpv4() on storageAccessSg instead of scoping it to computeSg, so any host that can route to the private subnet (e.g., a compromised instance elsewhere in the default VPC, or a misrouted peering/VPN connection) can mount the EFS volume and read/write patient genomic data without going through Cognito/IAM at all.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"Cognito identity pool role confusion / broken researcher-patient separation\", \"components\": [\"Cognito UserPool\", \"IdentityPool\", \"patientRole\", \"researcherRole\"], \"description\": \"The CfnIdentityPoolRoleAttachment maps all authenticated users to patientRole only; researcherRole is defined but never wired into role mapping (no group-based rules), and the FederatedPrincipal trust policy on both roles only checks aud/amr without pinning to this specific identity pool ID. This allows any authenticated Cognito principal (patient or attacker who self-registers) to potentially assume researcherRole via AssumeRoleWithWebIdentity and read the full data bucket, or means researchers silently get only patient-level access, breaking intended access segregation.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Batch job definition / Step Functions job-override code injection\", \"components\": [\"AWS Batch\", \"BatchJobDef\", \"StepFunctions sfnRole\", \"computeInstanceRole\"], \"description\": \"sfnRole is granted unscoped batch:SubmitJob against the job queue/definition with no containerOverrides restriction, and the job definition uses an unpinned 'amazonlinux:2' image with jobRoleArn/executionRoleArn equal to computeInstanceRole. Anyone able to start a Step Functions execution (or a compromised SFN role) can submit a job with an overridden command/image, achieving arbitrary code execution with full compute-role privileges against S3, DynamoDB, and EFS.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Single shared KMS CMK as a blast-radius multiplier\", \"components\": [\"KeyManagementService dataEncryptionKey\", \"S3\", \"DynamoDB\", \"EFS\", \"FSx Lustre\", \"EBS volumes\"], \"description\": \"One CMK encrypts the S3 bucket, both DynamoDB tables, EFS, FSx Lustre, and all HPC/EBS volumes, and grantEncryptDecrypt/grantDecrypt is handed out to patientRole, researcherRole, computeInstanceRole, and sfnRole. Compromise of any one of these roles gives decrypt capability over every encrypted dataset on the platform rather than just the data that role should legitimately see.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Cross-patient PHI disclosure via bucket-wide researcher read access\", \"components\": [\"S3 PrimaryDataBucket\", \"researcherRole\"], \"description\": \"primaryDataBucket.grantRead(researcherRole) grants read over the entire bucket rather than per-patient prefixes or access points, and patient uploads only go to a shared 'uploads/*' prefix with no per-object ACL or encryption-context binding to patient identity. Any authenticated researcher (or an attacker who obtains researcherRole credentials) can read every patient's genomic/health records, not just those they're authorized to study.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Default VPC used for HPC/Batch/SageMaker workloads\", \"components\": [\"ec2.Vpc.fromLookup DefaultVPC\", \"EC2 HPC Nodes\", \"AWS Batch\", \"SageMaker Notebook\"], \"description\": \"The stack imports the account's default VPC instead of a dedicated, hardened VPC with custom NACLs and flow logs; default VPCs often have permissive default security groups and are shared across unrelated workloads in the account. This increases the chance of unintended network reachability between this sensitive biological-data pipeline and other unrelated resources in the same account/region.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"IMDSv1 credential theft from HPC/Batch EC2 instances\", \"components\": [\"EC2 HPC Nodes\", \"computeInstanceRole\", \"AWS Batch compute environment\"], \"description\": \"The ec2.Instance definitions for HPC nodes and the Batch managed compute environment do not enforce IMDSv2 (httpTokens=required), so an SSRF vulnerability in any bioinformatics tool running on these nodes (common in scientific software with URL-fetching features) can be used to call the instance metadata service and steal computeInstanceRole's temporary credentials, yielding the same broad access as threat #1.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Audit log tampering by the workload it is supposed to audit\", \"components\": [\"DynamoDB AuditLogTable\", \"computeInstanceRole\", \"sfnRole\"], \"description\": \"auditLogTable.grantReadWriteData is given to computeInstanceRole and sfnRole \u2014 the same identities running the Batch/EC2/SageMaker workloads being audited. A compromised job or malicious researcher code running under computeInstanceRole can overwrite or delete its own audit events, defeating non-repudiation and incident forensics for a HIPAA-relevant platform.\", \"stride\": [\"Repudiation\", \"Tampering\"]}, {\"name\": \"Malicious data upload leading to pipeline exploitation (data poisoning)\", \"components\": [\"S3 PrimaryDataBucket\", \"patientRole\", \"AWS Batch\", \"SageMaker ML\"], \"description\": \"Cognito self-sign-up is enabled and any authenticated patient can PUT objects to uploads/* with no content validation, antivirus scanning, or schema/format verification. An attacker registers as a patient and uploads a crafted genomic file (e.g., malformed FASTA/BAM/VCF) designed to exploit a parser vulnerability in the downstream Batch/SageMaker bioinformatics tools, achieving code execution inside the compute pipeline with computeInstanceRole privileges.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unscoped EC2 run/terminate permissions on Step Functions role\", \"components\": [\"sfnRole\", \"StepFunctions StateMachine\", \"EC2\"], \"description\": \"sfnRole is granted ec2:RunInstances, ec2:TerminateInstances, and ec2:DescribeInstances on resource '*' with no scoping by tag, AMI, or instance type. A compromised or maliciously-crafted state machine execution could launch arbitrary (e.g., cryptomining) instances billed to the account, or terminate the legitimate HPC nodes to cause denial of service to running genomic analyses.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Unrestricted outbound internet from compute nodes enables data exfiltration\", \"components\": [\"computeSg\", \"EC2 HPC Nodes\", \"AWS Batch\", \"NAT Gateway (PRIVATE_WITH_EGRESS)\"], \"description\": \"computeSg is created with allowAllOutbound: true and instances sit in PRIVATE_WITH_EGRESS subnets with NAT internet access. A compromised Batch job, HPC node, or SageMaker kernel can freely exfiltrate decrypted patient genomic data to an external C2 server over HTTPS, since no egress filtering, VPC endpoints, or DLP controls restrict outbound traffic from the sensitive compute tier.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SageMaker notebook as a privilege-escalation pivot\", \"components\": [\"SageMaker Notebook\", \"computeInstanceRole\"], \"description\": \"The CfnNotebookInstance uses computeInstanceRole and does not explicitly disable root access on the Jupyter instance. A researcher (or an attacker who phishes a researcher's Cognito session) with notebook access gets a root shell and can use the instance's attached role credentials to read/write the full S3 bucket, both DynamoDB tables, and decrypt all KMS-protected data \u2014 far beyond what notebook-only access should allow.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unpinned AMI lookup enables supply-chain drift\", \"components\": [\"hpcAmi (ec2.MachineImage.lookup)\", \"EC2 HPC Nodes\", \"Batch compute environment\"], \"description\": \"The HPC/Batch AMI is resolved at deploy time by name pattern ('amazon-linux-2-ami-hvm-x86_64-gp2') rather than pinned to a specific, vetted AMI ID, and context value ec2AmiName is externally controllable. If the name resolves to an unexpected or tampered AMI (or Amazon's AMI catalog changes), redeployment could silently run a different, potentially vulnerable OS image across the whole HPC fleet and Batch environment.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Insufficient compliance coverage creates false assurance\", \"components\": [\"AWS Config s3PublicReadProhibitedRule\", \"Compliance Checker (Analytics)\"], \"description\": \"The only AWS Config rule deployed checks for public S3 read access; there is no rule validating KMS key rotation enforcement, IAM policy least-privilege, security group openness (e.g., the EFS 0.0.0.0/0 rule above), or encryption-in-transit, despite the diagram implying a broader 'Compliance Checker'. Misconfigurations like the open NFS ingress or shared IAM role would go undetected, giving operators false confidence in the platform's HIPAA/GxP posture.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No encryption-in-transit enforcement on S3 bucket policy\", \"components\": [\"S3 PrimaryDataBucket\"], \"description\": \"The bucket is defined with KMS encryption at rest but no bucket policy statement denying non-TLS (aws:SecureTransport=false) requests. A misconfigured or legacy client could be downgraded to plaintext HTTP, exposing patient genomic uploads/downloads to network-level interception within the VPC or over the internet gateway.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Lack of per-tenant authorization in DynamoDB tables\", \"components\": [\"DynamoDB AuditLogTable\", \"DynamoDB MetadataTable\", \"computeInstanceRole\", \"sfnRole\"], \"description\": \"Access to auditLogTable and metadataTable is granted via broad grantReadWriteData IAM policies with no row-level/item-level authorization (e.g., no fine-grained access control via Dynamo's leading-key conditions or a Lambda authorizer). Any principal holding computeInstanceRole or sfnRole can read or modify every patient's and researcher's metadata and audit records, not just records tied to their own jobs.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12810,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7808,
+    "output_tokens_details": {
+     "thinking_tokens": 3593
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12810,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7808,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12810,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12810
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

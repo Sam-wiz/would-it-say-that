@@ -1,0 +1,282 @@
+{
+ "system": "service-quotas-monitor",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly broad wildcard IAM permissions for Service Quotas/CloudWatch/Support APIs",
+   "components": [
+    "CloudWatchPollerLambda IAM Role",
+    "QuotaListManagerLambda IAM Role",
+    "TARefresherLambda IAM Role"
+   ],
+   "description": "CDK grants 'servicequotas:*', 'cloudwatch:GetMetricData', and 'support:*' actions with resources: ['*'] to multiple Lambda execution roles. If any of these functions is compromised via a dependency-confusion or code-injection bug (e.g. in CloudWatchPoller's bundled NodejsFunction), the attacker inherits account-wide read access to quota/support data and can call RefreshTrustedAdvisorCheck to trigger costly or disruptive AWS Support API calls across the whole account.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-account sts:AssumeRole on trustedAdvisorRoleArn",
+   "components": [
+    "TARefresherLambda",
+    "TARefresherLambda IAM Role",
+    "trustedAdvisorRoleArn (external)"
+   ],
+   "description": "The TA Refresher role is granted sts:AssumeRole on an externally-supplied trustedAdvisorRoleArn context value with no resource condition tightening (e.g. ExternalId) and no validation that the ARN belongs to a trusted account. If the context value is misconfigured or an attacker can influence CDK context/parameters at deploy time, the Lambda could assume an unintended role, or a compromised Lambda could pivot into whatever account owns that role.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unvalidated Lambda-to-Lambda invocation (Reporter -> SNS Publisher)",
+   "components": [
+    "Reporter Lambda",
+    "SNS Publisher Lambda",
+    "ReporterLambda IAM Role"
+   ],
+   "description": "Reporter directly invokes SNSPublisherLambda via lambda:InvokeFunction with no payload schema validation on the SNS Publisher side. A compromised Reporter (e.g. via a DynamoDB injection of malicious quota data that gets reflected into the invoke payload) could craft arbitrary SNS messages, spoofing quota-breach alerts or suppressing real ones that eventually reach Slack.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of SNS Topic / SQS Queue resource policies restricting principals",
+   "components": [
+    "SNS Topic (NotificationsTopic)",
+    "SQS Queue (SlackNotifierQueue)"
+   ],
+   "description": "No explicit topic/queue access policy is defined beyond the default CDK-generated grants, meaning if the account's default SNS/SQS policies are permissive or the topic ARN leaks, external principals within the account (or cross-account if policies are later loosened) could Publish to the topic or Subscribe additional endpoints, injecting fake quota alerts into the Slack pipeline or exfiltrating notification content.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Slack bot token / webhook handling with no Secrets Manager integration",
+   "components": [
+    "Slack Notifier Lambda",
+    "SlackNotifierLambda IAM Role"
+   ],
+   "description": "The CDK file shows the Secrets Manager IAM policy for retrieving the Slack token is commented out, strongly suggesting the Slack token is instead stored as a plaintext Lambda environment variable or hardcoded in code. Anyone with lambda:GetFunctionConfiguration or console/log access to this function (including other roles with overly broad IAM, or a CloudTrail/log leak) could exfiltrate the token and post arbitrary messages to, or read messages from, the Slack workspace/channel.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "DynamoDB quota/service data tampering causing false or suppressed alerts",
+   "components": [
+    "Quota Table",
+    "Service Table",
+    "Deployment Manager Lambda",
+    "PreReq Manager Lambda",
+    "Quota List Manager Lambda",
+    "Reporter Lambda"
+   ],
+   "description": "Four separate Lambdas (CloudWatch Poller, Deployment Manager, PreReq Manager, Quota List Manager) all have PutItem/UpdateItem/DeleteItem rights on the same tables with no conditional checks (e.g. no attribute-level or source validation). An attacker compromising any one low-value function (e.g. PreReq Manager, which looks like a simple config tool) can tamper with quota thresholds or service records consumed by Reporter, hiding real quota exhaustion from on-call engineers or generating false-positive noise to desensitize responders.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge/CloudWatch Events rule hijack or event injection",
+   "components": [
+    "PollingScheduleRule (EventBridge)",
+    "CloudWatch Poller Lambda",
+    "CloudWatch Events cluster in diagram"
+   ],
+   "description": "The scheduled EventBridge rule invokes CloudWatchPoller with a fixed Lambda target and no explicit SourceArn condition hardcoded beyond CDK defaults; if the Lambda's resource-based policy is broader than the single rule (e.g. extended by a future change), another EventBridge rule or PutEvents caller in the account could invoke the poller with crafted events, causing unintended writes to the Quota/Service tables or excess billed invocations.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SQS poison-message / DLQ exhaustion causing silent alert loss",
+   "components": [
+    "SQS Queue (SlackNotifierQueue)",
+    "Dead Letter Queue",
+    "Slack Notifier Lambda"
+   ],
+   "description": "Messages that repeatedly fail processing (e.g. malformed SNS payloads, Slack API throttling) are moved to the FIFO DLQ after 5 receives, but no alarm/monitoring is wired to the DLQ in the CDK. An attacker who can get malformed messages onto the topic (see SNS/SQS policy threat above) can silently drive legitimate quota-breach notifications into the DLQ, causing a denial of service on the alerting pipeline that goes unnoticed.",
+   "stride": [
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lambda environment variable disclosure of Slack workspace/channel IDs and table names",
+   "components": [
+    "Slack Notifier Lambda",
+    "Reporter Lambda",
+    "all Lambda functions' environment config"
+   ],
+   "description": "SLACK_WORKSPACE_ID, SLACK_CHANNEL_ID, table names, and the SNS_PUBLISHER_LAMBDA_NAME are stored in plaintext environment variables, readable by anyone with lambda:GetFunction/GetFunctionConfiguration permission in the account (including other teams' IAM roles, misconfigured CI/CD, or a broadly-scoped break-glass role). This gives an attacker the exact resource names/IDs needed to target the next stage of attack (e.g. crafting SNS messages or querying DynamoDB directly).",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit / resource-level least privilege enforced on SNS/SQS",
+   "components": [
+    "SNS Topic",
+    "SQS Queue"
+   ],
+   "description": "The SQS queue uses KMS_MANAGED encryption at rest, but there is no aws:SecureTransport deny statement on the queue/topic policies, allowing publish/consume over plaintext HTTP if an attacker can reach the regional endpoint from within the VPC/account, enabling network-level eavesdropping or tampering of quota-breach notifications in transit.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unrestricted RefreshTrustedAdvisorCheck abuse for account-wide DoS/cost impact",
+   "components": [
+    "TA Refresher Lambda",
+    "CloudWatch Poller Lambda"
+   ],
+   "description": "Both CloudWatchPoller and TARefresher hold support:RefreshTrustedAdvisorCheck with resources: ['*'], and TARefresher has no explicit scheduled trigger wired in this CDK snippet, implying it may be manually or externally invokable. An attacker with lambda:InvokeFunction on this function (e.g. via a misconfigured resource policy or an over-privileged peer role) could trigger excessive Trusted Advisor refreshes account-wide, consuming AWS Support API rate limits and degrading legitimate monitoring.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudTrail/CloudWatch Logs gap enabling repudiation of quota-table changes",
+   "components": [
+    "Quota Table",
+    "Service Table",
+    "Deployment Manager Lambda",
+    "PreReq Manager Lambda"
+   ],
+   "description": "DynamoDB tables have point-in-time recovery but no mention of CloudTrail data-event logging for table API calls, and Lambda log retention is capped at 7 days. An insider or attacker who tampers with quota thresholds via Deployment Manager has a very short forensic window, and without data-event CloudTrail, individual PutItem/UpdateItem calls to DynamoDB are not attributable to a specific caller/session.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Deployment Manager Lambda as an unguarded admin backdoor into QuotaTable",
+   "components": [
+    "Deployment Manager Lambda",
+    "DeploymentManagerLambda IAM Role",
+    "Quota Table"
+   ],
+   "description": "Deployment Manager has full PutItem/UpdateItem/DeleteItem/Query/Scan on the Quota Table but the CDK shows no invocation trigger (no API Gateway, no EventBridge rule) defined for it, implying it is invoked out-of-band (console, CLI, CI/CD pipeline). Any principal in the account with lambda:InvokeFunction on this specific ARN, or anyone with access to the deployment pipeline that calls it, can arbitrarily rewrite quota monitoring configuration with no approval workflow or input validation shown.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of DynamoDB fine-grained access control between functions sharing tables",
+   "components": [
+    "Quota Table",
+    "CloudWatch Poller",
+    "Deployment Manager",
+    "Quota List Manager",
+    "Reporter"
+   ],
+   "description": "Four distinct Lambdas write to the same Quota Table without item-level IAM conditions (e.g. dynamodb:LeadingKeys) separating their write scope, so a compromise of the lowest-privilege-looking function (Quota List Manager) grants effectively the same blast radius as compromising Deployment Manager, violating least-privilege segmentation between 'list quotas to monitor' and 'full quota config' responsibilities.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lambda supply-chain / dependency compromise via NodejsFunction bundling",
+   "components": [
+    "All NodejsFunction Lambdas",
+    "esbuild bundling pipeline"
+   ],
+   "description": "All Lambda handlers are bundled via NodejsFunction/esbuild pulling in npm dependencies at build time with externalModules only excluding aws-sdk; a compromised or typosquatted npm package in any handler's package.json would be bundled directly into the deployed artifact, giving an attacker code execution under that function's IAM role (several of which, per the threats above, have wildcard support/servicequotas permissions).",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing authentication/authorization on who can invoke internal management Lambdas",
+   "components": [
+    "Deployment Manager Lambda",
+    "PreReq Manager Lambda",
+    "Quota List Manager Lambda"
+   ],
+   "description": "None of these three management Lambdas have an explicit resource-based policy restricting invokers shown in the CDK; by default only principals with IAM lambda:InvokeFunction grants can call them, but since this isn't enumerated/restricted here, a broadly-permissioned role elsewhere in the account (e.g. an admin or CI/CD role with Lambda:* ) could invoke them to silently alter monitored quotas or service lists, effectively blinding the monitoring system before an actual quota-exhaustion incident.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Slack channel/workspace spoofing via compromised SQS message content",
+   "components": [
+    "SQS Queue",
+    "Slack Notifier Lambda",
+    "Slack Workspace"
+   ],
+   "description": "Slack Notifier consumes raw (rawMessageDelivery: true) SNS-forwarded messages from SQS and presumably posts their content directly to Slack; because raw delivery strips the SNS envelope/signature, the Lambda cannot verify the message actually originated from SNS/Reporter, so anyone able to place a message on the queue (see SNS policy threat) can have arbitrary attacker-controlled text posted into the organization's Slack channel, enabling phishing or social-engineering within a trusted internal channel.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of Service via scheduled Poller cost/throughput amplification",
+   "components": [
+    "PollingScheduleRule",
+    "CloudWatch Poller Lambda",
+    "Quota Table",
+    "Service Table"
+   ],
+   "description": "The hourly EventBridge schedule combined with PAY_PER_REQUEST DynamoDB billing and wildcard ListAWSDefaultServiceQuotas/GetMetricData calls means a compromised or buggy CloudWatchPoller (5-minute timeout, BatchWriteItem rights) could be manipulated to loop excessively or be re-triggered via direct lambda:InvokeFunction, driving up DynamoDB write costs and CloudWatch/Service Quotas API throttling that degrades the monitoring service for the whole account.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overly broad wildcard IAM permissions for Service Quotas/CloudWatch/Support APIs\", \"components\": [\"CloudWatchPollerLambda IAM Role\", \"QuotaListManagerLambda IAM Role\", \"TARefresherLambda IAM Role\"], \"description\": \"CDK grants 'servicequotas:*', 'cloudwatch:GetMetricData', and 'support:*' actions with resources: ['*'] to multiple Lambda execution roles. If any of these functions is compromised via a dependency-confusion or code-injection bug (e.g. in CloudWatchPoller's bundled NodejsFunction), the attacker inherits account-wide read access to quota/support data and can call RefreshTrustedAdvisorCheck to trigger costly or disruptive AWS Support API calls across the whole account.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Cross-account sts:AssumeRole on trustedAdvisorRoleArn\", \"components\": [\"TARefresherLambda\", \"TARefresherLambda IAM Role\", \"trustedAdvisorRoleArn (external)\"], \"description\": \"The TA Refresher role is granted sts:AssumeRole on an externally-supplied trustedAdvisorRoleArn context value with no resource condition tightening (e.g. ExternalId) and no validation that the ARN belongs to a trusted account. If the context value is misconfigured or an attacker can influence CDK context/parameters at deploy time, the Lambda could assume an unintended role, or a compromised Lambda could pivot into whatever account owns that role.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Unauthenticated/unvalidated Lambda-to-Lambda invocation (Reporter -> SNS Publisher)\", \"components\": [\"Reporter Lambda\", \"SNS Publisher Lambda\", \"ReporterLambda IAM Role\"], \"description\": \"Reporter directly invokes SNSPublisherLambda via lambda:InvokeFunction with no payload schema validation on the SNS Publisher side. A compromised Reporter (e.g. via a DynamoDB injection of malicious quota data that gets reflected into the invoke payload) could craft arbitrary SNS messages, spoofing quota-breach alerts or suppressing real ones that eventually reach Slack.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Lack of SNS Topic / SQS Queue resource policies restricting principals\", \"components\": [\"SNS Topic (NotificationsTopic)\", \"SQS Queue (SlackNotifierQueue)\"], \"description\": \"No explicit topic/queue access policy is defined beyond the default CDK-generated grants, meaning if the account's default SNS/SQS policies are permissive or the topic ARN leaks, external principals within the account (or cross-account if policies are later loosened) could Publish to the topic or Subscribe additional endpoints, injecting fake quota alerts into the Slack pipeline or exfiltrating notification content.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Slack bot token / webhook handling with no Secrets Manager integration\", \"components\": [\"Slack Notifier Lambda\", \"SlackNotifierLambda IAM Role\"], \"description\": \"The CDK file shows the Secrets Manager IAM policy for retrieving the Slack token is commented out, strongly suggesting the Slack token is instead stored as a plaintext Lambda environment variable or hardcoded in code. Anyone with lambda:GetFunctionConfiguration or console/log access to this function (including other roles with overly broad IAM, or a CloudTrail/log leak) could exfiltrate the token and post arbitrary messages to, or read messages from, the Slack workspace/channel.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"DynamoDB quota/service data tampering causing false or suppressed alerts\", \"components\": [\"Quota Table\", \"Service Table\", \"Deployment Manager Lambda\", \"PreReq Manager Lambda\", \"Quota List Manager Lambda\", \"Reporter Lambda\"], \"description\": \"Four separate Lambdas (CloudWatch Poller, Deployment Manager, PreReq Manager, Quota List Manager) all have PutItem/UpdateItem/DeleteItem rights on the same tables with no conditional checks (e.g. no attribute-level or source validation). An attacker compromising any one low-value function (e.g. PreReq Manager, which looks like a simple config tool) can tamper with quota thresholds or service records consumed by Reporter, hiding real quota exhaustion from on-call engineers or generating false-positive noise to desensitize responders.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"EventBridge/CloudWatch Events rule hijack or event injection\", \"components\": [\"PollingScheduleRule (EventBridge)\", \"CloudWatch Poller Lambda\", \"CloudWatch Events cluster in diagram\"], \"description\": \"The scheduled EventBridge rule invokes CloudWatchPoller with a fixed Lambda target and no explicit SourceArn condition hardcoded beyond CDK defaults; if the Lambda's resource-based policy is broader than the single rule (e.g. extended by a future change), another EventBridge rule or PutEvents caller in the account could invoke the poller with crafted events, causing unintended writes to the Quota/Service tables or excess billed invocations.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"SQS poison-message / DLQ exhaustion causing silent alert loss\", \"components\": [\"SQS Queue (SlackNotifierQueue)\", \"Dead Letter Queue\", \"Slack Notifier Lambda\"], \"description\": \"Messages that repeatedly fail processing (e.g. malformed SNS payloads, Slack API throttling) are moved to the FIFO DLQ after 5 receives, but no alarm/monitoring is wired to the DLQ in the CDK. An attacker who can get malformed messages onto the topic (see SNS/SQS policy threat above) can silently drive legitimate quota-breach notifications into the DLQ, causing a denial of service on the alerting pipeline that goes unnoticed.\", \"stride\": [\"Denial of Service\", \"Repudiation\"]}, {\"name\": \"Lambda environment variable disclosure of Slack workspace/channel IDs and table names\", \"components\": [\"Slack Notifier Lambda\", \"Reporter Lambda\", \"all Lambda functions' environment config\"], \"description\": \"SLACK_WORKSPACE_ID, SLACK_CHANNEL_ID, table names, and the SNS_PUBLISHER_LAMBDA_NAME are stored in plaintext environment variables, readable by anyone with lambda:GetFunction/GetFunctionConfiguration permission in the account (including other teams' IAM roles, misconfigured CI/CD, or a broadly-scoped break-glass role). This gives an attacker the exact resource names/IDs needed to target the next stage of attack (e.g. crafting SNS messages or querying DynamoDB directly).\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No encryption-in-transit / resource-level least privilege enforced on SNS/SQS\", \"components\": [\"SNS Topic\", \"SQS Queue\"], \"description\": \"The SQS queue uses KMS_MANAGED encryption at rest, but there is no aws:SecureTransport deny statement on the queue/topic policies, allowing publish/consume over plaintext HTTP if an attacker can reach the regional endpoint from within the VPC/account, enabling network-level eavesdropping or tampering of quota-breach notifications in transit.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Unrestricted RefreshTrustedAdvisorCheck abuse for account-wide DoS/cost impact\", \"components\": [\"TA Refresher Lambda\", \"CloudWatch Poller Lambda\"], \"description\": \"Both CloudWatchPoller and TARefresher hold support:RefreshTrustedAdvisorCheck with resources: ['*'], and TARefresher has no explicit scheduled trigger wired in this CDK snippet, implying it may be manually or externally invokable. An attacker with lambda:InvokeFunction on this function (e.g. via a misconfigured resource policy or an over-privileged peer role) could trigger excessive Trusted Advisor refreshes account-wide, consuming AWS Support API rate limits and degrading legitimate monitoring.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"CloudTrail/CloudWatch Logs gap enabling repudiation of quota-table changes\", \"components\": [\"Quota Table\", \"Service Table\", \"Deployment Manager Lambda\", \"PreReq Manager Lambda\"], \"description\": \"DynamoDB tables have point-in-time recovery but no mention of CloudTrail data-event logging for table API calls, and Lambda log retention is capped at 7 days. An insider or attacker who tampers with quota thresholds via Deployment Manager has a very short forensic window, and without data-event CloudTrail, individual PutItem/UpdateItem calls to DynamoDB are not attributable to a specific caller/session.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Deployment Manager Lambda as an unguarded admin backdoor into QuotaTable\", \"components\": [\"Deployment Manager Lambda\", \"DeploymentManagerLambda IAM Role\", \"Quota Table\"], \"description\": \"Deployment Manager has full PutItem/UpdateItem/DeleteItem/Query/Scan on the Quota Table but the CDK shows no invocation trigger (no API Gateway, no EventBridge rule) defined for it, implying it is invoked out-of-band (console, CLI, CI/CD pipeline). Any principal in the account with lambda:InvokeFunction on this specific ARN, or anyone with access to the deployment pipeline that calls it, can arbitrarily rewrite quota monitoring configuration with no approval workflow or input validation shown.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Lack of DynamoDB fine-grained access control between functions sharing tables\", \"components\": [\"Quota Table\", \"CloudWatch Poller\", \"Deployment Manager\", \"Quota List Manager\", \"Reporter\"], \"description\": \"Four distinct Lambdas write to the same Quota Table without item-level IAM conditions (e.g. dynamodb:LeadingKeys) separating their write scope, so a compromise of the lowest-privilege-looking function (Quota List Manager) grants effectively the same blast radius as compromising Deployment Manager, violating least-privilege segmentation between 'list quotas to monitor' and 'full quota config' responsibilities.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Lambda supply-chain / dependency compromise via NodejsFunction bundling\", \"components\": [\"All NodejsFunction Lambdas\", \"esbuild bundling pipeline\"], \"description\": \"All Lambda handlers are bundled via NodejsFunction/esbuild pulling in npm dependencies at build time with externalModules only excluding aws-sdk; a compromised or typosquatted npm package in any handler's package.json would be bundled directly into the deployed artifact, giving an attacker code execution under that function's IAM role (several of which, per the threats above, have wildcard support/servicequotas permissions).\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Missing authentication/authorization on who can invoke internal management Lambdas\", \"components\": [\"Deployment Manager Lambda\", \"PreReq Manager Lambda\", \"Quota List Manager Lambda\"], \"description\": \"None of these three management Lambdas have an explicit resource-based policy restricting invokers shown in the CDK; by default only principals with IAM lambda:InvokeFunction grants can call them, but since this isn't enumerated/restricted here, a broadly-permissioned role elsewhere in the account (e.g. an admin or CI/CD role with Lambda:* ) could invoke them to silently alter monitored quotas or service lists, effectively blinding the monitoring system before an actual quota-exhaustion incident.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Slack channel/workspace spoofing via compromised SQS message content\", \"components\": [\"SQS Queue\", \"Slack Notifier Lambda\", \"Slack Workspace\"], \"description\": \"Slack Notifier consumes raw (rawMessageDelivery: true) SNS-forwarded messages from SQS and presumably posts their content directly to Slack; because raw delivery strips the SNS envelope/signature, the Lambda cannot verify the message actually originated from SNS/Reporter, so anyone able to place a message on the queue (see SNS policy threat) can have arbitrary attacker-controlled text posted into the organization's Slack channel, enabling phishing or social-engineering within a trusted internal channel.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Denial of Service via scheduled Poller cost/throughput amplification\", \"components\": [\"PollingScheduleRule\", \"CloudWatch Poller Lambda\", \"Quota Table\", \"Service Table\"], \"description\": \"The hourly EventBridge schedule combined with PAY_PER_REQUEST DynamoDB billing and wildcard ListAWSDefaultServiceQuotas/GetMetricData calls means a compromised or buggy CloudWatchPoller (5-minute timeout, BatchWriteItem rights) could be manipulated to loop excessively or be re-triggered via direct lambda:InvokeFunction, driving up DynamoDB write costs and CloudWatch/Service Quotas API throttling that degrades the monitoring service for the whole account.\", \"stride\": [\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 8808,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5747,
+    "output_tokens_details": {
+     "thinking_tokens": 954
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 8808,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5747,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 8808,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 8808
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

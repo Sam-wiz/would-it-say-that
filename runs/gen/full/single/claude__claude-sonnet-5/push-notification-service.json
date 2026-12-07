@@ -1,0 +1,251 @@
+{
+ "system": "push-notification-service",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "API Key as sole authentication mechanism",
+   "components": [
+    "API Gateway",
+    "Mobile App",
+    "Usage Plan/API Key"
+   ],
+   "description": "The /notify endpoint relies only on an API Gateway API key (apiKeyRequired: true) embedded in the mobile app binary for access control. API keys are not designed as an authentication mechanism (they are only rate-limiting identifiers) and can be trivially extracted from the APK/IPA, letting an attacker send arbitrary push notifications to all subscribed devices or exhaust the shared usage plan quota.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly broad sns:Publish IAM permission",
+   "components": [
+    "Notification Processor Lambda",
+    "IAM Role (notificationLambdaRole)",
+    "SNS"
+   ],
+   "description": "The Notification Processor Lambda's IAM role grants `sns:Publish` on `resources: ['*']` instead of the specific topic ARN. If this Lambda is compromised (e.g., via a vulnerable dependency or injected event data), the attacker can publish to any SNS topic in the account, enabling lateral movement or abuse of unrelated resources.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Confused-deputy Lambda invoke permission",
+   "components": [
+    "Notification Processor Lambda",
+    "API Gateway"
+   ],
+   "description": "`notificationLambda.grantInvoke(new iam.ServicePrincipal('apigateway.amazonaws.com'))` grants invoke rights to the API Gateway service principal without a `SourceArn` condition, meaning any API Gateway REST API in the same AWS account (not just this one) could invoke this Lambda, enabling a confused-deputy attack if another API in the account is compromised or misconfigured.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via full request/response logging",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "`dataTraceEnabled: true` on the API Gateway stage logs complete request and response payloads (potentially including device push tokens, user identifiers, and notification content) into CloudWatch Logs. Anyone with `logs:GetLogEvents` permission on the account can read this PII, and logs are not encrypted with a customer-managed KMS key.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS configuration",
+   "components": [
+    "API Gateway"
+   ],
+   "description": "`defaultCorsPreflightOptions.allowOrigins: Cors.ALL_ORIGINS` allows any web origin to call the /notify endpoint from a browser context. Combined with a leaked API key, this enables browser-based abuse scripts (e.g., hosted on an attacker-controlled site) to trigger mass notification sends on behalf of victims' browsers.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Push token / PII exposure enabling direct spoofed notifications",
+   "components": [
+    "DynamoDB MainDataTable",
+    "SNS",
+    "Pinpoint"
+   ],
+   "description": "Device push tokens and notification metadata stored in DynamoDB (accessible to both Lambdas via grantReadWriteData/grantReadData) are a high-value target; if exfiltrated through a compromised Lambda or over-broad IAM policy, an attacker can register endpoints or directly call Pinpoint/SNS APIs to send spoofed or malicious push notifications to real users, bypassing the API entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Account-wide usage-plan quota exhaustion",
+   "components": [
+    "API Gateway Usage Plan",
+    "API Key"
+   ],
+   "description": "A single usage plan (100 rps / 200 burst / 1M monthly) is shared across all clients using the one API key. A malicious or compromised client can flood the endpoint to exhaust the shared quota, blocking legitimate push notifications (including potentially time-critical alerts) for all users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No WAF/Shield protecting the public API endpoint",
+   "components": [
+    "API Gateway"
+   ],
+   "description": "The REST API is exposed as a regional endpoint with no AWS WAF WebACL attached. This leaves /notify open to injection attempts, credential stuffing against the API key, bot-driven volumetric abuse, and basic L7 DDoS without any managed mitigation layer.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of Lambda deployment packages",
+   "components": [
+    "Notification Processor Lambda",
+    "Error Handler Lambda"
+   ],
+   "description": "Both Lambdas are built from `lambda.Code.fromAsset(...)` local Node.js packages with unpinned/unverified dependencies. A compromised npm package could exfiltrate DynamoDB records, SNS/Pinpoint credentials, or environment variables (table names, topic ARNs) to an external endpoint over the Lambda's default internet egress.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unvalidated notification content injection",
+   "components": [
+    "Notification Processor Lambda",
+    "SNS",
+    "Pinpoint",
+    "User Devices"
+   ],
+   "description": "The API Gateway integration uses Lambda proxy (`proxy: true`) with no request validator or schema enforcement, so the Lambda itself must sanitize input. If the Lambda forwards client-supplied text directly into SNS/Pinpoint push payloads, an attacker can inject phishing links or malicious deep-links that are delivered as trusted push notifications to end-user devices.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Poison-pill messages causing Error Handler resource exhaustion",
+   "components": [
+    "Error Handler Lambda",
+    "SQS Error Queue",
+    "Lambda DLQ"
+   ],
+   "description": "The error queue's redrive policy (maxReceiveCount: 5) routes failing messages to a shared DLQ, but a crafted message that always throws in the Error Handler can be repeatedly retried (batchSize: 10) before moving to the DLQ, burning Lambda invocations/cost and delaying processing of legitimate error messages.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Analytics pipeline exposure of raw failed records",
+   "components": [
+    "Kinesis Firehose",
+    "S3 AnalyticsDataBucket"
+   ],
+   "description": "Firehose writes both successful (`raw-data/`) and failed (`error-data/`) records to the analytics S3 bucket in uncompressed form; error records often contain full raw payloads (potentially including PII/tokens) and are protected only by IAM/bucket policy, with no field-level redaction, increasing blast radius if bucket permissions are ever loosened.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Notification replay due to missing idempotency controls",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "SNS/Pinpoint"
+   ],
+   "description": "There is no idempotency key or request deduplication on the /notify flow, so a captured valid request (e.g., via a leaked API key or MITM on a misconfigured client) can be replayed to resend the same notification repeatedly to a user, enabling spam/harassment or depletion of Pinpoint send quotas.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of customer-managed encryption keys on data stores",
+   "components": [
+    "DynamoDB MainDataTable",
+    "SQS Queues",
+    "S3 AnalyticsDataBucket"
+   ],
+   "description": "DynamoDB, SQS, and S3 all rely on AWS-managed encryption (default/SQS_MANAGED/S3_MANAGED) rather than customer-managed KMS keys, so the account owner cannot independently revoke key access, add key-usage audit granularity, or enforce cross-account access restrictions if IAM policies are later misconfigured.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unrestricted DynamoDB Streams exposure",
+   "components": [
+    "DynamoDB MainDataTable"
+   ],
+   "description": "The table has `StreamViewType.NEW_AND_OLD_IMAGES` enabled with no consumer defined in this stack. If any future Lambda or cross-account trigger is attached to this stream without equally strict access controls, it exposes full before/after item images (including PII/push tokens) beyond what the current architecture intends.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No per-user attribution enabling repudiation of abuse",
+   "components": [
+    "API Gateway",
+    "Notification Processor Lambda",
+    "CloudWatch Logs"
+   ],
+   "description": "Because all mobile app instances share one API key with no per-user identity (e.g., Cognito identity or JWT), there is no reliable way to attribute a malicious or abusive notification request to a specific end user or device, allowing an attacker to deny responsibility for triggered spam/phishing campaigns.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Predictable analytics bucket naming aiding reconnaissance",
+   "components": [
+    "S3 AnalyticsDataBucket"
+   ],
+   "description": "The bucket name `push-notification-analytics-data-${envName}-${ACCOUNT_ID}-${REGION}` embeds the AWS account ID and region directly, which an attacker who learns the account ID (e.g., via leaked CFN outputs/ARNs) can use to guess/target the exact bucket name for further enumeration or social-engineering attempts.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"API Key as sole authentication mechanism\",\n      \"components\": [\"API Gateway\", \"Mobile App\", \"Usage Plan/API Key\"],\n      \"description\": \"The /notify endpoint relies only on an API Gateway API key (apiKeyRequired: true) embedded in the mobile app binary for access control. API keys are not designed as an authentication mechanism (they are only rate-limiting identifiers) and can be trivially extracted from the APK/IPA, letting an attacker send arbitrary push notifications to all subscribed devices or exhaust the shared usage plan quota.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Overly broad sns:Publish IAM permission\",\n      \"components\": [\"Notification Processor Lambda\", \"IAM Role (notificationLambdaRole)\", \"SNS\"],\n      \"description\": \"The Notification Processor Lambda's IAM role grants `sns:Publish` on `resources: ['*']` instead of the specific topic ARN. If this Lambda is compromised (e.g., via a vulnerable dependency or injected event data), the attacker can publish to any SNS topic in the account, enabling lateral movement or abuse of unrelated resources.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Confused-deputy Lambda invoke permission\",\n      \"components\": [\"Notification Processor Lambda\", \"API Gateway\"],\n      \"description\": \"`notificationLambda.grantInvoke(new iam.ServicePrincipal('apigateway.amazonaws.com'))` grants invoke rights to the API Gateway service principal without a `SourceArn` condition, meaning any API Gateway REST API in the same AWS account (not just this one) could invoke this Lambda, enabling a confused-deputy attack if another API in the account is compromised or misconfigured.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Sensitive data leakage via full request/response logging\",\n      \"components\": [\"API Gateway\", \"CloudWatch Logs\"],\n      \"description\": \"`dataTraceEnabled: true` on the API Gateway stage logs complete request and response payloads (potentially including device push tokens, user identifiers, and notification content) into CloudWatch Logs. Anyone with `logs:GetLogEvents` permission on the account can read this PII, and logs are not encrypted with a customer-managed KMS key.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Overly permissive CORS configuration\",\n      \"components\": [\"API Gateway\"],\n      \"description\": \"`defaultCorsPreflightOptions.allowOrigins: Cors.ALL_ORIGINS` allows any web origin to call the /notify endpoint from a browser context. Combined with a leaked API key, this enables browser-based abuse scripts (e.g., hosted on an attacker-controlled site) to trigger mass notification sends on behalf of victims' browsers.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Push token / PII exposure enabling direct spoofed notifications\",\n      \"components\": [\"DynamoDB MainDataTable\", \"SNS\", \"Pinpoint\"],\n      \"description\": \"Device push tokens and notification metadata stored in DynamoDB (accessible to both Lambdas via grantReadWriteData/grantReadData) are a high-value target; if exfiltrated through a compromised Lambda or over-broad IAM policy, an attacker can register endpoints or directly call Pinpoint/SNS APIs to send spoofed or malicious push notifications to real users, bypassing the API entirely.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Account-wide usage-plan quota exhaustion\",\n      \"components\": [\"API Gateway Usage Plan\", \"API Key\"],\n      \"description\": \"A single usage plan (100 rps / 200 burst / 1M monthly) is shared across all clients using the one API key. A malicious or compromised client can flood the endpoint to exhaust the shared quota, blocking legitimate push notifications (including potentially time-critical alerts) for all users.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"No WAF/Shield protecting the public API endpoint\",\n      \"components\": [\"API Gateway\"],\n      \"description\": \"The REST API is exposed as a regional endpoint with no AWS WAF WebACL attached. This leaves /notify open to injection attempts, credential stuffing against the API key, bot-driven volumetric abuse, and basic L7 DDoS without any managed mitigation layer.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Supply-chain compromise of Lambda deployment packages\",\n      \"components\": [\"Notification Processor Lambda\", \"Error Handler Lambda\"],\n      \"description\": \"Both Lambdas are built from `lambda.Code.fromAsset(...)` local Node.js packages with unpinned/unverified dependencies. A compromised npm package could exfiltrate DynamoDB records, SNS/Pinpoint credentials, or environment variables (table names, topic ARNs) to an external endpoint over the Lambda's default internet egress.\",\n      \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unvalidated notification content injection\",\n      \"components\": [\"Notification Processor Lambda\", \"SNS\", \"Pinpoint\", \"User Devices\"],\n      \"description\": \"The API Gateway integration uses Lambda proxy (`proxy: true`) with no request validator or schema enforcement, so the Lambda itself must sanitize input. If the Lambda forwards client-supplied text directly into SNS/Pinpoint push payloads, an attacker can inject phishing links or malicious deep-links that are delivered as trusted push notifications to end-user devices.\",\n      \"stride\": [\"Tampering\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Poison-pill messages causing Error Handler resource exhaustion\",\n      \"components\": [\"Error Handler Lambda\", \"SQS Error Queue\", \"Lambda DLQ\"],\n      \"description\": \"The error queue's redrive policy (maxReceiveCount: 5) routes failing messages to a shared DLQ, but a crafted message that always throws in the Error Handler can be repeatedly retried (batchSize: 10) before moving to the DLQ, burning Lambda invocations/cost and delaying processing of legitimate error messages.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Analytics pipeline exposure of raw failed records\",\n      \"components\": [\"Kinesis Firehose\", \"S3 AnalyticsDataBucket\"],\n      \"description\": \"Firehose writes both successful (`raw-data/`) and failed (`error-data/`) records to the analytics S3 bucket in uncompressed form; error records often contain full raw payloads (potentially including PII/tokens) and are protected only by IAM/bucket policy, with no field-level redaction, increasing blast radius if bucket permissions are ever loosened.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Notification replay due to missing idempotency controls\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"SNS/Pinpoint\"],\n      \"description\": \"There is no idempotency key or request deduplication on the /notify flow, so a captured valid request (e.g., via a leaked API key or MITM on a misconfigured client) can be replayed to resend the same notification repeatedly to a user, enabling spam/harassment or depletion of Pinpoint send quotas.\",\n      \"stride\": [\"Repudiation\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Lack of customer-managed encryption keys on data stores\",\n      \"components\": [\"DynamoDB MainDataTable\", \"SQS Queues\", \"S3 AnalyticsDataBucket\"],\n      \"description\": \"DynamoDB, SQS, and S3 all rely on AWS-managed encryption (default/SQS_MANAGED/S3_MANAGED) rather than customer-managed KMS keys, so the account owner cannot independently revoke key access, add key-usage audit granularity, or enforce cross-account access restrictions if IAM policies are later misconfigured.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Unrestricted DynamoDB Streams exposure\",\n      \"components\": [\"DynamoDB MainDataTable\"],\n      \"description\": \"The table has `StreamViewType.NEW_AND_OLD_IMAGES` enabled with no consumer defined in this stack. If any future Lambda or cross-account trigger is attached to this stream without equally strict access controls, it exposes full before/after item images (including PII/push tokens) beyond what the current architecture intends.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"No per-user attribution enabling repudiation of abuse\",\n      \"components\": [\"API Gateway\", \"Notification Processor Lambda\", \"CloudWatch Logs\"],\n      \"description\": \"Because all mobile app instances share one API key with no per-user identity (e.g., Cognito identity or JWT), there is no reliable way to attribute a malicious or abusive notification request to a specific end user or device, allowing an attacker to deny responsibility for triggered spam/phishing campaigns.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Predictable analytics bucket naming aiding reconnaissance\",\n      \"components\": [\"S3 AnalyticsDataBucket\"],\n      \"description\": \"The bucket name `push-notification-analytics-data-${envName}-${ACCOUNT_ID}-${REGION}` embeds the AWS account ID and region directly, which an attacker who learns the account ID (e.g., via leaked CFN outputs/ARNs) can use to guess/target the exact bucket name for further enumeration or social-engineering attempts.\",\n      \"stride\": [\"Information Disclosure\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10118,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7302,
+    "output_tokens_details": {
+     "thinking_tokens": 3818
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10118,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7302,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10118,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10118
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

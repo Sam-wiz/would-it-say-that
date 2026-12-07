@@ -1,0 +1,316 @@
+{
+ "system": "weather-forecasting-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated Lambda Function URL accepts arbitrary ingestion data",
+   "components": [
+    "firehoseToSqsLambda Function URL",
+    "Kinesis Firehose",
+    "RawDataQueue (SQS)"
+   ],
+   "description": "firehoseToSqsLambda is exposed via a Function URL with AuthType.NONE, intended only for Firehose to call, but any internet host can invoke it directly. An attacker can flood RawDataQueue/rawDataBucket with forged 'weather data', poisoning everything downstream (data processor, analytics, forecast generator) and bypassing WAF, CloudFront, and API Gateway entirely.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Internet-facing ALB on plaintext HTTP bypasses all front-door controls",
+   "components": [
+    "WeatherAppLB (ALB)",
+    "albTargetLambda",
+    "WAF",
+    "CloudFront"
+   ],
+   "description": "The ALB is internetFacing:true with an open HTTP:80 listener and its own public DNS name, fronting albTargetLambda. Since WAF is only attached to the CloudFront distribution (scope CLOUDFRONT), anyone who discovers the ALB DNS name can call it directly over unencrypted HTTP, completely bypassing CloudFront, WAF rate-limiting/managed rules, and API Gateway auth.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "API Gateway regional endpoint reachable directly, bypassing WAF",
+   "components": [
+    "API Gateway (WeatherApi)",
+    "CloudFront",
+    "WAF WebACL"
+   ],
+   "description": "WebACL is scoped to CLOUDFRONT only, but the RestApi uses a REGIONAL endpoint with its own public execute-api URL. An attacker can call /ingest and /forecasts directly against the API Gateway URL, skipping CloudFront and the WAF's managed rule set and 500-req/5min rate limit, enabling injection and volumetric abuse.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated data ingestion endpoint enables data poisoning",
+   "components": [
+    "API Gateway /ingest",
+    "apiIngestionLambda",
+    "Kinesis Firehose",
+    "data_processing Lambda",
+    "forecast_generator Lambda"
+   ],
+   "description": "The POST /ingest method has no authorizer or API key requirement, so anyone can submit arbitrary payloads that flow into Firehose, S3 raw storage, the data processor, and ultimately the forecast generator and Timestream DB. This lets an attacker inject falsified weather readings to corrupt published forecasts or trigger processing errors.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unauthenticated forecast-read endpoint allows scraping and amplification DoS",
+   "components": [
+    "API Gateway /forecasts",
+    "apiGetForecastLambda",
+    "ElastiCache (Forecast Cache)",
+    "Timestream (WeatherData table)"
+   ],
+   "description": "GET /forecasts has no auth, API key, or usage plan, allowing unlimited anonymous calls that hit ElastiCache and, on cache misses, Timestream directly. An attacker can mass-scrape proprietary forecast/historical data or drive high query volume against Timestream/ElastiCache to run up cost and degrade availability (denial of wallet/service).",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS on both API methods",
+   "components": [
+    "API Gateway WeatherApi",
+    "apiIngestionLambda",
+    "apiGetForecastLambda"
+   ],
+   "description": "defaultCorsPreflightOptions allows Cors.ALL_ORIGINS with all methods/headers on both /ingest and /forecasts. Combined with the lack of auth, any malicious website can script browser-based mass calls to inject data or exfiltrate forecast responses using victims' browsers/IPs as a relay (CSRF-style abuse).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared S3 bucket enables tampering with Kinesis Data Analytics (Flink) application code",
+   "components": [
+    "accessLogsBucket (S3)",
+    "Kinesis Data Analytics (RealTimeAnalyticsApp)",
+    "firehoseDeliveryRole",
+    "kdaAppRole"
+   ],
+   "description": "accessLogsBucket simultaneously stores ALB/CloudFront/S3 access logs, Firehose failed-record backups, and the KDA Flink application's source code (kda-code/flink-app.sql). Any principal with write access to that bucket (e.g. firehoseDeliveryRole, which has broad PutObject rights) can overwrite the Flink code object, causing KDA to execute attacker-controlled logic under kdaAppRole, which can invoke forecastGeneratorLambda.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis cluster has no authentication or transit encryption",
+   "components": [
+    "ForecastCacheCluster (ElastiCache Redis)",
+    "forecast_generator Lambda",
+    "apiGetForecastLambda"
+   ],
+   "description": "The CfnCacheCluster is created without AuthToken or TransitEncryptionEnabled, relying solely on the security group for access control. Any compromised workload that gains network reachability inside the VPC (e.g. via the ALB/VpcLink pivot) can connect to Redis with no credentials and read or poison cached forecast data served to end users.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ALB uses the VPC default security group instead of a scoped one",
+   "components": [
+    "WeatherAppLB (ALB)",
+    "vpc.vpcDefaultSecurityGroup",
+    "ElastiCacheSG",
+    "lambdaVpcSG"
+   ],
+   "description": "The ALB is attached to the VPC's default security group (imported via fromSecurityGroupId) rather than a purpose-built restrictive SG. Default SGs are often broadly permissive and shared by other unintended resources, increasing the chance of unintended ingress/egress paths that let a compromised ALB target reach other VPC resources like ElastiCache or Lambda ENIs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated/plaintext API Gateway-to-ALB VPC Link pivot",
+   "components": [
+    "API Gateway /internal",
+    "ApiToAlbVpcLink",
+    "WeatherAppLB",
+    "albTargetLambda"
+   ],
+   "description": "The HttpIntegration to the ALB uses 'http://<alb-dns>' with no TLS and no authorizer on the /internal resource, and the VpcLink routes traffic from the API Gateway network directly into the VPC. An attacker reaching /internal (directly or via the regional endpoint bypass) can probe or abuse backend ALB targets, effectively using API Gateway as an SSRF-like gateway into the VPC.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Firehose HTTP endpoint destination uses a dummy static access key",
+   "components": [
+    "KinesisFirehose (CfnDeliveryStream)",
+    "firehoseToSqsLambda Function URL",
+    "firehoseDeliveryRole"
+   ],
+   "description": "The httpEndpointDestinationConfiguration sets accessKey: 'dummy', meaning Firehose performs no real authentication against its own HTTP endpoint and, combined with the Lambda Function URL's AuthType.NONE, there is no cryptographic assurance that requests received by the Lambda actually originated from the configured Firehose stream versus a forged external caller.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Full request/response payload logging via API Gateway data trace",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled: true on the API stage logs complete request and response bodies (including any future auth tokens, API keys, or PII submitted to /ingest or returned by /forecasts) into CloudWatch Logs. Any principal with logs:GetLogEvents/read access to that log group (broader than the app itself) can harvest sensitive data from these traces.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No integrity verification of upstream weather provider data",
+   "components": [
+    "Weather Data Providers (external ECS source)",
+    "WAF",
+    "API Gateway /ingest"
+   ],
+   "description": "Data from third-party 'Weather Data Providers' is only passed through WAF managed rules and rate limiting with no signing, mutual TLS, or payload schema/sanity validation. A compromised or malicious upstream provider (or anyone who can send data to /ingest) can inject plausible-looking but false meteorological data that silently corrupts forecasts served to the public.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad IAM roles increase blast radius of any Lambda compromise",
+   "components": [
+    "dataProcessingLambdaRole",
+    "forecastGeneratorLambdaRole",
+    "sqsToS3LambdaRole",
+    "AWSLambdaVPCAccessExecutionRole (managed policy)"
+   ],
+   "description": "All VPC-connected Lambdas attach the broad AWS-managed AWSLambdaVPCAccessExecutionRole plus bucket/stream grants scoped at the resource level but with no least-privilege action scoping (e.g., full grantWrite/grantRead). If any single Lambda is compromised via a dependency or injected event (e.g. via the open ingestion path), the attacker inherits ENI creation rights and read/write on raw/processed S3 buckets and the Kinesis stream.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EventBridge custom bus lacks explicit resource policy restricting publishers",
+   "components": [
+    "WeatherEventBus (EventBridge)",
+    "data_processing/analytics/forecast_generator Lambdas"
+   ],
+   "description": "The custom EventBus is created without an explicit resource-based policy limiting PutEvents to specific accounts/principals. If cross-account or broader access is later granted (or defaults are misunderstood), an external actor could inject spoofed events that trigger forecastGeneratorLambda or other targets out-of-schedule, causing unexpected cost or state changes.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated ingestion enables SQS/DLQ flooding (denial of wallet)",
+   "components": [
+    "RawDataQueue (SQS FIFO)",
+    "RawDataQueueDLQ",
+    "sqsToS3Lambda"
+   ],
+   "description": "Because the Function URL and /ingest API have no auth, an attacker can send high volumes of messages into the FIFO RawDataQueue. This drives up SQS, Lambda invocation (sqsToS3Lambda), and S3 PUT costs, fills the DLQ with poison messages, and delays legitimate weather data processing.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 event-notification prefix mismatch may bypass or disable the processing pipeline",
+   "components": [
+    "rawDataBucket",
+    "sqsToS3Lambda",
+    "dataProcessingLambda"
+   ],
+   "description": "rawDataBucket's OBJECT_CREATED notification triggers dataProcessingLambda only for the 'processed/' prefix, but sqsToS3Lambda's actual write path/prefix is unspecified/placeholder, per the code's own comments acknowledging this mismatch. An attacker who can write objects under a non-matching prefix (or exploit this ambiguity) can either silently bypass the processing/validation stage or cause legitimate data to never reach the forecast generator (integrity/availability failure).",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Rate limiting exists only at the CloudFront/WAF edge, not at other ingress points",
+   "components": [
+    "WAF WebACL (RateLimitRule)",
+    "API Gateway",
+    "ALB",
+    "Lambda Function URL"
+   ],
+   "description": "The only rate-based protection (500 requests/5 min per IP) is attached to the CloudFront-scoped WebACL. Because API Gateway, the ALB, and the Lambda Function URL are all independently reachable (see related bypass threats), none of the actual compute/data endpoints are rate-limited, making volumetric and credential-stuffing-style attacks trivial.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated access to historical and real-time forecast data",
+   "components": [
+    "Timestream WeatherData table",
+    "ElastiCache Forecast Cache",
+    "apiGetForecastLambda"
+   ],
+   "description": "apiGetForecastLambdaRole has timestream:Select broadly scoped to the table/database ARNs, exposed through an unauthenticated /forecasts route. This allows unrestricted bulk extraction of the organization's proprietary historical weather/forecast dataset, which may have commercial value or reveal business logic (e.g. which locations/customers are tracked).",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single shared logging bucket increases cross-component reconnaissance risk",
+   "components": [
+    "accessLogsBucket (S3)",
+    "CloudFront logs",
+    "ALB access logs",
+    "S3 server access logs"
+   ],
+   "description": "accessLogsBucket aggregates CloudFront access logs, ALB access logs, and S3 server-access logs for both data buckets in one place, with autoDeleteObjects enabled outside prod. Compromise of any role with read access to this single bucket (or a misconfigured bucket policy) discloses traffic patterns, client IPs, and request metadata across the entire stack at once, aiding further targeted attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Unauthenticated Lambda Function URL accepts arbitrary ingestion data\",\"components\":[\"firehoseToSqsLambda Function URL\",\"Kinesis Firehose\",\"RawDataQueue (SQS)\"],\"description\":\"firehoseToSqsLambda is exposed via a Function URL with AuthType.NONE, intended only for Firehose to call, but any internet host can invoke it directly. An attacker can flood RawDataQueue/rawDataBucket with forged 'weather data', poisoning everything downstream (data processor, analytics, forecast generator) and bypassing WAF, CloudFront, and API Gateway entirely.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Denial of Service\",\"Elevation of Privilege\"]},{\"name\":\"Internet-facing ALB on plaintext HTTP bypasses all front-door controls\",\"components\":[\"WeatherAppLB (ALB)\",\"albTargetLambda\",\"WAF\",\"CloudFront\"],\"description\":\"The ALB is internetFacing:true with an open HTTP:80 listener and its own public DNS name, fronting albTargetLambda. Since WAF is only attached to the CloudFront distribution (scope CLOUDFRONT), anyone who discovers the ALB DNS name can call it directly over unencrypted HTTP, completely bypassing CloudFront, WAF rate-limiting/managed rules, and API Gateway auth.\",\"stride\":[\"Spoofing\",\"Information Disclosure\",\"Denial of Service\"]},{\"name\":\"API Gateway regional endpoint reachable directly, bypassing WAF\",\"components\":[\"API Gateway (WeatherApi)\",\"CloudFront\",\"WAF WebACL\"],\"description\":\"WebACL is scoped to CLOUDFRONT only, but the RestApi uses a REGIONAL endpoint with its own public execute-api URL. An attacker can call /ingest and /forecasts directly against the API Gateway URL, skipping CloudFront and the WAF's managed rule set and 500-req/5min rate limit, enabling injection and volumetric abuse.\",\"stride\":[\"Spoofing\",\"Denial of Service\"]},{\"name\":\"Unauthenticated data ingestion endpoint enables data poisoning\",\"components\":[\"API Gateway /ingest\",\"apiIngestionLambda\",\"Kinesis Firehose\",\"data_processing Lambda\",\"forecast_generator Lambda\"],\"description\":\"The POST /ingest method has no authorizer or API key requirement, so anyone can submit arbitrary payloads that flow into Firehose, S3 raw storage, the data processor, and ultimately the forecast generator and Timestream DB. This lets an attacker inject falsified weather readings to corrupt published forecasts or trigger processing errors.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Unauthenticated forecast-read endpoint allows scraping and amplification DoS\",\"components\":[\"API Gateway /forecasts\",\"apiGetForecastLambda\",\"ElastiCache (Forecast Cache)\",\"Timestream (WeatherData table)\"],\"description\":\"GET /forecasts has no auth, API key, or usage plan, allowing unlimited anonymous calls that hit ElastiCache and, on cache misses, Timestream directly. An attacker can mass-scrape proprietary forecast/historical data or drive high query volume against Timestream/ElastiCache to run up cost and degrade availability (denial of wallet/service).\",\"stride\":[\"Information Disclosure\",\"Denial of Service\"]},{\"name\":\"Overly permissive CORS on both API methods\",\"components\":[\"API Gateway WeatherApi\",\"apiIngestionLambda\",\"apiGetForecastLambda\"],\"description\":\"defaultCorsPreflightOptions allows Cors.ALL_ORIGINS with all methods/headers on both /ingest and /forecasts. Combined with the lack of auth, any malicious website can script browser-based mass calls to inject data or exfiltrate forecast responses using victims' browsers/IPs as a relay (CSRF-style abuse).\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"Shared S3 bucket enables tampering with Kinesis Data Analytics (Flink) application code\",\"components\":[\"accessLogsBucket (S3)\",\"Kinesis Data Analytics (RealTimeAnalyticsApp)\",\"firehoseDeliveryRole\",\"kdaAppRole\"],\"description\":\"accessLogsBucket simultaneously stores ALB/CloudFront/S3 access logs, Firehose failed-record backups, and the KDA Flink application's source code (kda-code/flink-app.sql). Any principal with write access to that bucket (e.g. firehoseDeliveryRole, which has broad PutObject rights) can overwrite the Flink code object, causing KDA to execute attacker-controlled logic under kdaAppRole, which can invoke forecastGeneratorLambda.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"ElastiCache Redis cluster has no authentication or transit encryption\",\"components\":[\"ForecastCacheCluster (ElastiCache Redis)\",\"forecast_generator Lambda\",\"apiGetForecastLambda\"],\"description\":\"The CfnCacheCluster is created without AuthToken or TransitEncryptionEnabled, relying solely on the security group for access control. Any compromised workload that gains network reachability inside the VPC (e.g. via the ALB/VpcLink pivot) can connect to Redis with no credentials and read or poison cached forecast data served to end users.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"ALB uses the VPC default security group instead of a scoped one\",\"components\":[\"WeatherAppLB (ALB)\",\"vpc.vpcDefaultSecurityGroup\",\"ElastiCacheSG\",\"lambdaVpcSG\"],\"description\":\"The ALB is attached to the VPC's default security group (imported via fromSecurityGroupId) rather than a purpose-built restrictive SG. Default SGs are often broadly permissive and shared by other unintended resources, increasing the chance of unintended ingress/egress paths that let a compromised ALB target reach other VPC resources like ElastiCache or Lambda ENIs.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Unauthenticated/plaintext API Gateway-to-ALB VPC Link pivot\",\"components\":[\"API Gateway /internal\",\"ApiToAlbVpcLink\",\"WeatherAppLB\",\"albTargetLambda\"],\"description\":\"The HttpIntegration to the ALB uses 'http://<alb-dns>' with no TLS and no authorizer on the /internal resource, and the VpcLink routes traffic from the API Gateway network directly into the VPC. An attacker reaching /internal (directly or via the regional endpoint bypass) can probe or abuse backend ALB targets, effectively using API Gateway as an SSRF-like gateway into the VPC.\",\"stride\":[\"Spoofing\",\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Firehose HTTP endpoint destination uses a dummy static access key\",\"components\":[\"KinesisFirehose (CfnDeliveryStream)\",\"firehoseToSqsLambda Function URL\",\"firehoseDeliveryRole\"],\"description\":\"The httpEndpointDestinationConfiguration sets accessKey: 'dummy', meaning Firehose performs no real authentication against its own HTTP endpoint and, combined with the Lambda Function URL's AuthType.NONE, there is no cryptographic assurance that requests received by the Lambda actually originated from the configured Firehose stream versus a forged external caller.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Full request/response payload logging via API Gateway data trace\",\"components\":[\"API Gateway deployOptions (dataTraceEnabled)\",\"CloudWatch Logs\"],\"description\":\"dataTraceEnabled: true on the API stage logs complete request and response bodies (including any future auth tokens, API keys, or PII submitted to /ingest or returned by /forecasts) into CloudWatch Logs. Any principal with logs:GetLogEvents/read access to that log group (broader than the app itself) can harvest sensitive data from these traces.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"No integrity verification of upstream weather provider data\",\"components\":[\"Weather Data Providers (external ECS source)\",\"WAF\",\"API Gateway /ingest\"],\"description\":\"Data from third-party 'Weather Data Providers' is only passed through WAF managed rules and rate limiting with no signing, mutual TLS, or payload schema/sanity validation. A compromised or malicious upstream provider (or anyone who can send data to /ingest) can inject plausible-looking but false meteorological data that silently corrupts forecasts served to the public.\",\"stride\":[\"Tampering\",\"Spoofing\"]},{\"name\":\"Overly broad IAM roles increase blast radius of any Lambda compromise\",\"components\":[\"dataProcessingLambdaRole\",\"forecastGeneratorLambdaRole\",\"sqsToS3LambdaRole\",\"AWSLambdaVPCAccessExecutionRole (managed policy)\"],\"description\":\"All VPC-connected Lambdas attach the broad AWS-managed AWSLambdaVPCAccessExecutionRole plus bucket/stream grants scoped at the resource level but with no least-privilege action scoping (e.g., full grantWrite/grantRead). If any single Lambda is compromised via a dependency or injected event (e.g. via the open ingestion path), the attacker inherits ENI creation rights and read/write on raw/processed S3 buckets and the Kinesis stream.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"EventBridge custom bus lacks explicit resource policy restricting publishers\",\"components\":[\"WeatherEventBus (EventBridge)\",\"data_processing/analytics/forecast_generator Lambdas\"],\"description\":\"The custom EventBus is created without an explicit resource-based policy limiting PutEvents to specific accounts/principals. If cross-account or broader access is later granted (or defaults are misunderstood), an external actor could inject spoofed events that trigger forecastGeneratorLambda or other targets out-of-schedule, causing unexpected cost or state changes.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Denial of Service\"]},{\"name\":\"Unauthenticated ingestion enables SQS/DLQ flooding (denial of wallet)\",\"components\":[\"RawDataQueue (SQS FIFO)\",\"RawDataQueueDLQ\",\"sqsToS3Lambda\"],\"description\":\"Because the Function URL and /ingest API have no auth, an attacker can send high volumes of messages into the FIFO RawDataQueue. This drives up SQS, Lambda invocation (sqsToS3Lambda), and S3 PUT costs, fills the DLQ with poison messages, and delays legitimate weather data processing.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"S3 event-notification prefix mismatch may bypass or disable the processing pipeline\",\"components\":[\"rawDataBucket\",\"sqsToS3Lambda\",\"dataProcessingLambda\"],\"description\":\"rawDataBucket's OBJECT_CREATED notification triggers dataProcessingLambda only for the 'processed/' prefix, but sqsToS3Lambda's actual write path/prefix is unspecified/placeholder, per the code's own comments acknowledging this mismatch. An attacker who can write objects under a non-matching prefix (or exploit this ambiguity) can either silently bypass the processing/validation stage or cause legitimate data to never reach the forecast generator (integrity/availability failure).\",\"stride\":[\"Tampering\",\"Denial of Service\"]},{\"name\":\"Rate limiting exists only at the CloudFront/WAF edge, not at other ingress points\",\"components\":[\"WAF WebACL (RateLimitRule)\",\"API Gateway\",\"ALB\",\"Lambda Function URL\"],\"description\":\"The only rate-based protection (500 requests/5 min per IP) is attached to the CloudFront-scoped WebACL. Because API Gateway, the ALB, and the Lambda Function URL are all independently reachable (see related bypass threats), none of the actual compute/data endpoints are rate-limited, making volumetric and credential-stuffing-style attacks trivial.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Unauthenticated access to historical and real-time forecast data\",\"components\":[\"Timestream WeatherData table\",\"ElastiCache Forecast Cache\",\"apiGetForecastLambda\"],\"description\":\"apiGetForecastLambdaRole has timestream:Select broadly scoped to the table/database ARNs, exposed through an unauthenticated /forecasts route. This allows unrestricted bulk extraction of the organization's proprietary historical weather/forecast dataset, which may have commercial value or reveal business logic (e.g. which locations/customers are tracked).\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Single shared logging bucket increases cross-component reconnaissance risk\",\"components\":[\"accessLogsBucket (S3)\",\"CloudFront logs\",\"ALB access logs\",\"S3 server access logs\"],\"description\":\"accessLogsBucket aggregates CloudFront access logs, ALB access logs, and S3 server-access logs for both data buckets in one place, with autoDeleteObjects enabled outside prod. Compromise of any role with read access to this single bucket (or a misconfigured bucket policy) discloses traffic patterns, client IPs, and request metadata across the entire stack at once, aiding further targeted attacks.\",\"stride\":[\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 17953,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8281,
+    "output_tokens_details": {
+     "thinking_tokens": 3690
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 17953,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8281,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 17953,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 17953
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,278 @@
+{
+ "system": "text-paste-service",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "WAF/CloudFront Bypass via Direct API Gateway Invoke URL",
+   "components": [
+    "API Gateway (TextPasteApi, REGIONAL)",
+    "CloudFront",
+    "WAF WebACL"
+   ],
+   "description": "The API Gateway is deployed as a REGIONAL endpoint with no resource policy restricting invocation to CloudFront (e.g., no shared secret header or VPC-origin check), so the default execute-api.amazonaws.com URL is publicly reachable. An attacker calling this URL directly bypasses the CloudFront distribution entirely, nullifying the WAF managed rules and rate-based rule that are only attached to the CloudFront WebACL.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unauthenticated Paste Retrieval / Enumeration (Broken Access Control)",
+   "components": [
+    "API Gateway GET /pastes/{pasteId}",
+    "Get Paste Lambda",
+    "DynamoDB MetadataTable",
+    "S3 ContentStoreBucket"
+   ],
+   "description": "The GET method on pasteResource has no Cognito authorizer, so anyone who knows or guesses a pasteId can read its content and metadata. If pasteIds are sequential, short, or otherwise predictable, an attacker can script enumeration to scrape all stored pastes, including ones users assumed private.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Broken Object-Level Authorization on Create/Delete",
+   "components": [
+    "Create Paste Lambda",
+    "Delete Paste Lambda",
+    "Cognito Authorizer",
+    "DynamoDB MetadataTable"
+   ],
+   "description": "Cognito authorization only proves the caller is *a* valid user, not the owner of a given pasteId; nothing in the CDK/IAM layer enforces per-item ownership checks on DELETE. Any authenticated user can therefore delete or overwrite another user's paste by supplying its pasteId (IDOR/BOLA).",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly Broad Lambda IAM Permissions Increase Blast Radius",
+   "components": [
+    "createLambdaFunction helper",
+    "Create/Get/Delete/Analytics Lambdas",
+    "DynamoDB MetadataTable",
+    "S3 ContentStoreBucket"
+   ],
+   "description": "Every Lambda is granted grantReadWriteData on the entire DynamoDB table and grantReadWrite on the entire S3 bucket, regardless of actual need (e.g., Get Paste can write/delete, Analytics can write arbitrary metadata). A single compromised function (via a vulnerable dependency or injection) can read, tamper with, or delete all pastes and metadata system-wide.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Permissive CORS Enables Cross-Origin Data Exfiltration",
+   "components": [
+    "API Gateway defaultCorsPreflightOptions",
+    "Cognito tokens",
+    "CloudFront"
+   ],
+   "description": "CORS is configured with Cors.ALL_ORIGINS and ALL_METHODS while also allowing the Authorization header, meaning any malicious website can script calls to the API from a victim's browser. Combined with client-side-stored Cognito JWTs, an XSS or social-engineering vector on any origin can silently create/read/delete pastes on the victim's behalf.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Edge Cache Poisoning / Cross-User Content Leakage",
+   "components": [
+    "CloudFront CACHING_OPTIMIZED policy",
+    "API Gateway GET /pastes/{pasteId}"
+   ],
+   "description": "CloudFront caches GET responses using the CACHING_OPTIMIZED policy, which does not vary cache keys by Authorization or user context. If paste visibility/permissions ever depend on identity, cached responses could be served cross-user from the edge, or an attacker could manipulate headers/query strings forwarded by the ALL_VIEWER_EXCEPT_HOST_HEADER origin request policy to poison the cache for other viewers.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive Data Exposure via API Gateway Full Request/Response Logging",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled: true)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled: true causes full request and response bodies \u2014 including paste content and Cognito Authorization headers/tokens \u2014 to be written to CloudWatch Logs. Anyone with CloudWatch read access (an over-privileged IAM principal, a misconfigured cross-account log sink, or a compromised ops account) can harvest live bearer tokens and private paste contents.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Deleted Pastes Remain Recoverable (Versioning + RETAIN Policy)",
+   "components": [
+    "S3 ContentStoreBucket (versioned)",
+    "DynamoDB MetadataTable (RemovalPolicy.RETAIN)",
+    "Delete Paste Lambda"
+   ],
+   "description": "The Delete Paste Lambda removes the current S3 object version and DynamoDB item, but bucket versioning plus a 365-day noncurrent-version expiration means prior content versions persist and are retrievable by anyone with s3:GetObjectVersion on the bucket. A user who 'deletes' sensitive content has a false sense of erasure, and an attacker with bucket-level access (e.g., via an over-permissioned Lambda from threat #4) can recover supposedly deleted pastes.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cognito Self-Signup Abuse for Mass Account Creation",
+   "components": [
+    "Cognito User Pool (selfSignUpEnabled: true)",
+    "Create Paste Lambda"
+   ],
+   "description": "Self-signup is enabled and AdvancedSecurityMode is gated behind a feature flag that may be OFF in some environments, removing compromised-credential and risk-based adaptive authentication checks. An attacker can script mass account creation (bypassing weak email verification or using disposable addresses) to flood the authenticated Create Paste endpoint for spam, storage abuse, or as a stepping stone to the BOLA attack above.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial-of-Wallet via Unauthenticated/Costly Endpoint Abuse",
+   "components": [
+    "WAF RateLimitRule (1000 req/5min/IP)",
+    "Get Paste Lambda",
+    "DynamoDB",
+    "S3",
+    "Kinesis Analytics Stream"
+   ],
+   "description": "The WAF rate limit (1000 requests per 5 minutes per IP) is coarse and the GET endpoint is unauthenticated and cache-bypassable for unique pasteIds, allowing distributed low-and-slow requests across many IPs. At scale this drives Lambda invocations, DynamoDB RCUs, S3 GETs, and Kinesis PutRecord costs upward, producing an economic denial-of-service without ever tripping WAF thresholds.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Kinesis Analytics Stream Poison-Pill / Injection",
+   "components": [
+    "Analytics Stream (Kinesis)",
+    "Analytics Lambda",
+    "KinesisEventSource trigger"
+   ],
+   "description": "Create Paste Lambda publishes analytics events to Kinesis with no schema validation visible, and the Analytics Lambda consumes with LATEST starting position and a batch size of 100. A malformed or adversarial record (if an attacker can reach PutRecord permissions via a compromised Lambda, or via unvalidated user-controlled fields embedded in the event) can repeatedly fail processing and block the shard iterator, stalling all downstream analytics/notifications.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unrestricted SNS/SQS Access and Lack of Encryption on Analytics Topic",
+   "components": [
+    "SNS AnalyticsTopic",
+    "SQS NotificationQueue"
+   ],
+   "description": "The SNS topic has no explicit topic policy restricting Publish/Subscribe to known principals, and unlike the KMS-encrypted SQS queue, the SNS topic uses default (no) encryption. An attacker who can subscribe an endpoint (e.g., via a misconfigured cross-account trust or leaked topic ARN) could receive analytics events containing paste metadata, or spoof/publish fraudulent analytics messages.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient WAF Rule Coverage Enables Injection and Scraping",
+   "components": [
+    "WAF WebACL (AWSManagedRulesCommonRuleSet only)",
+    "API Gateway",
+    "Lambda handlers"
+   ],
+   "description": "Only the Common Rule Set and a generic rate-based rule are attached; there is no SQLi-specific managed group, no bot-control, and no IP-reputation list. Combined with a 1000-req/5min allowance, this leaves room for credential stuffing against Cognito, NoSQL/command injection attempts against Lambda handlers, and systematic paste-ID scraping to slip past WAF detection.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lambda Environment Variables Leak Internal Resource Identifiers",
+   "components": [
+    "Create/Get/Delete/Analytics Lambda environment variables"
+   ],
+   "description": "Every Lambda's environment exposes the exact DynamoDB table name, S3 bucket name, Kinesis stream name, SQS queue URL, and SNS topic ARN in plaintext. If an attacker achieves even read-only code execution or log access on one function (e.g., via a dependency vulnerability), they immediately obtain full resource naming needed to pivot and attack other backend components directly via stolen/assumed credentials.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unvalidated Paste Size/Content Leading to Resource Exhaustion",
+   "components": [
+    "Create Paste Lambda",
+    "S3 ContentStoreBucket",
+    "API Gateway"
+   ],
+   "description": "No request size limits, content-type validation, or throttling per user are visible in the IaC/diagram for the create-paste flow. An authenticated (or, due to threat #9, trivially created) attacker can upload extremely large or numerous paste objects, driving up S3 storage costs, exhausting Lambda's 30s timeout/256MB memory, and degrading service for legitimate users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Supply Chain Risk in Lambda Deployment Package",
+   "components": [
+    "lambda.Code.fromAsset('lambda')",
+    "Create/Get/Delete/Analytics Lambdas"
+   ],
+   "description": "Lambda code is packaged from a local 'lambda' directory with no visible dependency pinning, SBOM, or code-signing (lambda.CodeSigningConfig) enforcement in the CDK stack. A compromised build pipeline or a malicious transitive npm dependency could inject code that runs with the Lambda's broad DynamoDB/S3/Kinesis/SNS/SQS permissions (see threat #4).",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient Audit Trail for Destructive Actions",
+   "components": [
+    "Delete Paste Lambda",
+    "DynamoDB MetadataTable",
+    "CloudWatch Monitoring"
+   ],
+   "description": "There is no CloudTrail data-events configuration or structured audit logging shown for who deleted which pasteId beyond generic CloudWatch metrics. A malicious insider or compromised account performing unauthorized deletions (enabled by threat #3) can deny having done so, and responders lack a reliable forensic trail to attribute the action to a specific identity.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "CloudFront Logging Bucket Misconfiguration Risk",
+   "components": [
+    "CloudFront LogBucket (RemovalPolicy.DESTROY, autoDeleteObjects: true)"
+   ],
+   "description": "The CloudFront access-log bucket is set to DESTROY with autoDeleteObjects, meaning a stack teardown or accidental redeploy permanently erases all edge access logs, including evidence needed to investigate the WAF-bypass or scraping attacks described above. This removes the forensic record precisely for the components most likely to be abused.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"WAF/CloudFront Bypass via Direct API Gateway Invoke URL\",\n      \"components\": [\"API Gateway (TextPasteApi, REGIONAL)\", \"CloudFront\", \"WAF WebACL\"],\n      \"description\": \"The API Gateway is deployed as a REGIONAL endpoint with no resource policy restricting invocation to CloudFront (e.g., no shared secret header or VPC-origin check), so the default execute-api.amazonaws.com URL is publicly reachable. An attacker calling this URL directly bypasses the CloudFront distribution entirely, nullifying the WAF managed rules and rate-based rule that are only attached to the CloudFront WebACL.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Unauthenticated Paste Retrieval / Enumeration (Broken Access Control)\",\n      \"components\": [\"API Gateway GET /pastes/{pasteId}\", \"Get Paste Lambda\", \"DynamoDB MetadataTable\", \"S3 ContentStoreBucket\"],\n      \"description\": \"The GET method on pasteResource has no Cognito authorizer, so anyone who knows or guesses a pasteId can read its content and metadata. If pasteIds are sequential, short, or otherwise predictable, an attacker can script enumeration to scrape all stored pastes, including ones users assumed private.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Broken Object-Level Authorization on Create/Delete\",\n      \"components\": [\"Create Paste Lambda\", \"Delete Paste Lambda\", \"Cognito Authorizer\", \"DynamoDB MetadataTable\"],\n      \"description\": \"Cognito authorization only proves the caller is *a* valid user, not the owner of a given pasteId; nothing in the CDK/IAM layer enforces per-item ownership checks on DELETE. Any authenticated user can therefore delete or overwrite another user's paste by supplying its pasteId (IDOR/BOLA).\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Overly Broad Lambda IAM Permissions Increase Blast Radius\",\n      \"components\": [\"createLambdaFunction helper\", \"Create/Get/Delete/Analytics Lambdas\", \"DynamoDB MetadataTable\", \"S3 ContentStoreBucket\"],\n      \"description\": \"Every Lambda is granted grantReadWriteData on the entire DynamoDB table and grantReadWrite on the entire S3 bucket, regardless of actual need (e.g., Get Paste can write/delete, Analytics can write arbitrary metadata). A single compromised function (via a vulnerable dependency or injection) can read, tamper with, or delete all pastes and metadata system-wide.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Permissive CORS Enables Cross-Origin Data Exfiltration\",\n      \"components\": [\"API Gateway defaultCorsPreflightOptions\", \"Cognito tokens\", \"CloudFront\"],\n      \"description\": \"CORS is configured with Cors.ALL_ORIGINS and ALL_METHODS while also allowing the Authorization header, meaning any malicious website can script calls to the API from a victim's browser. Combined with client-side-stored Cognito JWTs, an XSS or social-engineering vector on any origin can silently create/read/delete pastes on the victim's behalf.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Edge Cache Poisoning / Cross-User Content Leakage\",\n      \"components\": [\"CloudFront CACHING_OPTIMIZED policy\", \"API Gateway GET /pastes/{pasteId}\"],\n      \"description\": \"CloudFront caches GET responses using the CACHING_OPTIMIZED policy, which does not vary cache keys by Authorization or user context. If paste visibility/permissions ever depend on identity, cached responses could be served cross-user from the edge, or an attacker could manipulate headers/query strings forwarded by the ALL_VIEWER_EXCEPT_HOST_HEADER origin request policy to poison the cache for other viewers.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Sensitive Data Exposure via API Gateway Full Request/Response Logging\",\n      \"components\": [\"API Gateway deployOptions (dataTraceEnabled: true)\", \"CloudWatch Logs\"],\n      \"description\": \"dataTraceEnabled: true causes full request and response bodies \u2014 including paste content and Cognito Authorization headers/tokens \u2014 to be written to CloudWatch Logs. Anyone with CloudWatch read access (an over-privileged IAM principal, a misconfigured cross-account log sink, or a compromised ops account) can harvest live bearer tokens and private paste contents.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Deleted Pastes Remain Recoverable (Versioning + RETAIN Policy)\",\n      \"components\": [\"S3 ContentStoreBucket (versioned)\", \"DynamoDB MetadataTable (RemovalPolicy.RETAIN)\", \"Delete Paste Lambda\"],\n      \"description\": \"The Delete Paste Lambda removes the current S3 object version and DynamoDB item, but bucket versioning plus a 365-day noncurrent-version expiration means prior content versions persist and are retrievable by anyone with s3:GetObjectVersion on the bucket. A user who 'deletes' sensitive content has a false sense of erasure, and an attacker with bucket-level access (e.g., via an over-permissioned Lambda from threat #4) can recover supposedly deleted pastes.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Cognito Self-Signup Abuse for Mass Account Creation\",\n      \"components\": [\"Cognito User Pool (selfSignUpEnabled: true)\", \"Create Paste Lambda\"],\n      \"description\": \"Self-signup is enabled and AdvancedSecurityMode is gated behind a feature flag that may be OFF in some environments, removing compromised-credential and risk-based adaptive authentication checks. An attacker can script mass account creation (bypassing weak email verification or using disposable addresses) to flood the authenticated Create Paste endpoint for spam, storage abuse, or as a stepping stone to the BOLA attack above.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Denial-of-Wallet via Unauthenticated/Costly Endpoint Abuse\",\n      \"components\": [\"WAF RateLimitRule (1000 req/5min/IP)\", \"Get Paste Lambda\", \"DynamoDB\", \"S3\", \"Kinesis Analytics Stream\"],\n      \"description\": \"The WAF rate limit (1000 requests per 5 minutes per IP) is coarse and the GET endpoint is unauthenticated and cache-bypassable for unique pasteIds, allowing distributed low-and-slow requests across many IPs. At scale this drives Lambda invocations, DynamoDB RCUs, S3 GETs, and Kinesis PutRecord costs upward, producing an economic denial-of-service without ever tripping WAF thresholds.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Kinesis Analytics Stream Poison-Pill / Injection\",\n      \"components\": [\"Analytics Stream (Kinesis)\", \"Analytics Lambda\", \"KinesisEventSource trigger\"],\n      \"description\": \"Create Paste Lambda publishes analytics events to Kinesis with no schema validation visible, and the Analytics Lambda consumes with LATEST starting position and a batch size of 100. A malformed or adversarial record (if an attacker can reach PutRecord permissions via a compromised Lambda, or via unvalidated user-controlled fields embedded in the event) can repeatedly fail processing and block the shard iterator, stalling all downstream analytics/notifications.\",\n      \"stride\": [\"Denial of Service\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Unrestricted SNS/SQS Access and Lack of Encryption on Analytics Topic\",\n      \"components\": [\"SNS AnalyticsTopic\", \"SQS NotificationQueue\"],\n      \"description\": \"The SNS topic has no explicit topic policy restricting Publish/Subscribe to known principals, and unlike the KMS-encrypted SQS queue, the SNS topic uses default (no) encryption. An attacker who can subscribe an endpoint (e.g., via a misconfigured cross-account trust or leaked topic ARN) could receive analytics events containing paste metadata, or spoof/publish fraudulent analytics messages.\",\n      \"stride\": [\"Information Disclosure\", \"Spoofing\", \"Tampering\"]\n    },\n    {\n      \"name\": \"Insufficient WAF Rule Coverage Enables Injection and Scraping\",\n      \"components\": [\"WAF WebACL (AWSManagedRulesCommonRuleSet only)\", \"API Gateway\", \"Lambda handlers\"],\n      \"description\": \"Only the Common Rule Set and a generic rate-based rule are attached; there is no SQLi-specific managed group, no bot-control, and no IP-reputation list. Combined with a 1000-req/5min allowance, this leaves room for credential stuffing against Cognito, NoSQL/command injection attempts against Lambda handlers, and systematic paste-ID scraping to slip past WAF detection.\",\n      \"stride\": [\"Information Disclosure\", \"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Lambda Environment Variables Leak Internal Resource Identifiers\",\n      \"components\": [\"Create/Get/Delete/Analytics Lambda environment variables\"],\n      \"description\": \"Every Lambda's environment exposes the exact DynamoDB table name, S3 bucket name, Kinesis stream name, SQS queue URL, and SNS topic ARN in plaintext. If an attacker achieves even read-only code execution or log access on one function (e.g., via a dependency vulnerability), they immediately obtain full resource naming needed to pivot and attack other backend components directly via stolen/assumed credentials.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Unvalidated Paste Size/Content Leading to Resource Exhaustion\",\n      \"components\": [\"Create Paste Lambda\", \"S3 ContentStoreBucket\", \"API Gateway\"],\n      \"description\": \"No request size limits, content-type validation, or throttling per user are visible in the IaC/diagram for the create-paste flow. An authenticated (or, due to threat #9, trivially created) attacker can upload extremely large or numerous paste objects, driving up S3 storage costs, exhausting Lambda's 30s timeout/256MB memory, and degrading service for legitimate users.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Supply Chain Risk in Lambda Deployment Package\",\n      \"components\": [\"lambda.Code.fromAsset('lambda')\", \"Create/Get/Delete/Analytics Lambdas\"],\n      \"description\": \"Lambda code is packaged from a local 'lambda' directory with no visible dependency pinning, SBOM, or code-signing (lambda.CodeSigningConfig) enforcement in the CDK stack. A compromised build pipeline or a malicious transitive npm dependency could inject code that runs with the Lambda's broad DynamoDB/S3/Kinesis/SNS/SQS permissions (see threat #4).\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Insufficient Audit Trail for Destructive Actions\",\n      \"components\": [\"Delete Paste Lambda\", \"DynamoDB MetadataTable\", \"CloudWatch Monitoring\"],\n      \"description\": \"There is no CloudTrail data-events configuration or structured audit logging shown for who deleted which pasteId beyond generic CloudWatch metrics. A malicious insider or compromised account performing unauthorized deletions (enabled by threat #3) can deny having done so, and responders lack a reliable forensic trail to attribute the action to a specific identity.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"CloudFront Logging Bucket Misconfiguration Risk\",\n      \"components\": [\"CloudFront LogBucket (RemovalPolicy.DESTROY, autoDeleteObjects: true)\"],\n      \"description\": \"The CloudFront access-log bucket is set to DESTROY with autoDeleteObjects, meaning a stack teardown or accidental redeploy permanently erases all edge access logs, including evidence needed to investigate the WAF-bypass or scraping attacks described above. This removes the forensic record precisely for the components most likely to be abused.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 9534,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7648,
+    "output_tokens_details": {
+     "thinking_tokens": 3122
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 9534,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7648,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 9534,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 9534
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

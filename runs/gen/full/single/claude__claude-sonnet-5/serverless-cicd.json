@@ -1,0 +1,251 @@
+{
+ "system": "serverless-cicd",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "CloudFormation deployment role has AdministratorAccess",
+   "components": [
+    "CloudFormationDeploymentRole",
+    "CloudFormationCreateUpdateStackAction",
+    "Cloudformation (Test/Prod Deployment)"
+   ],
+   "description": "The CDK stack attaches the AWS-managed 'AdministratorAccess' policy to the role assumed by CloudFormation during CloudFormationCreateUpdateStackAction, combined with adminPermissions:true on the action. Any attacker who can inject a malicious CloudFormation template into the buildOutput artifact (e.g., via a compromised GitHub repo or CodeBuild job) can deploy arbitrary resources or IAM roles/users with full account administrator privileges.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly broad CodeBuild execution role (wildcard actions/resources)",
+   "components": [
+    "CodeBuildRole",
+    "CodeBuild Project",
+    "SecretsManager",
+    "S3 artifact/buildspec buckets"
+   ],
+   "description": "buildProjectRole is granted 'cloudformation:*', 's3:*', 'lambda:*', 'apigateway:*', 'events:*', 'sns:*' on Resource:'*', far exceeding what a build needs. A compromised build (via a malicious npm dependency or a poisoned buildspec command from the source repo) can use this role to read/modify any S3 bucket, Lambda function, or API Gateway in the account, not just this pipeline's resources.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise via GitHub source and npm install",
+   "components": [
+    "Github Source Repository",
+    "CodeStarConnectionsSourceAction",
+    "CodeBuild Project (npm install, cdk synth)"
+   ],
+   "description": "The pipeline triggers automatically on push (triggerOnPush:true) and the buildspec runs `npm install -g aws-cdk` and `npm install` with no lockfile integrity or dependency-pinning controls. A malicious commit (compromised developer credentials, a malicious PR merged, or a dependency confusion/typosquatted package) executes arbitrary code inside CodeBuild with access to BuildSecrets, the artifact bucket, and (via adminPermissions) effectively account-admin deployment capability.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Privileged CodeBuild container escape",
+   "components": [
+    "CodeBuild Project (privileged: true)"
+   ],
+   "description": "The CodeBuild environment is configured with privileged:true to support Docker operations, granting the build container elevated host-level capabilities. If an attacker achieves code execution inside the build (via a malicious dependency or buildspec injection), they can potentially escape the container sandbox or abuse Docker-in-Docker to access the underlying CodeBuild host/network and pivot to the CodeBuildRole's broad IAM permissions.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No manual approval / separation between test and production promotion",
+   "components": [
+    "test_cfn (Test Deployment)",
+    "prod_cfn (Production Deployment)",
+    "CodePipeline DeployApplication stage"
+   ],
+   "description": "The diagram shows direct 'Promote to Prod' from the test API with no manual approval action, and the CDK pipeline deploys the AppStack for whatever branch triggered it (e.g., main) straight through Source\u2192Build\u2192Deploy with a single admin-permission CloudFormation action. An attacker who compromises the 'main' branch or a CI token can push straight to production with no human gate, achieving full production compromise in one pipeline run.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Secrets Manager secret exfiltration via build logs or pipeline role",
+   "components": [
+    "SecretsManager (Build Secrets)",
+    "CodeBuild Project",
+    "CloudWatch Logs (CodeBuildLogGroup)"
+   ],
+   "description": "buildSecrets.grantRead(buildProjectRole) lets any code running in the build (including attacker-injected commands) call GetSecretValue and echo it to stdout, which is captured by CloudWatch Logs with INFO/dataTrace-level logging. Anyone with read access to the CodeBuildLogGroup (or the exfiltrated value sent over the network from the build container) obtains the plaintext build secrets.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive IAM PassRole/AssumeRole for CodePipeline",
+   "components": [
+    "CodePipelineRole",
+    "CloudFormationDeploymentRole"
+   ],
+   "description": "pipeline.role is granted 'iam:PassRole' and 'sts:AssumeRole' on Resource:'*', meaning the pipeline (and anything that can trigger or modify it) can pass or assume any IAM role in the account, including highly privileged ones unrelated to this pipeline. This enables privilege escalation beyond the intended CloudFormationDeploymentRole if other sensitive roles exist in the account.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Wide-open CORS on production/test API Gateway",
+   "components": [
+    "AppApiGateway (prod_api / test_api)",
+    "Lambda (AppLambdaFunction)"
+   ],
+   "description": "defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS on the API Gateway fronting the Lambda function. This lets any malicious website's JavaScript make authenticated cross-origin requests against the Test/Production API on behalf of a victim's browser session, enabling CSRF-style data theft or unauthorized actions if the API relies on cookie/browser-based auth.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Sensitive request/response data captured in API Gateway logs",
+   "components": [
+    "AppApiGateway deployOptions (dataTraceEnabled, MethodLoggingLevel.INFO)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled:true and loggingLevel INFO cause full request/response payloads (potentially including auth tokens, PII, or secrets passed to the Lambda) to be written to CloudWatch Logs for both test and prod stages. Anyone with CloudWatch read access (or a misconfigured log export) can read sensitive application data that was never meant to be persisted.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Artifact/template tampering between Build and Deploy stages",
+   "components": [
+    "S3 Deployment Artifacts bucket",
+    "buildOutput Artifact",
+    "CloudFormationCreateUpdateStackAction templatePath"
+   ],
+   "description": "The CloudFormation template deployed to Test/Prod is pulled from the buildOutput artifact stored in the S3 artifact bucket that CodeBuild has read/write access to (via grantReadWrite). If the bucket's versioning/permissions or the CodeBuild role is abused, an attacker could overwrite the artifact between build completion and the Deploy stage's execution, causing CloudFormation to deploy attacker-controlled infrastructure with the admin deployment role.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Compromised/overly trusted GitHub CodeStar Connection",
+   "components": [
+    "CodeStarConnectionsSourceAction",
+    "connectionArn (GitHub)"
+   ],
+   "description": "The pipeline relies on a CodeStar Connections ARN to authenticate to GitHub; if this connection's scope is broader than needed (org-wide) or the connection credentials are leaked/misused, an attacker could register a malicious webhook trigger or push to the monitored branch to kick off a pipeline run that deploys attacker-controlled code with the pipeline's admin deployment permissions.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SNS-based DLQ exposes failure payloads without encryption guarantee",
+   "components": [
+    "AppLambdaDLQ (SNS Topic)",
+    "Lambda (AppLambdaFunction)"
+   ],
+   "description": "Using an SNS topic as a Lambda dead-letter queue broadcasts failed invocation payloads (which may include request data forwarded to the function) to any confused-deputy or misconfigured subscriber of that topic, and SNS topics here are not shown with explicit encryption (kms) or restrictive topic policies, risking disclosure of failed-event contents to unintended subscribers.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EventBridge/SNS deployment alert message injection",
+   "components": [
+    "Eventbridge (PipelineEventsRule)",
+    "SNS (DeploymentAlertsTopic)",
+    "Developers"
+   ],
+   "description": "The EventBridge rule renders pipeline/stack names and statuses directly into SNS notification text sent to developers using EventField paths from event detail; a crafted pipeline or stack name (if an attacker can create resources, e.g., via the over-permissioned CodeBuild role) could inject misleading or phishing content into alert emails/SMS that developers trust as authoritative pipeline status.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of least-privilege Lambda execution role boundaries across environments",
+   "components": [
+    "AppLambdaExecutionRole",
+    "AppLambdaFunction (Test and Prod)"
+   ],
+   "description": "Both test and production Lambda functions are created from the same stack definition with a basic execution role plus sns:Publish; because the same CDK code/role pattern is reused for both environments without environment-specific guardrails (e.g., permission boundaries), a vulnerability in the Lambda handler in the test environment could be used to pivot using the same IAM patterns that apply in production once promoted.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing WAF / rate limiting on public API Gateway endpoints",
+   "components": [
+    "AppApiGateway (test_api, prod_api)"
+   ],
+   "description": "The LambdaRestApi is deployed as a REGIONAL public endpoint with no AWS WAF WebACL attached (the WAF integration is commented out), leaving the Test and Production APIs exposed to unauthenticated volumetric abuse, scraping, or injection attempts that could drive up Lambda invocation costs or cause denial of service.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient repudiation controls for pipeline/administrative actions",
+   "components": [
+    "CloudFormationDeploymentRole",
+    "CodeBuildRole",
+    "CloudWatch/EventBridge"
+   ],
+   "description": "Because the CloudFormationDeploymentRole and CodeBuildRole are broadly scoped and shared across build/deploy operations, individual developer actions are not attributable at the IAM level \u2014 all deployments appear as the same service role. Without CloudTrail data-event correlation explicitly wired to EventBridge/Alerts, a malicious or accidental change by an insider deploying through the pipeline cannot be easily traced back to the responsible actor.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "S3 buildspec/config bucket tampering",
+   "components": [
+    "S3 (buildSpecBucket / CloudFormation Template)",
+    "CodeBuild Project"
+   ],
+   "description": "CodeBuild is granted read access to the buildSpecBucket which supplies configuration used during the 'Get Config' step; since bucket versioning and object-level integrity checks (e.g., checksums) are not enforced in the pipeline, an attacker with write access to this bucket (via an over-permissioned IAM principal elsewhere in the account) could plant a modified configuration that alters build/deploy behavior undetected.",
+   "stride": [
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"CloudFormation deployment role has AdministratorAccess\", \"components\": [\"CloudFormationDeploymentRole\", \"CloudFormationCreateUpdateStackAction\", \"Cloudformation (Test/Prod Deployment)\"], \"description\": \"The CDK stack attaches the AWS-managed 'AdministratorAccess' policy to the role assumed by CloudFormation during CloudFormationCreateUpdateStackAction, combined with adminPermissions:true on the action. Any attacker who can inject a malicious CloudFormation template into the buildOutput artifact (e.g., via a compromised GitHub repo or CodeBuild job) can deploy arbitrary resources or IAM roles/users with full account administrator privileges.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Overly broad CodeBuild execution role (wildcard actions/resources)\", \"components\": [\"CodeBuildRole\", \"CodeBuild Project\", \"SecretsManager\", \"S3 artifact/buildspec buckets\"], \"description\": \"buildProjectRole is granted 'cloudformation:*', 's3:*', 'lambda:*', 'apigateway:*', 'events:*', 'sns:*' on Resource:'*', far exceeding what a build needs. A compromised build (via a malicious npm dependency or a poisoned buildspec command from the source repo) can use this role to read/modify any S3 bucket, Lambda function, or API Gateway in the account, not just this pipeline's resources.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Supply-chain compromise via GitHub source and npm install\", \"components\": [\"Github Source Repository\", \"CodeStarConnectionsSourceAction\", \"CodeBuild Project (npm install, cdk synth)\"], \"description\": \"The pipeline triggers automatically on push (triggerOnPush:true) and the buildspec runs `npm install -g aws-cdk` and `npm install` with no lockfile integrity or dependency-pinning controls. A malicious commit (compromised developer credentials, a malicious PR merged, or a dependency confusion/typosquatted package) executes arbitrary code inside CodeBuild with access to BuildSecrets, the artifact bucket, and (via adminPermissions) effectively account-admin deployment capability.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Privileged CodeBuild container escape\", \"components\": [\"CodeBuild Project (privileged: true)\"], \"description\": \"The CodeBuild environment is configured with privileged:true to support Docker operations, granting the build container elevated host-level capabilities. If an attacker achieves code execution inside the build (via a malicious dependency or buildspec injection), they can potentially escape the container sandbox or abuse Docker-in-Docker to access the underlying CodeBuild host/network and pivot to the CodeBuildRole's broad IAM permissions.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"No manual approval / separation between test and production promotion\", \"components\": [\"test_cfn (Test Deployment)\", \"prod_cfn (Production Deployment)\", \"CodePipeline DeployApplication stage\"], \"description\": \"The diagram shows direct 'Promote to Prod' from the test API with no manual approval action, and the CDK pipeline deploys the AppStack for whatever branch triggered it (e.g., main) straight through Source\u2192Build\u2192Deploy with a single admin-permission CloudFormation action. An attacker who compromises the 'main' branch or a CI token can push straight to production with no human gate, achieving full production compromise in one pipeline run.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Secrets Manager secret exfiltration via build logs or pipeline role\", \"components\": [\"SecretsManager (Build Secrets)\", \"CodeBuild Project\", \"CloudWatch Logs (CodeBuildLogGroup)\"], \"description\": \"buildSecrets.grantRead(buildProjectRole) lets any code running in the build (including attacker-injected commands) call GetSecretValue and echo it to stdout, which is captured by CloudWatch Logs with INFO/dataTrace-level logging. Anyone with read access to the CodeBuildLogGroup (or the exfiltrated value sent over the network from the build container) obtains the plaintext build secrets.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly permissive IAM PassRole/AssumeRole for CodePipeline\", \"components\": [\"CodePipelineRole\", \"CloudFormationDeploymentRole\"], \"description\": \"pipeline.role is granted 'iam:PassRole' and 'sts:AssumeRole' on Resource:'*', meaning the pipeline (and anything that can trigger or modify it) can pass or assume any IAM role in the account, including highly privileged ones unrelated to this pipeline. This enables privilege escalation beyond the intended CloudFormationDeploymentRole if other sensitive roles exist in the account.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Wide-open CORS on production/test API Gateway\", \"components\": [\"AppApiGateway (prod_api / test_api)\", \"Lambda (AppLambdaFunction)\"], \"description\": \"defaultCorsPreflightOptions allows ALL_ORIGINS and ALL_METHODS on the API Gateway fronting the Lambda function. This lets any malicious website's JavaScript make authenticated cross-origin requests against the Test/Production API on behalf of a victim's browser session, enabling CSRF-style data theft or unauthorized actions if the API relies on cookie/browser-based auth.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Sensitive request/response data captured in API Gateway logs\", \"components\": [\"AppApiGateway deployOptions (dataTraceEnabled, MethodLoggingLevel.INFO)\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled:true and loggingLevel INFO cause full request/response payloads (potentially including auth tokens, PII, or secrets passed to the Lambda) to be written to CloudWatch Logs for both test and prod stages. Anyone with CloudWatch read access (or a misconfigured log export) can read sensitive application data that was never meant to be persisted.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Artifact/template tampering between Build and Deploy stages\", \"components\": [\"S3 Deployment Artifacts bucket\", \"buildOutput Artifact\", \"CloudFormationCreateUpdateStackAction templatePath\"], \"description\": \"The CloudFormation template deployed to Test/Prod is pulled from the buildOutput artifact stored in the S3 artifact bucket that CodeBuild has read/write access to (via grantReadWrite). If the bucket's versioning/permissions or the CodeBuild role is abused, an attacker could overwrite the artifact between build completion and the Deploy stage's execution, causing CloudFormation to deploy attacker-controlled infrastructure with the admin deployment role.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Compromised/overly trusted GitHub CodeStar Connection\", \"components\": [\"CodeStarConnectionsSourceAction\", \"connectionArn (GitHub)\"], \"description\": \"The pipeline relies on a CodeStar Connections ARN to authenticate to GitHub; if this connection's scope is broader than needed (org-wide) or the connection credentials are leaked/misused, an attacker could register a malicious webhook trigger or push to the monitored branch to kick off a pipeline run that deploys attacker-controlled code with the pipeline's admin deployment permissions.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"SNS-based DLQ exposes failure payloads without encryption guarantee\", \"components\": [\"AppLambdaDLQ (SNS Topic)\", \"Lambda (AppLambdaFunction)\"], \"description\": \"Using an SNS topic as a Lambda dead-letter queue broadcasts failed invocation payloads (which may include request data forwarded to the function) to any confused-deputy or misconfigured subscriber of that topic, and SNS topics here are not shown with explicit encryption (kms) or restrictive topic policies, risking disclosure of failed-event contents to unintended subscribers.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"EventBridge/SNS deployment alert message injection\", \"components\": [\"Eventbridge (PipelineEventsRule)\", \"SNS (DeploymentAlertsTopic)\", \"Developers\"], \"description\": \"The EventBridge rule renders pipeline/stack names and statuses directly into SNS notification text sent to developers using EventField paths from event detail; a crafted pipeline or stack name (if an attacker can create resources, e.g., via the over-permissioned CodeBuild role) could inject misleading or phishing content into alert emails/SMS that developers trust as authoritative pipeline status.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Lack of least-privilege Lambda execution role boundaries across environments\", \"components\": [\"AppLambdaExecutionRole\", \"AppLambdaFunction (Test and Prod)\"], \"description\": \"Both test and production Lambda functions are created from the same stack definition with a basic execution role plus sns:Publish; because the same CDK code/role pattern is reused for both environments without environment-specific guardrails (e.g., permission boundaries), a vulnerability in the Lambda handler in the test environment could be used to pivot using the same IAM patterns that apply in production once promoted.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Missing WAF / rate limiting on public API Gateway endpoints\", \"components\": [\"AppApiGateway (test_api, prod_api)\"], \"description\": \"The LambdaRestApi is deployed as a REGIONAL public endpoint with no AWS WAF WebACL attached (the WAF integration is commented out), leaving the Test and Production APIs exposed to unauthenticated volumetric abuse, scraping, or injection attempts that could drive up Lambda invocation costs or cause denial of service.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insufficient repudiation controls for pipeline/administrative actions\", \"components\": [\"CloudFormationDeploymentRole\", \"CodeBuildRole\", \"CloudWatch/EventBridge\"], \"description\": \"Because the CloudFormationDeploymentRole and CodeBuildRole are broadly scoped and shared across build/deploy operations, individual developer actions are not attributable at the IAM level \u2014 all deployments appear as the same service role. Without CloudTrail data-event correlation explicitly wired to EventBridge/Alerts, a malicious or accidental change by an insider deploying through the pipeline cannot be easily traced back to the responsible actor.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"S3 buildspec/config bucket tampering\", \"components\": [\"S3 (buildSpecBucket / CloudFormation Template)\", \"CodeBuild Project\"], \"description\": \"CodeBuild is granted read access to the buildSpecBucket which supplies configuration used during the 'Get Config' step; since bucket versioning and object-level integrity checks (e.g., checksums) are not enforced in the pipeline, an attacker with write access to this bucket (via an over-permissioned IAM principal elsewhere in the account) could plant a modified configuration that alters build/deploy behavior undetected.\", \"stride\": [\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12156,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5006,
+    "output_tokens_details": {
+     "thinking_tokens": 1030
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12156,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5006,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12156,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12156
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

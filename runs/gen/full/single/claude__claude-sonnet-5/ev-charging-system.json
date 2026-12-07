@@ -1,0 +1,269 @@
+{
+ "system": "ev-charging-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Admin API effectively has no authentication due to IP-allowlist policy flaw",
+   "components": [
+    "API Gateway (Admin API)",
+    "IAM resource policy",
+    "adminApiAllowedIps context default"
+   ],
+   "description": "The Admin API's resource policy has an ALLOW statement for AnyPrincipal on all methods, and the DENY-if-not-in-allowlist statement only matters when adminApiAllowedIps is actually restricted; the CDK app's default context value is ['0.0.0.0/0'], so in any environment that doesn't override it the API is wide open with zero authentication (no Cognito, no API key, no Lambda authorizer). An attacker can call /chargers and any future admin endpoints directly to read/write telemetry and data-lake contents.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EV charger identity spoofing over the public OCPP/NLB path",
+   "components": [
+    "EV Charging Station",
+    "Route53",
+    "NLB",
+    "Fargate OCPP Handler"
+   ],
+   "description": "The NLB security group allows ingress from 0.0.0.0/0 on the OCPP TCP port and forwards raw traffic to the Fargate task with no visible mutual-TLS or client-certificate verification in the handler. Anyone on the internet can open an OCPP/MQTT-over-TCP session claiming to be any chargerId, injecting fake heartbeats, telemetry, or transaction messages that flow into IoT Core, SQS, DynamoDB, and S3 as if legitimate.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "MQTT topic impersonation due to wildcard IoT rules without per-device policy enforcement",
+   "components": [
+    "AWS IoT Core",
+    "Heartbeat Rule",
+    "Message Rule",
+    "Fargate OCPP Handler"
+   ],
+   "description": "IoT rules use `charger/+/heartbeat` and `charger/+/messages` with no IoT policy variables (e.g. `${iot:ClientId}`) tying the publishing MQTT client identity to the chargerId segment in the topic. Any client that can connect through the Fargate bridge can publish under any other charger's topic, allowing cross-device impersonation and injection of fraudulent telemetry/commands.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Overbroad Fargate task IAM permissions for IoT Core actions",
+   "components": [
+    "Fargate Task Role",
+    "AWS IoT Core"
+   ],
+   "description": "fargateTaskRole is granted iot:Publish/Receive/Connect on `arn:aws:iot:region:account:*`, covering every topic, topic-filter, and client in the account rather than being scoped to specific charger topics. If the OCPP handler container is compromised, the attacker inherits full MQTT read/write access to all chargers' traffic, not just the one connection it legitimately serves.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvetted placeholder container image used for the OCPP handler",
+   "components": [
+    "Fargate OCPP Handler",
+    "ECS Task Definition",
+    "ECR/registry image amazon/amazon-ecs-sample"
+   ],
+   "description": "The ECS task is built from the generic `amazon/amazon-ecs-sample` demo image rather than a hardened, scanned OCPP implementation; if deployed as-is or replaced ad hoc without supply-chain controls, known OCPP/WebSocket parsing vulnerabilities or unpatched base-image CVEs give an attacker remote code execution. RCE here grants access to the Fargate task role's IoT/S3/DynamoDB/SQS permissions, pivoting into the entire backend.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-charger command injection via unscoped Step Functions IoT publish permission",
+   "components": [
+    "Step Functions Workflow",
+    "stepFunctionsRole",
+    "SendResponseToIoT task",
+    "AWS IoT Core"
+   ],
+   "description": "stepFunctionsRole can iot:Publish to `arn:aws:iot:region:account:topic/*`, and the publish topic is built directly from the untrusted `$.chargerId` field originating in the SQS message. A spoofed or malformed message can cause the workflow to publish a charge-stop/start or firmware-update style command to a different, legitimate charger's response topic, potentially disrupting physical charging operations.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 key path traversal in the StoreInDataLake Step Functions task",
+   "components": [
+    "Step Functions (StoreInDataLake task)",
+    "S3 Data Lake bucket"
+   ],
+   "description": "The S3 object key is built as `raw_messages/{chargerId}/{messageId}.json` using attacker-influenced chargerId/messageId values from the unvalidated SQS payload. Path-traversal sequences (e.g. `../`) in these fields could let an attacker overwrite or create objects outside the intended prefix, corrupting other chargers' stored telemetry or analytics inputs.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated SQS-to-Step-Functions execution input injection",
+   "components": [
+    "sqsToSfnLambda",
+    "SQS Message Queue",
+    "Step Functions Workflow"
+   ],
+   "description": "sqsToSfnLambda passes `record.body` verbatim as the Step Functions execution input with no schema validation, size limits, or sanitization. A malicious or malformed message (from a spoofed IoT rule trigger or direct SQS injection if permissions are ever loosened) can manipulate DynamoDB writes, S3 keys, and IoT publish targets downstream.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unencrypted dead-letter queue exposes sensitive OCPP payloads",
+   "components": [
+    "MessageDLQ (SQS)"
+   ],
+   "description": "The main MessageQueue uses KMS_MANAGED encryption, but the dead-letter queue (`new sqs.Queue(this, 'MessageDLQ')`) is created with default (no) encryption configuration. Failed messages \u2014 which may contain charging session data, RFID/auth tags, or payment-related identifiers \u2014 sit in plaintext and are disclosed to anyone with SQS read access or broader account compromise.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared over-privileged Lambda execution role across unrelated functions",
+   "components": [
+    "lambdaExecutionRole",
+    "AutoResponseHandler",
+    "SqsToSfnTrigger",
+    "ListChargersAdmin"
+   ],
+   "description": "A single lambdaExecutionRole with AWSLambdaVPCAccessExecutionRole is reused by the heartbeat auto-responder, the SQS-to-StepFunctions trigger, and the admin list-chargers function, violating least privilege. Compromise of the lowest-trust function (e.g., the internet-reachable admin Lambda) grants the attacker the combined capabilities intended for the other functions, including starting Step Functions executions and creating VPC ENIs.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Excessive verbose logging of sensitive execution/telemetry data",
+   "components": [
+    "Step Functions State Machine",
+    "API Gateway Admin API",
+    "CloudWatch Logs"
+   ],
+   "description": "The state machine is configured with `logs.level: ALL` and `includeExecutionData: true`, and the Admin API stage has `dataTraceEnabled: true`, both of which log full request/response payloads \u2014 including OCPP message contents and possibly charging-session or payment-related fields \u2014 into CloudWatch. Any IAM principal in the account with logs:GetLogEvents can read this sensitive data outside the intended data path and access controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit for OCPP traffic through the Network Load Balancer",
+   "components": [
+    "EV Charging Station",
+    "NLB",
+    "Fargate OCPP Handler"
+   ],
+   "description": "The NLB listener is configured for plain TCP passthrough on the OCPP port with no TLS listener/certificate shown in the stack, and the Fargate container must independently implement TLS if any exists. An on-path attacker (e.g., on shared charging-site networking or via ARP/DNS spoofing against Route53 resolution) can intercept or tamper with OCPP messages, including RFID authorization tags and start/stop transaction commands.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "AdminApiRole holds direct write grants to DynamoDB and S3, bypassing the workflow's integrity controls",
+   "components": [
+    "AdminApiRole",
+    "DynamoDB Telemetry Store",
+    "S3 Data Lake"
+   ],
+   "description": "telemetryTable.grantReadWriteData(adminApiRole) and dataLakeBucket.grantReadWrite(adminApiRole) give the admin API's service role direct write access to the data layer outside the Step Functions-mediated, auditable workflow path. If this role is ever wired into an integration (or reused), it enables unlogged, unvalidated tampering with telemetry/data-lake records that bypasses the intended processing pipeline.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Permissive CORS configuration on the Admin API",
+   "components": [
+    "API Gateway (Admin API)"
+   ],
+   "description": "defaultCorsPreflightOptions allows all origins and methods on the Admin API while the only real access control is a source-IP policy. Any website loaded by a browser on an allowed network/IP (e.g., an internal admin's machine) can silently issue cross-origin requests to the admin endpoints, since there is no token-based auth to prevent CSRF-style abuse.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of service against the public OCPP ingress path",
+   "components": [
+    "NLB",
+    "Fargate OCPP Handler",
+    "ECS Cluster"
+   ],
+   "description": "The OCPP port is open to 0.0.0.0/0 with no WAF, rate limiting, or connection throttling, and the Fargate service runs with minimal capacity (desiredCount of 1 in non-prod, 2 in prod). A volumetric or slow-connection (e.g., slow-loris style) flood of TCP/OCPP sessions can exhaust Fargate task capacity, preventing real chargers from connecting and reporting status or receiving control commands.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Repudiation of fraudulent charging events due to lack of cryptographic device identity",
+   "components": [
+    "EV Charging Station",
+    "Fargate OCPP Handler",
+    "AWS IoT Core",
+    "DynamoDB Telemetry Store"
+   ],
+   "description": "Because chargerId is a self-asserted string in the payload rather than a value verified against a client certificate or IoT Thing identity bound to the MQTT connection, there is no strong cryptographic linkage between a physical charger and the records attributed to it in DynamoDB/S3. This enables billing disputes and fraud (e.g., a user denying a charging session, or an attacker generating sessions attributed to another charger) that cannot be forensically disproven.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Unauthenticated SQS/IoT rule allows telemetry/billing fraud injection",
+   "components": [
+    "IoT Core Message Rule",
+    "SQS Message Queue",
+    "Step Functions Workflow",
+    "DynamoDB"
+   ],
+   "description": "Because the IoT rule forwards any message matching `charger/+/messages` to SQS without verifying sender identity against the claimed chargerId, an attacker who can reach the OCPP/MQTT bridge can inject fabricated transaction or meter-value messages that get durably recorded in DynamoDB and S3 as legitimate charging data, enabling billing fraud or false compliance reporting.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Admin API effectively has no authentication due to IP-allowlist policy flaw\",\"components\":[\"API Gateway (Admin API)\",\"IAM resource policy\",\"adminApiAllowedIps context default\"],\"description\":\"The Admin API's resource policy has an ALLOW statement for AnyPrincipal on all methods, and the DENY-if-not-in-allowlist statement only matters when adminApiAllowedIps is actually restricted; the CDK app's default context value is ['0.0.0.0/0'], so in any environment that doesn't override it the API is wide open with zero authentication (no Cognito, no API key, no Lambda authorizer). An attacker can call /chargers and any future admin endpoints directly to read/write telemetry and data-lake contents.\",\"stride\":[\"Spoofing\",\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"EV charger identity spoofing over the public OCPP/NLB path\",\"components\":[\"EV Charging Station\",\"Route53\",\"NLB\",\"Fargate OCPP Handler\"],\"description\":\"The NLB security group allows ingress from 0.0.0.0/0 on the OCPP TCP port and forwards raw traffic to the Fargate task with no visible mutual-TLS or client-certificate verification in the handler. Anyone on the internet can open an OCPP/MQTT-over-TCP session claiming to be any chargerId, injecting fake heartbeats, telemetry, or transaction messages that flow into IoT Core, SQS, DynamoDB, and S3 as if legitimate.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"MQTT topic impersonation due to wildcard IoT rules without per-device policy enforcement\",\"components\":[\"AWS IoT Core\",\"Heartbeat Rule\",\"Message Rule\",\"Fargate OCPP Handler\"],\"description\":\"IoT rules use `charger/+/heartbeat` and `charger/+/messages` with no IoT policy variables (e.g. `${iot:ClientId}`) tying the publishing MQTT client identity to the chargerId segment in the topic. Any client that can connect through the Fargate bridge can publish under any other charger's topic, allowing cross-device impersonation and injection of fraudulent telemetry/commands.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Repudiation\"]},{\"name\":\"Overbroad Fargate task IAM permissions for IoT Core actions\",\"components\":[\"Fargate Task Role\",\"AWS IoT Core\"],\"description\":\"fargateTaskRole is granted iot:Publish/Receive/Connect on `arn:aws:iot:region:account:*`, covering every topic, topic-filter, and client in the account rather than being scoped to specific charger topics. If the OCPP handler container is compromised, the attacker inherits full MQTT read/write access to all chargers' traffic, not just the one connection it legitimately serves.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Unvetted placeholder container image used for the OCPP handler\",\"components\":[\"Fargate OCPP Handler\",\"ECS Task Definition\",\"ECR/registry image amazon/amazon-ecs-sample\"],\"description\":\"The ECS task is built from the generic `amazon/amazon-ecs-sample` demo image rather than a hardened, scanned OCPP implementation; if deployed as-is or replaced ad hoc without supply-chain controls, known OCPP/WebSocket parsing vulnerabilities or unpatched base-image CVEs give an attacker remote code execution. RCE here grants access to the Fargate task role's IoT/S3/DynamoDB/SQS permissions, pivoting into the entire backend.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Cross-charger command injection via unscoped Step Functions IoT publish permission\",\"components\":[\"Step Functions Workflow\",\"stepFunctionsRole\",\"SendResponseToIoT task\",\"AWS IoT Core\"],\"description\":\"stepFunctionsRole can iot:Publish to `arn:aws:iot:region:account:topic/*`, and the publish topic is built directly from the untrusted `$.chargerId` field originating in the SQS message. A spoofed or malformed message can cause the workflow to publish a charge-stop/start or firmware-update style command to a different, legitimate charger's response topic, potentially disrupting physical charging operations.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\",\"Denial of Service\"]},{\"name\":\"S3 key path traversal in the StoreInDataLake Step Functions task\",\"components\":[\"Step Functions (StoreInDataLake task)\",\"S3 Data Lake bucket\"],\"description\":\"The S3 object key is built as `raw_messages/{chargerId}/{messageId}.json` using attacker-influenced chargerId/messageId values from the unvalidated SQS payload. Path-traversal sequences (e.g. `../`) in these fields could let an attacker overwrite or create objects outside the intended prefix, corrupting other chargers' stored telemetry or analytics inputs.\",\"stride\":[\"Tampering\"]},{\"name\":\"Unvalidated SQS-to-Step-Functions execution input injection\",\"components\":[\"sqsToSfnLambda\",\"SQS Message Queue\",\"Step Functions Workflow\"],\"description\":\"sqsToSfnLambda passes `record.body` verbatim as the Step Functions execution input with no schema validation, size limits, or sanitization. A malicious or malformed message (from a spoofed IoT rule trigger or direct SQS injection if permissions are ever loosened) can manipulate DynamoDB writes, S3 keys, and IoT publish targets downstream.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Unencrypted dead-letter queue exposes sensitive OCPP payloads\",\"components\":[\"MessageDLQ (SQS)\"],\"description\":\"The main MessageQueue uses KMS_MANAGED encryption, but the dead-letter queue (`new sqs.Queue(this, 'MessageDLQ')`) is created with default (no) encryption configuration. Failed messages \u2014 which may contain charging session data, RFID/auth tags, or payment-related identifiers \u2014 sit in plaintext and are disclosed to anyone with SQS read access or broader account compromise.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Shared over-privileged Lambda execution role across unrelated functions\",\"components\":[\"lambdaExecutionRole\",\"AutoResponseHandler\",\"SqsToSfnTrigger\",\"ListChargersAdmin\"],\"description\":\"A single lambdaExecutionRole with AWSLambdaVPCAccessExecutionRole is reused by the heartbeat auto-responder, the SQS-to-StepFunctions trigger, and the admin list-chargers function, violating least privilege. Compromise of the lowest-trust function (e.g., the internet-reachable admin Lambda) grants the attacker the combined capabilities intended for the other functions, including starting Step Functions executions and creating VPC ENIs.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"Excessive verbose logging of sensitive execution/telemetry data\",\"components\":[\"Step Functions State Machine\",\"API Gateway Admin API\",\"CloudWatch Logs\"],\"description\":\"The state machine is configured with `logs.level: ALL` and `includeExecutionData: true`, and the Admin API stage has `dataTraceEnabled: true`, both of which log full request/response payloads \u2014 including OCPP message contents and possibly charging-session or payment-related fields \u2014 into CloudWatch. Any IAM principal in the account with logs:GetLogEvents can read this sensitive data outside the intended data path and access controls.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"No encryption-in-transit for OCPP traffic through the Network Load Balancer\",\"components\":[\"EV Charging Station\",\"NLB\",\"Fargate OCPP Handler\"],\"description\":\"The NLB listener is configured for plain TCP passthrough on the OCPP port with no TLS listener/certificate shown in the stack, and the Fargate container must independently implement TLS if any exists. An on-path attacker (e.g., on shared charging-site networking or via ARP/DNS spoofing against Route53 resolution) can intercept or tamper with OCPP messages, including RFID authorization tags and start/stop transaction commands.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Spoofing\"]},{\"name\":\"AdminApiRole holds direct write grants to DynamoDB and S3, bypassing the workflow's integrity controls\",\"components\":[\"AdminApiRole\",\"DynamoDB Telemetry Store\",\"S3 Data Lake\"],\"description\":\"telemetryTable.grantReadWriteData(adminApiRole) and dataLakeBucket.grantReadWrite(adminApiRole) give the admin API's service role direct write access to the data layer outside the Step Functions-mediated, auditable workflow path. If this role is ever wired into an integration (or reused), it enables unlogged, unvalidated tampering with telemetry/data-lake records that bypasses the intended processing pipeline.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Permissive CORS configuration on the Admin API\",\"components\":[\"API Gateway (Admin API)\"],\"description\":\"defaultCorsPreflightOptions allows all origins and methods on the Admin API while the only real access control is a source-IP policy. Any website loaded by a browser on an allowed network/IP (e.g., an internal admin's machine) can silently issue cross-origin requests to the admin endpoints, since there is no token-based auth to prevent CSRF-style abuse.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Denial of service against the public OCPP ingress path\",\"components\":[\"NLB\",\"Fargate OCPP Handler\",\"ECS Cluster\"],\"description\":\"The OCPP port is open to 0.0.0.0/0 with no WAF, rate limiting, or connection throttling, and the Fargate service runs with minimal capacity (desiredCount of 1 in non-prod, 2 in prod). A volumetric or slow-connection (e.g., slow-loris style) flood of TCP/OCPP sessions can exhaust Fargate task capacity, preventing real chargers from connecting and reporting status or receiving control commands.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Repudiation of fraudulent charging events due to lack of cryptographic device identity\",\"components\":[\"EV Charging Station\",\"Fargate OCPP Handler\",\"AWS IoT Core\",\"DynamoDB Telemetry Store\"],\"description\":\"Because chargerId is a self-asserted string in the payload rather than a value verified against a client certificate or IoT Thing identity bound to the MQTT connection, there is no strong cryptographic linkage between a physical charger and the records attributed to it in DynamoDB/S3. This enables billing disputes and fraud (e.g., a user denying a charging session, or an attacker generating sessions attributed to another charger) that cannot be forensically disproven.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Unauthenticated SQS/IoT rule allows telemetry/billing fraud injection\",\"components\":[\"IoT Core Message Rule\",\"SQS Message Queue\",\"Step Functions Workflow\",\"DynamoDB\"],\"description\":\"Because the IoT rule forwards any message matching `charger/+/messages` to SQS without verifying sender identity against the claimed chargerId, an attacker who can reach the OCPP/MQTT bridge can inject fabricated transaction or meter-value messages that get durably recorded in DynamoDB and S3 as legitimate charging data, enabling billing fraud or false compliance reporting.\",\"stride\":[\"Spoofing\",\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14216,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 9284,
+    "output_tokens_details": {
+     "thinking_tokens": 5324
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14216,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 9284,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14216,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14216
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

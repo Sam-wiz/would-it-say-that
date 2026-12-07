@@ -1,0 +1,276 @@
+{
+ "system": "iot-device-management-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly permissive / absent per-device IoT policy enabling device impersonation and cross-tenant topic access",
+   "components": [
+    "IoT Core",
+    "Certificate Manager",
+    "IoT Policy (commented out in CDK)"
+   ],
+   "description": "The CDK only comments out the CfnPolicy that would restrict each device (via iot:ClientId policy variables) to its own topics and thing; as deployed, devices authenticated with a valid X.509 cert have no enforced least-privilege scoping. A compromised or cloned device certificate can publish on other devices' topics (e.g., iot/data/other-device-id), inject spoofed telemetry, or subscribe to command topics intended for other devices.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly broad IAM permissions on Update Lambda allow mass firmware/job push to fleet",
+   "components": [
+    "Update Lambda",
+    "IoT Device Management",
+    "DynamoDB Device Registry/State"
+   ],
+   "description": "updateLambda's inline policy grants iot:CreateJob, UpdateThingShadow, GetThingShadow, DescribeJob with Resource:'*' rather than scoped to specific Thing ARNs or job templates. If this Lambda is compromised (via a dependency, injected event, or IAM credential leak), an attacker can create IoT jobs or shadow updates against the entire device fleet, effectively pushing malicious firmware/commands to all devices.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvalidated/untrusted device payloads flow directly into storage and dashboards",
+   "components": [
+    "IoT Rules Engine",
+    "Kinesis Data Streams",
+    "Processing Lambda",
+    "Timestream",
+    "S3",
+    "QuickSight"
+   ],
+   "description": "The IoT Rule uses 'SELECT * FROM iot/data/+' with no schema or payload validation, and Processing Lambda writes whatever arrives straight to Timestream/S3/DynamoDB. A malicious or compromised device can inject oversized, malformed, or crafted strings (e.g., script payloads later rendered in QuickSight) that corrupt analytics, trigger downstream parsing errors, or achieve stored injection against dashboard viewers.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Kinesis stream and S3 bucket use default/account-level encryption instead of customer-managed KMS keys",
+   "components": [
+    "Kinesis Data Streams",
+    "S3 Long-term Storage",
+    "Timestream"
+   ],
+   "description": "The Kinesis stream has no StreamEncryption configured (commented out) and S3 uses S3_MANAGED (SSE-S3) rather than a CMK; Timestream likewise has no explicit KMS key. This removes the ability to control/revoke keys, audit key usage via CloudTrail, or enforce cross-account access boundaries, increasing blast radius if IAM credentials are leaked and data is exfiltrated.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Compromised Processing Lambda has broad write access across Timestream, S3, DynamoDB and can trigger SNS alerts",
+   "components": [
+    "Processing Lambda",
+    "Timestream",
+    "S3",
+    "DynamoDB Device State",
+    "SNS AlertTopic"
+   ],
+   "description": "Processing Lambda is granted write to Timestream, S3, DynamoDB state table, and SNS publish, all in one execution role with a wildcard Timestream Select/ListMeasures resource. A supply-chain compromise (malicious npm dependency in the bundled NodejsFunction) or injection via unvalidated Kinesis records gives an attacker a single pivot point to tamper with stored telemetry, exfiltrate historical data from S3, or spam false SNS alerts to mask real incidents.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Single-shard Kinesis stream as a denial-of-service choke point",
+   "components": [
+    "IoT Rules Engine",
+    "Kinesis Data Streams",
+    "Processing Lambda"
+   ],
+   "description": "The stream is provisioned with shardCount:1, meaning a flood of MQTT messages from many devices (or a single malicious/compromised device publishing at high rate, since there's no per-client throttling policy) can throttle writes, raise IteratorAge, and delay/drop processing of legitimate telemetry including alert-triggering events.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing IoT Rule error action leads to silent message loss and no audit trail",
+   "components": [
+    "IoT Rules Engine",
+    "CloudWatch"
+   ],
+   "description": "The topic rule defines only a Kinesis action with no 'errorAction' (e.g., to SQS/CloudWatch Logs) configured. If Kinesis throttles or the IAM role fails, failed messages are silently dropped with no record, letting an attacker cause selective data loss (e.g., suppressing a tamper/alarm telemetry message) that is never flagged or investigated.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SNS Alert Topic lacks an explicit resource policy, enabling unauthorized publish/subscribe",
+   "components": [
+    "SNS Notifications",
+    "Notification Lambda"
+   ],
+   "description": "The AlertTopic is created without a topic policy restricting Publish/Subscribe to specific principals. An attacker with any IAM credentials in the account (or a misconfigured cross-account principal) could subscribe to the topic to harvest alert content (info disclosure) or publish forged alerts to confuse administrators/end users (spoofed notifications).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "QuickSight dashboards given broad read access to Timestream and S3 without row-level/tenant isolation",
+   "components": [
+    "QuickSight",
+    "Timestream",
+    "S3",
+    "End Users"
+   ],
+   "description": "QuickSight queries the full Timestream table and S3 bucket with no indication of row-level security tied to device/tenant ownership. If the platform serves multiple customers or device owners, an end user authorized to view the dashboard could see telemetry or historical archives belonging to other customers' devices.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda invoke permission direction mismatch creates confused-deputy invocation path",
+   "components": [
+    "Processing Lambda",
+    "Notification Lambda"
+   ],
+   "description": "The CDK grants processingLambda.grantInvoke(notificationLambda) \u2014 i.e., the notification function is authorized to invoke the processing function, the reverse of the intended data flow shown in the diagram (process\u2192notify). This misconfiguration could let a compromised, lower-trust Notification Lambda directly invoke Processing Lambda out-of-band, bypassing Kinesis-based data flow controls and re-triggering storage writes.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Device registration/update flow lacks strong authorization binding between IoT Device Management and DynamoDB identity",
+   "components": [
+    "IoT Device Management",
+    "DynamoDB Device Registry",
+    "System Administrators"
+   ],
+   "description": "Device identity writes (Register/Update, step 2 and 4 in the diagram) flow into DynamoDB without described validation that the registering principal actually owns/controls the physical device. An attacker with console/API access to IoT Device Management (via a compromised admin credential or overly broad IAM policy) could register a rogue device as trusted or alter an existing device's stored identity/metadata, enabling it to receive legitimate commands or appear authentic in audits.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of mutual-auth certificate lifecycle controls (revocation/rotation) for compromised devices",
+   "components": [
+    "Certificate Manager",
+    "IoT Core",
+    "IoT Device Management"
+   ],
+   "description": "The architecture shows Certificate Manager issuing X.509 certs to IoT Core but no explicit process for certificate revocation lists, just-in-time provisioning checks, or automated deactivation tied to device decommissioning in Device Management. A stolen or extracted device private key remains valid indefinitely, letting an attacker impersonate that device on IoT Core until manual intervention.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs for Lambda functions may capture sensitive device telemetry/PII without redaction",
+   "components": [
+    "CloudWatch",
+    "Processing Lambda",
+    "Notification Lambda",
+    "Update Lambda"
+   ],
+   "description": "NodejsFunction logs (with configurable retention) likely include request/response payloads or error stack traces containing raw device telemetry or state data. Anyone with logs:GetLogEvents/ReadOnlyAccess in the account (broader than the intended data owners) can read this data, especially since there is no mention of log encryption with a CMK or field-level redaction.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No WAF/throttling in front of IoT Core connect/publish endpoint enabling MQTT flooding DoS",
+   "components": [
+    "IoT Core",
+    "Devices"
+   ],
+   "description": "There is no rate limiting, per-client throttling, or AWS IoT Device Defender configuration shown. An attacker who clones/spoofs device identity or operates a botnet of real devices can flood IoT Core with CONNECT/PUBLISH requests, exhausting account-level IoT Core message/connection quotas and degrading service for all legitimate devices.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Timestream wildcard resource permissions on Processing Lambda for Select/ListMeasures broader than needed",
+   "components": [
+    "Processing Lambda",
+    "Timestream"
+   ],
+   "description": "The policy statement granting timestream:Select and timestream:ListMeasures uses Resource: ['*'] rather than scoping to the specific database/table ARN. If the Lambda's role is assumed or its code is exploited (e.g., via a deserialization bug in the Kinesis payload handler), the attacker-controlled code could query any Timestream database/table in the account, not just the intended one.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "S3 long-term storage bucket retains data for up to 7 years with RETAIN removal policy, increasing exposure window if access is ever misconfigured",
+   "components": [
+    "S3 Long-term Storage"
+   ],
+   "description": "Although blockPublicAccess is enabled, the bucket is explicitly retained on stack deletion and holds years of archived telemetry; a future misconfiguration (e.g., an overly broad bucket policy added during QuickSight S3 data-source setup, which is manual per the CFN outputs/hints) could expose years of historical device data at once rather than a bounded recent window.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Device Management console access for administrators lacks described MFA/least-privilege boundary",
+   "components": [
+    "System Administrators",
+    "IoT Device Management"
+   ],
+   "description": "Admins manage devices (step 13) directly through IoT Device Management with no stated IAM boundary (e.g., permissions boundary, MFA-enforced role) distinguishing device-management admins from full AWS account admins. Compromise of a single admin credential (phishing, leaked key) grants direct control over device fleet management actions equivalent to those available to the Update Lambda.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Kinesis event source mapping batch window masks targeted message tampering/dropping via Lambda errors",
+   "components": [
+    "Kinesis Data Streams",
+    "Processing Lambda"
+   ],
+   "description": "With batchSize 100 and LATEST starting position, a poison-pill malformed record from one device can repeatedly fail processing (if no DLQ/bisect-on-error is configured) and stall the shard iterator for the whole batch, allowing an attacker who controls one device to deny processing of other devices' telemetry in the same batch/shard.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overly permissive / absent per-device IoT policy enabling device impersonation and cross-tenant topic access\",\"components\":[\"IoT Core\",\"Certificate Manager\",\"IoT Policy (commented out in CDK)\"],\"description\":\"The CDK only comments out the CfnPolicy that would restrict each device (via iot:ClientId policy variables) to its own topics and thing; as deployed, devices authenticated with a valid X.509 cert have no enforced least-privilege scoping. A compromised or cloned device certificate can publish on other devices' topics (e.g., iot/data/other-device-id), inject spoofed telemetry, or subscribe to command topics intended for other devices.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Overly broad IAM permissions on Update Lambda allow mass firmware/job push to fleet\",\"components\":[\"Update Lambda\",\"IoT Device Management\",\"DynamoDB Device Registry/State\"],\"description\":\"updateLambda's inline policy grants iot:CreateJob, UpdateThingShadow, GetThingShadow, DescribeJob with Resource:'*' rather than scoped to specific Thing ARNs or job templates. If this Lambda is compromised (via a dependency, injected event, or IAM credential leak), an attacker can create IoT jobs or shadow updates against the entire device fleet, effectively pushing malicious firmware/commands to all devices.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Unvalidated/untrusted device payloads flow directly into storage and dashboards\",\"components\":[\"IoT Rules Engine\",\"Kinesis Data Streams\",\"Processing Lambda\",\"Timestream\",\"S3\",\"QuickSight\"],\"description\":\"The IoT Rule uses 'SELECT * FROM iot/data/+' with no schema or payload validation, and Processing Lambda writes whatever arrives straight to Timestream/S3/DynamoDB. A malicious or compromised device can inject oversized, malformed, or crafted strings (e.g., script payloads later rendered in QuickSight) that corrupt analytics, trigger downstream parsing errors, or achieve stored injection against dashboard viewers.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Kinesis stream and S3 bucket use default/account-level encryption instead of customer-managed KMS keys\",\"components\":[\"Kinesis Data Streams\",\"S3 Long-term Storage\",\"Timestream\"],\"description\":\"The Kinesis stream has no StreamEncryption configured (commented out) and S3 uses S3_MANAGED (SSE-S3) rather than a CMK; Timestream likewise has no explicit KMS key. This removes the ability to control/revoke keys, audit key usage via CloudTrail, or enforce cross-account access boundaries, increasing blast radius if IAM credentials are leaked and data is exfiltrated.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Compromised Processing Lambda has broad write access across Timestream, S3, DynamoDB and can trigger SNS alerts\",\"components\":[\"Processing Lambda\",\"Timestream\",\"S3\",\"DynamoDB Device State\",\"SNS AlertTopic\"],\"description\":\"Processing Lambda is granted write to Timestream, S3, DynamoDB state table, and SNS publish, all in one execution role with a wildcard Timestream Select/ListMeasures resource. A supply-chain compromise (malicious npm dependency in the bundled NodejsFunction) or injection via unvalidated Kinesis records gives an attacker a single pivot point to tamper with stored telemetry, exfiltrate historical data from S3, or spam false SNS alerts to mask real incidents.\",\"stride\":[\"Tampering\",\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Single-shard Kinesis stream as a denial-of-service choke point\",\"components\":[\"IoT Rules Engine\",\"Kinesis Data Streams\",\"Processing Lambda\"],\"description\":\"The stream is provisioned with shardCount:1, meaning a flood of MQTT messages from many devices (or a single malicious/compromised device publishing at high rate, since there's no per-client throttling policy) can throttle writes, raise IteratorAge, and delay/drop processing of legitimate telemetry including alert-triggering events.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Missing IoT Rule error action leads to silent message loss and no audit trail\",\"components\":[\"IoT Rules Engine\",\"CloudWatch\"],\"description\":\"The topic rule defines only a Kinesis action with no 'errorAction' (e.g., to SQS/CloudWatch Logs) configured. If Kinesis throttles or the IAM role fails, failed messages are silently dropped with no record, letting an attacker cause selective data loss (e.g., suppressing a tamper/alarm telemetry message) that is never flagged or investigated.\",\"stride\":[\"Repudiation\",\"Denial of Service\"]},{\"name\":\"SNS Alert Topic lacks an explicit resource policy, enabling unauthorized publish/subscribe\",\"components\":[\"SNS Notifications\",\"Notification Lambda\"],\"description\":\"The AlertTopic is created without a topic policy restricting Publish/Subscribe to specific principals. An attacker with any IAM credentials in the account (or a misconfigured cross-account principal) could subscribe to the topic to harvest alert content (info disclosure) or publish forged alerts to confuse administrators/end users (spoofed notifications).\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"QuickSight dashboards given broad read access to Timestream and S3 without row-level/tenant isolation\",\"components\":[\"QuickSight\",\"Timestream\",\"S3\",\"End Users\"],\"description\":\"QuickSight queries the full Timestream table and S3 bucket with no indication of row-level security tied to device/tenant ownership. If the platform serves multiple customers or device owners, an end user authorized to view the dashboard could see telemetry or historical archives belonging to other customers' devices.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Lambda invoke permission direction mismatch creates confused-deputy invocation path\",\"components\":[\"Processing Lambda\",\"Notification Lambda\"],\"description\":\"The CDK grants processingLambda.grantInvoke(notificationLambda) \u2014 i.e., the notification function is authorized to invoke the processing function, the reverse of the intended data flow shown in the diagram (process\u2192notify). This misconfiguration could let a compromised, lower-trust Notification Lambda directly invoke Processing Lambda out-of-band, bypassing Kinesis-based data flow controls and re-triggering storage writes.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Device registration/update flow lacks strong authorization binding between IoT Device Management and DynamoDB identity\",\"components\":[\"IoT Device Management\",\"DynamoDB Device Registry\",\"System Administrators\"],\"description\":\"Device identity writes (Register/Update, step 2 and 4 in the diagram) flow into DynamoDB without described validation that the registering principal actually owns/controls the physical device. An attacker with console/API access to IoT Device Management (via a compromised admin credential or overly broad IAM policy) could register a rogue device as trusted or alter an existing device's stored identity/metadata, enabling it to receive legitimate commands or appear authentic in audits.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Lack of mutual-auth certificate lifecycle controls (revocation/rotation) for compromised devices\",\"components\":[\"Certificate Manager\",\"IoT Core\",\"IoT Device Management\"],\"description\":\"The architecture shows Certificate Manager issuing X.509 certs to IoT Core but no explicit process for certificate revocation lists, just-in-time provisioning checks, or automated deactivation tied to device decommissioning in Device Management. A stolen or extracted device private key remains valid indefinitely, letting an attacker impersonate that device on IoT Core until manual intervention.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"CloudWatch Logs for Lambda functions may capture sensitive device telemetry/PII without redaction\",\"components\":[\"CloudWatch\",\"Processing Lambda\",\"Notification Lambda\",\"Update Lambda\"],\"description\":\"NodejsFunction logs (with configurable retention) likely include request/response payloads or error stack traces containing raw device telemetry or state data. Anyone with logs:GetLogEvents/ReadOnlyAccess in the account (broader than the intended data owners) can read this data, especially since there is no mention of log encryption with a CMK or field-level redaction.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"No WAF/throttling in front of IoT Core connect/publish endpoint enabling MQTT flooding DoS\",\"components\":[\"IoT Core\",\"Devices\"],\"description\":\"There is no rate limiting, per-client throttling, or AWS IoT Device Defender configuration shown. An attacker who clones/spoofs device identity or operates a botnet of real devices can flood IoT Core with CONNECT/PUBLISH requests, exhausting account-level IoT Core message/connection quotas and degrading service for all legitimate devices.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Timestream wildcard resource permissions on Processing Lambda for Select/ListMeasures broader than needed\",\"components\":[\"Processing Lambda\",\"Timestream\"],\"description\":\"The policy statement granting timestream:Select and timestream:ListMeasures uses Resource: ['*'] rather than scoping to the specific database/table ARN. If the Lambda's role is assumed or its code is exploited (e.g., via a deserialization bug in the Kinesis payload handler), the attacker-controlled code could query any Timestream database/table in the account, not just the intended one.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"S3 long-term storage bucket retains data for up to 7 years with RETAIN removal policy, increasing exposure window if access is ever misconfigured\",\"components\":[\"S3 Long-term Storage\"],\"description\":\"Although blockPublicAccess is enabled, the bucket is explicitly retained on stack deletion and holds years of archived telemetry; a future misconfiguration (e.g., an overly broad bucket policy added during QuickSight S3 data-source setup, which is manual per the CFN outputs/hints) could expose years of historical device data at once rather than a bounded recent window.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Device Management console access for administrators lacks described MFA/least-privilege boundary\",\"components\":[\"System Administrators\",\"IoT Device Management\"],\"description\":\"Admins manage devices (step 13) directly through IoT Device Management with no stated IAM boundary (e.g., permissions boundary, MFA-enforced role) distinguishing device-management admins from full AWS account admins. Compromise of a single admin credential (phishing, leaked key) grants direct control over device fleet management actions equivalent to those available to the Update Lambda.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Kinesis event source mapping batch window masks targeted message tampering/dropping via Lambda errors\",\"components\":[\"Kinesis Data Streams\",\"Processing Lambda\"],\"description\":\"With batchSize 100 and LATEST starting position, a poison-pill malformed record from one device can repeatedly fail processing (if no DLQ/bisect-on-error is configured) and stall the shard iterator for the whole batch, allowing an attacker who controls one device to deny processing of other devices' telemetry in the same batch/shard.\",\"stride\":[\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11968,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5526,
+    "output_tokens_details": {
+     "thinking_tokens": 1577
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11968,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5526,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11968,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11968
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

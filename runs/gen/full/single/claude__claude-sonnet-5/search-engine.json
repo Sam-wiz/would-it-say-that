@@ -1,0 +1,273 @@
+{
+ "system": "search-engine",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Missing authentication/authorization on API Gateway endpoints",
+   "components": [
+    "API Gateway (SearchApi)",
+    "IAM Authorizer",
+    "Lambda (ApiHandlersLambda)"
+   ],
+   "description": "The CDK defines an IamAuthorizer but it is commented out and never attached to the /search or /index methods, leaving both REST endpoints open to unauthenticated internet callers. An attacker can directly invoke the search and indexing-trigger Lambda without any credentials, bypassing the IAM/'Authenticate' step shown in the diagram entirely.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated, unencrypted ElastiCache Redis cluster",
+   "components": [
+    "ElastiCache for Redis (ResultsCache)",
+    "ECS Search Service",
+    "Lambda functions"
+   ],
+   "description": "The CfnCacheCluster is created without an AUTH token, TLS (transit encryption), or at-rest encryption, relying solely on security-group ACLs (ecsSG/lambdaSG -> cacheSG on 6379). Any workload that lands inside the VPC (compromised Lambda, EB worker, or pivoted ECS task) can read/write cached search results and poison responses served to all users without credentials.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly permissive IAM policies on Indexer Lambda and EB instance role",
+   "components": [
+    "IndexerRole (Data Indexer Lambda)",
+    "EbInstanceRole (Search Workers)"
+   ],
+   "description": "IndexerRole is granted 'AmazonSQSFullAccess' (full control over every SQS queue in the account, not just IndexingQueue) and EbInstanceRole attaches WebTier, MulticontainerDocker, and WorkerTier managed policies simultaneously. A compromise of either (e.g., via a malicious document processed during indexing, or a vulnerable EB worker app) grants the attacker far broader queue/EB privileges than the component's function requires, enabling lateral movement.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Kendra cross-tenant document disclosure (no user context policy / ACLs)",
+   "components": [
+    "Amazon Kendra Index",
+    "Kendra S3 Data Source",
+    "S3 Document Store"
+   ],
+   "description": "The CfnIndex is created without UserContextPolicy or UserTokenConfiguration, and the S3 data source indexes the entire document bucket without per-document ACL metadata. Any authenticated (or, combined with threat #1, unauthenticated) user querying /search can retrieve search results/snippets from documents belonging to other tenants or users, since Kendra enforces no row/document-level authorization.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Public/placeholder container image supply-chain risk on ECS Search Service",
+   "components": [
+    "ECS Fargate Task (Search Service)",
+    "ECR/public registry (amazon/amazon-ecs-sample)"
+   ],
+   "description": "The Fargate task pulls an unpinned public sample image ('amazon/amazon-ecs-sample') with no digest pinning, image scanning, or private ECR repo. An attacker able to tamper with the registry path, perform a dependency-confusion style registry swap, or exploit a build pipeline could get arbitrary code running with ecsTaskRole's permissions (DynamoDB, RDS connect, Kendra query) \u2014 a single pivot point into all backend data stores.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Internal ALB and ECS traffic sent over plaintext HTTP",
+   "components": [
+    "Internal Application Load Balancer (SearchServiceALB)",
+    "API Gateway",
+    "ECS Search Service"
+   ],
+   "description": "The internal ALB is configured with listenerPort 80 (no TLS/ACM certificate) and API Gateway -> Lambda -> ALB traffic is unencrypted in transit within the VPC. An attacker who gains a foothold in any VPC-resident workload (e.g., a compromised EB worker or Lambda) can sniff search queries, session tokens, or result payloads traversing the internal network.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "RDS Content Database credential handling and encryption gaps",
+   "components": [
+    "RDS PostgreSQL (ContentDatabase)",
+    "ECS Task Role",
+    "API Handlers Lambda"
+   ],
+   "description": "The DatabaseInstance construct does not explicitly set storageEncrypted: true or reference a rotated Secrets Manager secret in code, and DB connection details are passed via plain environment variables (CONTENT_DB_HOST/NAME) to ECS/Lambda. If credentials are static or logged (e.g., via CloudWatch dataTraceEnabled), an attacker reading Lambda/ECS logs or environment variables can obtain direct DB access to the Content Database.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via verbose API Gateway/CloudWatch logging",
+   "components": [
+    "API Gateway access logs",
+    "CloudWatch Logs",
+    "ApiHandlersLambda"
+   ],
+   "description": "When enableAdvancedLogging is true, dataTraceEnabled and MethodLoggingLevel.INFO cause API Gateway to log full request/response bodies (including user search queries, potentially PII, and auth tokens if IAM auth were added) into a CloudWatch Log Group that has no explicit KMS encryption or restrictive IAM policy shown. An attacker with CloudWatch read access (via an over-permissioned role elsewhere) can harvest user queries and tokens from logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SQL/NoSQL injection via unvalidated search input reaching Content/Metadata stores",
+   "components": [
+    "ECS Search Service",
+    "RDS Content Database",
+    "DynamoDB Metadata Store"
+   ],
+   "description": "User-supplied search terms flow from API Gateway -> Lambda -> ECS Search Service, which directly queries both RDS (content_db) and DynamoDB (metadata_db); no input-sanitization layer is described in the IaC. A crafted search payload could perform SQL injection against Postgres (data exfiltration/modification) or NoSQL injection-style key manipulation against DynamoDB using the service's broad grantReadWriteData permissions.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Malicious document injection via indexing pipeline (SSRF/RCE in Indexer Lambda)",
+   "components": [
+    "SQS Indexing Queue",
+    "Data Indexer Lambda",
+    "S3 Document Store",
+    "Kendra BatchPutDocument"
+   ],
+   "description": "The /index API route calls the same Lambda integration and enqueues messages that the Indexer Lambda consumes to fetch documents from S3 and submit them to Kendra. An attacker who can trigger indexing of attacker-controlled content (e.g., a crafted S3 object or document metadata) could exploit a parser vulnerability in the indexer to achieve SSRF against internal VPC resources or inject malicious/poisoned content that gets served back to all searching users.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of Service via unthrottled or resource-intensive endpoints",
+   "components": [
+    "API Gateway",
+    "ECS Search Service Auto Scaling",
+    "Elastic Beanstalk Search Workers",
+    "SQS Indexing Queue"
+   ],
+   "description": "Only a generic 100 rps / 200 burst throttle is applied account-wide at the API Gateway stage with no per-client quota, WAF, or CAPTCHA, and the SQS DLQ threshold (100 messages) alarms but does not auto-mitigate. A flood of expensive /search queries or /index submissions can exhaust ECS auto-scaling budget, overwhelm Kendra query limits, or flood the indexing queue, degrading or denying service to legitimate users while incurring cost (economic DoS).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "IMDS credential theft via SSRF on EC2-based Elastic Beanstalk workers",
+   "components": [
+    "Elastic Beanstalk Search Workers (EC2 instances)",
+    "EbInstanceRole/InstanceProfile"
+   ],
+   "description": "The EB environment option settings do not enforce IMDSv2 (HttpTokens: required) for the underlying EC2 instances. If the search-worker web application has an SSRF vulnerability (plausible given it queries Kendra and fetches content), an attacker can reach 169.254.169.254 to steal the EbInstanceRole's temporary credentials and pivot to Kendra, S3, or other granted AWS services.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad security-group ingress on internal ALB",
+   "components": [
+    "Application Load Balancer Security Group (albSG)"
+   ],
+   "description": "albSG allows 0.0.0.0/0 on ports 80 and 443, but the ALB itself is declared internetFacing: false; this mismatch means any host that can reach the VPC's private IP range (e.g., a compromised peered VPC, VPN client, or another tenant's workload in a shared VPC) can connect directly to the ALB bypassing API Gateway and Lambda-layer controls entirely.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Data exfiltration via Lambda outbound internet access (single NAT Gateway)",
+   "components": [
+    "Lambda functions (ApiHandlers, Indexer)",
+    "NAT Gateway",
+    "VPC"
+   ],
+   "description": "Both Lambdas run in private subnets with 'allowAllOutbound: true' security groups and a single NAT Gateway providing unrestricted internet egress. A compromised Lambda (via a vulnerable dependency, since code is loaded from an external asset path) can exfiltrate DynamoDB/S3/RDS data to an attacker-controlled endpoint with no egress filtering or VPC endpoint restrictions in place.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Repudiation due to conditional/disabled detailed audit logging in production",
+   "components": [
+    "CloudWatch Monitoring",
+    "API Gateway access logs",
+    "Lambda log retention"
+   ],
+   "description": "enableAdvancedLogging is a feature flag that, if left false in a production deployment, drops API Gateway data tracing and shortens Lambda log retention to one week. This limits the organization's ability to detect or forensically reconstruct an attack chain (e.g., who invoked /index to poison Kendra, or who queried sensitive content), effectively letting an attacker act without an audit trail.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lack of WAF/bot protection enabling scraping and account enumeration",
+   "components": [
+    "API Gateway",
+    "ECS Search Service",
+    "Kendra"
+   ],
+   "description": "No AWS WAF WebACL is attached to the REGIONAL API Gateway, so there is no protection against credential stuffing, bot scraping of the search index, or payload-based exploit attempts (e.g., XXE/SSRF payloads in search queries). An attacker can systematically enumerate indexed document metadata or abuse the open /search endpoint for large-scale content scraping.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 Document Store integrity tampering via indexer read/write grants",
+   "components": [
+    "S3 Document Store",
+    "Data Indexer Lambda role"
+   ],
+   "description": "documentStoreBucket.grantReadWrite(indexerRole) gives the indexer both read and write access rather than read-only, even though the indexer's described function (per the diagram) is only to fetch documents for indexing. If the indexer Lambda is compromised, an attacker can overwrite or delete source documents in S3, corrupting the authoritative content store and any future re-index operations.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-service trust abuse via shared Lambda integration for /search and /index",
+   "components": [
+    "API Gateway resources (/search, /index)",
+    "ApiHandlersLambda"
+   ],
+   "description": "Both the search and indexing-trigger API resources are wired to the same searchIntegration (ApiHandlersLambda) without distinct authorization scopes or resource-based policies. An attacker who finds any way to invoke the Lambda (e.g., via the unauthenticated /search path) may be able to trigger indexing-related code paths intended only for privileged/internal use, since authorization is not enforced per-route.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Missing authentication/authorization on API Gateway endpoints\", \"components\": [\"API Gateway (SearchApi)\", \"IAM Authorizer\", \"Lambda (ApiHandlersLambda)\"], \"description\": \"The CDK defines an IamAuthorizer but it is commented out and never attached to the /search or /index methods, leaving both REST endpoints open to unauthenticated internet callers. An attacker can directly invoke the search and indexing-trigger Lambda without any credentials, bypassing the IAM/'Authenticate' step shown in the diagram entirely.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated, unencrypted ElastiCache Redis cluster\", \"components\": [\"ElastiCache for Redis (ResultsCache)\", \"ECS Search Service\", \"Lambda functions\"], \"description\": \"The CfnCacheCluster is created without an AUTH token, TLS (transit encryption), or at-rest encryption, relying solely on security-group ACLs (ecsSG/lambdaSG -> cacheSG on 6379). Any workload that lands inside the VPC (compromised Lambda, EB worker, or pivoted ECS task) can read/write cached search results and poison responses served to all users without credentials.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"Overly permissive IAM policies on Indexer Lambda and EB instance role\", \"components\": [\"IndexerRole (Data Indexer Lambda)\", \"EbInstanceRole (Search Workers)\"], \"description\": \"IndexerRole is granted 'AmazonSQSFullAccess' (full control over every SQS queue in the account, not just IndexingQueue) and EbInstanceRole attaches WebTier, MulticontainerDocker, and WorkerTier managed policies simultaneously. A compromise of either (e.g., via a malicious document processed during indexing, or a vulnerable EB worker app) grants the attacker far broader queue/EB privileges than the component's function requires, enabling lateral movement.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Kendra cross-tenant document disclosure (no user context policy / ACLs)\", \"components\": [\"Amazon Kendra Index\", \"Kendra S3 Data Source\", \"S3 Document Store\"], \"description\": \"The CfnIndex is created without UserContextPolicy or UserTokenConfiguration, and the S3 data source indexes the entire document bucket without per-document ACL metadata. Any authenticated (or, combined with threat #1, unauthenticated) user querying /search can retrieve search results/snippets from documents belonging to other tenants or users, since Kendra enforces no row/document-level authorization.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Public/placeholder container image supply-chain risk on ECS Search Service\", \"components\": [\"ECS Fargate Task (Search Service)\", \"ECR/public registry (amazon/amazon-ecs-sample)\"], \"description\": \"The Fargate task pulls an unpinned public sample image ('amazon/amazon-ecs-sample') with no digest pinning, image scanning, or private ECR repo. An attacker able to tamper with the registry path, perform a dependency-confusion style registry swap, or exploit a build pipeline could get arbitrary code running with ecsTaskRole's permissions (DynamoDB, RDS connect, Kendra query) \u2014 a single pivot point into all backend data stores.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Internal ALB and ECS traffic sent over plaintext HTTP\", \"components\": [\"Internal Application Load Balancer (SearchServiceALB)\", \"API Gateway\", \"ECS Search Service\"], \"description\": \"The internal ALB is configured with listenerPort 80 (no TLS/ACM certificate) and API Gateway -> Lambda -> ALB traffic is unencrypted in transit within the VPC. An attacker who gains a foothold in any VPC-resident workload (e.g., a compromised EB worker or Lambda) can sniff search queries, session tokens, or result payloads traversing the internal network.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"RDS Content Database credential handling and encryption gaps\", \"components\": [\"RDS PostgreSQL (ContentDatabase)\", \"ECS Task Role\", \"API Handlers Lambda\"], \"description\": \"The DatabaseInstance construct does not explicitly set storageEncrypted: true or reference a rotated Secrets Manager secret in code, and DB connection details are passed via plain environment variables (CONTENT_DB_HOST/NAME) to ECS/Lambda. If credentials are static or logged (e.g., via CloudWatch dataTraceEnabled), an attacker reading Lambda/ECS logs or environment variables can obtain direct DB access to the Content Database.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Sensitive data exposure via verbose API Gateway/CloudWatch logging\", \"components\": [\"API Gateway access logs\", \"CloudWatch Logs\", \"ApiHandlersLambda\"], \"description\": \"When enableAdvancedLogging is true, dataTraceEnabled and MethodLoggingLevel.INFO cause API Gateway to log full request/response bodies (including user search queries, potentially PII, and auth tokens if IAM auth were added) into a CloudWatch Log Group that has no explicit KMS encryption or restrictive IAM policy shown. An attacker with CloudWatch read access (via an over-permissioned role elsewhere) can harvest user queries and tokens from logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SQL/NoSQL injection via unvalidated search input reaching Content/Metadata stores\", \"components\": [\"ECS Search Service\", \"RDS Content Database\", \"DynamoDB Metadata Store\"], \"description\": \"User-supplied search terms flow from API Gateway -> Lambda -> ECS Search Service, which directly queries both RDS (content_db) and DynamoDB (metadata_db); no input-sanitization layer is described in the IaC. A crafted search payload could perform SQL injection against Postgres (data exfiltration/modification) or NoSQL injection-style key manipulation against DynamoDB using the service's broad grantReadWriteData permissions.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Malicious document injection via indexing pipeline (SSRF/RCE in Indexer Lambda)\", \"components\": [\"SQS Indexing Queue\", \"Data Indexer Lambda\", \"S3 Document Store\", \"Kendra BatchPutDocument\"], \"description\": \"The /index API route calls the same Lambda integration and enqueues messages that the Indexer Lambda consumes to fetch documents from S3 and submit them to Kendra. An attacker who can trigger indexing of attacker-controlled content (e.g., a crafted S3 object or document metadata) could exploit a parser vulnerability in the indexer to achieve SSRF against internal VPC resources or inject malicious/poisoned content that gets served back to all searching users.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Denial of Service via unthrottled or resource-intensive endpoints\", \"components\": [\"API Gateway\", \"ECS Search Service Auto Scaling\", \"Elastic Beanstalk Search Workers\", \"SQS Indexing Queue\"], \"description\": \"Only a generic 100 rps / 200 burst throttle is applied account-wide at the API Gateway stage with no per-client quota, WAF, or CAPTCHA, and the SQS DLQ threshold (100 messages) alarms but does not auto-mitigate. A flood of expensive /search queries or /index submissions can exhaust ECS auto-scaling budget, overwhelm Kendra query limits, or flood the indexing queue, degrading or denying service to legitimate users while incurring cost (economic DoS).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"IMDS credential theft via SSRF on EC2-based Elastic Beanstalk workers\", \"components\": [\"Elastic Beanstalk Search Workers (EC2 instances)\", \"EbInstanceRole/InstanceProfile\"], \"description\": \"The EB environment option settings do not enforce IMDSv2 (HttpTokens: required) for the underlying EC2 instances. If the search-worker web application has an SSRF vulnerability (plausible given it queries Kendra and fetches content), an attacker can reach 169.254.169.254 to steal the EbInstanceRole's temporary credentials and pivot to Kendra, S3, or other granted AWS services.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Overly broad security-group ingress on internal ALB\", \"components\": [\"Application Load Balancer Security Group (albSG)\"], \"description\": \"albSG allows 0.0.0.0/0 on ports 80 and 443, but the ALB itself is declared internetFacing: false; this mismatch means any host that can reach the VPC's private IP range (e.g., a compromised peered VPC, VPN client, or another tenant's workload in a shared VPC) can connect directly to the ALB bypassing API Gateway and Lambda-layer controls entirely.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Data exfiltration via Lambda outbound internet access (single NAT Gateway)\", \"components\": [\"Lambda functions (ApiHandlers, Indexer)\", \"NAT Gateway\", \"VPC\"], \"description\": \"Both Lambdas run in private subnets with 'allowAllOutbound: true' security groups and a single NAT Gateway providing unrestricted internet egress. A compromised Lambda (via a vulnerable dependency, since code is loaded from an external asset path) can exfiltrate DynamoDB/S3/RDS data to an attacker-controlled endpoint with no egress filtering or VPC endpoint restrictions in place.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Repudiation due to conditional/disabled detailed audit logging in production\", \"components\": [\"CloudWatch Monitoring\", \"API Gateway access logs\", \"Lambda log retention\"], \"description\": \"enableAdvancedLogging is a feature flag that, if left false in a production deployment, drops API Gateway data tracing and shortens Lambda log retention to one week. This limits the organization's ability to detect or forensically reconstruct an attack chain (e.g., who invoked /index to poison Kendra, or who queried sensitive content), effectively letting an attacker act without an audit trail.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Lack of WAF/bot protection enabling scraping and account enumeration\", \"components\": [\"API Gateway\", \"ECS Search Service\", \"Kendra\"], \"description\": \"No AWS WAF WebACL is attached to the REGIONAL API Gateway, so there is no protection against credential stuffing, bot scraping of the search index, or payload-based exploit attempts (e.g., XXE/SSRF payloads in search queries). An attacker can systematically enumerate indexed document metadata or abuse the open /search endpoint for large-scale content scraping.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"S3 Document Store integrity tampering via indexer read/write grants\", \"components\": [\"S3 Document Store\", \"Data Indexer Lambda role\"], \"description\": \"documentStoreBucket.grantReadWrite(indexerRole) gives the indexer both read and write access rather than read-only, even though the indexer's described function (per the diagram) is only to fetch documents for indexing. If the indexer Lambda is compromised, an attacker can overwrite or delete source documents in S3, corrupting the authoritative content store and any future re-index operations.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Cross-service trust abuse via shared Lambda integration for /search and /index\", \"components\": [\"API Gateway resources (/search, /index)\", \"ApiHandlersLambda\"], \"description\": \"Both the search and indexing-trigger API resources are wired to the same searchIntegration (ApiHandlersLambda) without distinct authorization scopes or resource-based policies. An attacker who finds any way to invoke the Lambda (e.g., via the unauthenticated /search path) may be able to trigger indexing-related code paths intended only for privileged/internal use, since authorization is not enforced per-route.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 15651,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6478,
+    "output_tokens_details": {
+     "thinking_tokens": 2150
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 15651,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6478,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 15651,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 15651
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

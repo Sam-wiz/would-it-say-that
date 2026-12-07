@@ -1,0 +1,301 @@
+{
+ "system": "realtime-personalization",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated API Gateway endpoint",
+   "components": [
+    "API Gateway (PersonalizationApi)",
+    "Lambda API Handlers",
+    "IAM Authentication"
+   ],
+   "description": "The CDK defines api.LambdaRestApi with no authorizer configured (the IAM/COGNITO authorizationType block is commented out), so despite the diagram showing an 'Authenticate & Authorize' step, any caller can invoke the public REST API without credentials. This lets an attacker call api_handlers directly, triggering reads of DynamoDB user profiles and ECS recommendation calls with no identity check.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Broken object-level authorization (IDOR) on user profiles",
+   "components": [
+    "Lambda API Handlers",
+    "ECS Recommendation Engine",
+    "DynamoDB User Profiles"
+   ],
+   "description": "Because there is no enforced caller identity (see above) and userId is likely passed as a request parameter to fetch profiles/recommendations, an attacker can substitute arbitrary userId values to read or influence other users' profile data and cached recommendations in DynamoDB/ElastiCache.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive shared IAM execution role",
+   "components": [
+    "lambdaExecutionRole",
+    "ApiHandlerLambda",
+    "EventProcessorLambda",
+    "AnalyticsLambda"
+   ],
+   "description": "A single lambdaExecutionRole is attached to the API handler, event processor, and analytics Lambdas, each granted DynamoDB read, S3 read/write on the data lake, and Kinesis read/write. Compromise of any one function (e.g., via a vulnerable dependency) grants the attacker the union of all these permissions, violating least privilege and enabling data exfiltration or tampering across the whole pipeline.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Wildcard Personalize IAM permissions on ECS task role",
+   "components": [
+    "ecsTaskRole",
+    "Personalization Models (Personalize)"
+   ],
+   "description": "ecsTaskRole.addToPolicy grants personalize:GetRecommendations/GetPersonalizedRanking on resources: ['*'] instead of a specific campaign ARN. If the ECS container is compromised (e.g. via SSRF or a vulnerable dependency in the recommendation engine image), the attacker can query recommendations/rankings from any Personalize campaign in the account, not just this app's.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ECS Exec backdoor via enableExecuteCommand",
+   "components": [
+    "RecommendationService (Fargate)",
+    "ecsTaskRole",
+    "ecsServiceSG"
+   ],
+   "description": "The Fargate service is created with enableExecuteCommand: true for debugging. Anyone holding ecs:ExecuteCommand/ssmmessages IAM permissions (e.g. an over-privileged CI/CD role or compromised operator credential) can open an interactive shell inside the recommendation container, bypassing the API layer entirely and reaching DynamoDB, Redis, and S3 credentials mounted in the task.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Recommendation/training data poisoning via unvalidated client events",
+   "components": [
+    "Mobile Users",
+    "Event Processor Lambda",
+    "Kinesis Event Stream",
+    "Real-time Analytics",
+    "S3 Data Lake",
+    "Personalize"
+   ],
+   "description": "Client-originated interaction events flow unvalidated from mobile devices through the Event Processor into Kinesis, then into the S3 data lake used to retrain Personalize models. An attacker scripting many fake interactions (clicks/purchases) can poison the training data, skewing recommendations for themselves or other users (e.g., promoting malicious content).",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via API Gateway full request/response logging",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled: true and loggingLevel INFO cause API Gateway to log full request and response bodies, which may include user tokens, PII from profile lookups, or recommendation payloads. Anyone with CloudWatch Logs read access (over-provisioned IAM users/roles, or a compromised monitoring integration) can harvest this sensitive data at rest in logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No WAF / rate limiting on public API",
+   "components": [
+    "API Gateway",
+    "Lambda API Handlers",
+    "ECS Recommendation Engine"
+   ],
+   "description": "The API Gateway is internet-facing with no AWS WAF WebACL or usage-plan throttling configured. An attacker can flood the endpoint with requests, driving up Lambda concurrency/ECS load and Personalize API calls, causing service degradation or runaway AWS billing (economic DoS).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unencrypted ElastiCache Redis",
+   "components": [
+    "ElastiCache ResponseCacheCluster",
+    "redisSG",
+    "ECS Recommendation Engine"
+   ],
+   "description": "The CfnCacheCluster is created without an AUTH token (no AuthToken property) and without TransitEncryptionEnabled/AtRestEncryptionEnabled, relying solely on the security group for protection. Any workload that can reach the redisSG-protected ENI (e.g. a compromised Lambda or ECS task in the same VPC, or a security-group misconfiguration) can read/write cached personalization responses and user session data in plaintext.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unverified ECS container image supply chain",
+   "components": [
+    "RecommendationTaskDef",
+    "amazon/amazon-ecs-sample image"
+   ],
+   "description": "The task definition pulls image ecs.ContainerImage.fromRegistry('amazon/amazon-ecs-sample'), a public placeholder image with no ECR image scanning, signing, or digest pinning configured. If deployed as-is or replaced with an unvetted registry image, an attacker who compromises the registry or performs a tag-mutation attack can run arbitrary code with ecsTaskRole's DynamoDB/S3/Kinesis/Personalize permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unencrypted internal Lambda-to-ECS traffic",
+   "components": [
+    "ApiHandlerLambda",
+    "RECOMMENDATION_SERVICE_ENDPOINT",
+    "ECS Recommendation Engine"
+   ],
+   "description": "The API handler calls the recommendation service over plain HTTP on port 8080 inside the VPC (no TLS, no ALB/service-mesh mTLS configured), and recommendationService.loadBalancer is actually undefined since FargateService has no ALB attached, leaving the endpoint value broken or defaulting to a placeholder string. An attacker who gains a foothold inside the VPC (e.g., via a compromised NAT-routed resource) can sniff or intercept these internal calls and injected request parameters like userId.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SQS poison-pill / DLQ starvation DoS",
+   "components": [
+    "Event Queue (SQS FIFO)",
+    "Event DLQ",
+    "ECS Recommendation Engine"
+   ],
+   "description": "Malformed or adversarially crafted messages that repeatedly fail processing in the FIFO queue will exhaust maxReceiveCount (5) and move to the DLQ; because it's FIFO, a single poison message head-of-line blocks all subsequent recommendation updates for that message group until redriven, letting an attacker degrade real-time personalization updates for all users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared security group enabling lateral movement between Lambdas",
+   "components": [
+    "apiLambdaSG",
+    "ApiHandlerLambda",
+    "EventProcessorLambda",
+    "AnalyticsLambda"
+   ],
+   "description": "The same apiLambdaSG is reused for the API handler, event processor, and analytics Lambda functions. If network-level segmentation is later tightened based on this SG, compromise of the lowest-trust function (e.g. event processor ingesting raw client data) would inherit the same network reachability as the API handler, easing lateral movement toward VPC-internal resources like Redis.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient action attribution / repudiation",
+   "components": [
+    "API Gateway",
+    "CloudWatch Monitoring",
+    "DynamoDB User Profiles"
+   ],
+   "description": "With no enforced caller authentication and generic Lambda execution logs, there is no reliable per-user audit trail tying profile reads/writes or recommendation requests to an authenticated identity. A malicious user or insider can perform unauthorized profile queries or data manipulation and later deny responsibility since logs cannot attribute actions to a verified principal.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Data lake over-permissioned for both training and raw ingestion",
+   "components": [
+    "S3 Data Lake",
+    "ecsTaskRole",
+    "lambdaExecutionRole",
+    "Personalize"
+   ],
+   "description": "The single dataLakeBucket is granted readWrite to both ecsTaskRole and lambdaExecutionRole and also feeds Personalize training directly, with no path-level (prefix) IAM scoping. Compromise of either the ECS service or any Lambda allows tampering with historical training data or exfiltrating the entire data lake, including analytics records from other users.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Mobile client credential/secret extraction",
+   "components": [
+    "Mobile Users",
+    "API Gateway"
+   ],
+   "description": "If any API key, Cognito client secret, or bearer token is embedded in the mobile app to satisfy the diagram's 'Authenticate & Authorize' step, it can be extracted via APK/IPA reverse engineering or MITM proxying, since there's no attestation (e.g., App Attest/Play Integrity) or certificate pinning indicated. The attacker can then impersonate legitimate app traffic to the open API.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway / single-shard Kinesis as availability single point of failure",
+   "components": [
+    "AppVPC NAT Gateway",
+    "Event Stream (Kinesis, shardCount:1)"
+   ],
+   "description": "The VPC is provisioned with natGateways:1 and the Kinesis stream with shardCount:1, meaning an attacker who can generate high event volume (e.g., via the open API) or target the single NAT path can throttle outbound Lambda/ECS connectivity or exceed Kinesis shard throughput limits (ProvisionedThroughputExceededException), stalling the entire real-time pipeline.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Analytics Lambda event-source mapping abuse for cost/resource exhaustion",
+   "components": [
+    "AnalyticsLambda",
+    "Event Stream",
+    "SQS Event Queue"
+   ],
+   "description": "The analytics Lambda is wired via addEventSourceMapping with batchSize 100 and a 1-minute batching window directly off the Kinesis stream; because ingestion from mobile clients is unauthenticated/unthrottled, an attacker can flood the stream to force continuous Lambda invocations and SQS message publishing, driving up cost and potentially exhausting Lambda concurrency shared with other functions via the same execution role/VPC.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB table lacks fine-grained conditions / customer-managed encryption",
+   "components": [
+    "UserProfilesDB",
+    "ecsTaskRole",
+    "lambdaExecutionRole"
+   ],
+   "description": "userProfilesTable.grantReadWriteData(ecsTaskRole) and grantReadData(lambdaExecutionRole) grant table-wide access with default AWS-managed SSE and no IAM condition restricting access to specific userId items (e.g. via LeadingKeys conditions). This widens blast radius so any compromised component with table access can enumerate or exfiltrate the entire user base's profile data in one scan.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Redis cache poisoning affecting served recommendations",
+   "components": [
+    "ElastiCache ResponseCacheCluster",
+    "ECS Recommendation Engine",
+    "Lambda API Handlers"
+   ],
+   "description": "Because the cache lacks AUTH and relies only on security-group isolation, and because the same ECS task writes cache entries keyed potentially by user-controllable identifiers, an attacker able to reach the cache (via a compromised VPC-resident workload or crafted request) could overwrite cached recommendation responses for arbitrary users, serving manipulated or malicious personalized content.",
+   "stride": [
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [\n{\"name\": \"Unauthenticated API Gateway endpoint\", \"components\": [\"API Gateway (PersonalizationApi)\", \"Lambda API Handlers\", \"IAM Authentication\"], \"description\": \"The CDK defines api.LambdaRestApi with no authorizer configured (the IAM/COGNITO authorizationType block is commented out), so despite the diagram showing an 'Authenticate & Authorize' step, any caller can invoke the public REST API without credentials. This lets an attacker call api_handlers directly, triggering reads of DynamoDB user profiles and ECS recommendation calls with no identity check.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]},\n{\"name\": \"Broken object-level authorization (IDOR) on user profiles\", \"components\": [\"Lambda API Handlers\", \"ECS Recommendation Engine\", \"DynamoDB User Profiles\"], \"description\": \"Because there is no enforced caller identity (see above) and userId is likely passed as a request parameter to fetch profiles/recommendations, an attacker can substitute arbitrary userId values to read or influence other users' profile data and cached recommendations in DynamoDB/ElastiCache.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]},\n{\"name\": \"Overly permissive shared IAM execution role\", \"components\": [\"lambdaExecutionRole\", \"ApiHandlerLambda\", \"EventProcessorLambda\", \"AnalyticsLambda\"], \"description\": \"A single lambdaExecutionRole is attached to the API handler, event processor, and analytics Lambdas, each granted DynamoDB read, S3 read/write on the data lake, and Kinesis read/write. Compromise of any one function (e.g., via a vulnerable dependency) grants the attacker the union of all these permissions, violating least privilege and enabling data exfiltration or tampering across the whole pipeline.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]},\n{\"name\": \"Wildcard Personalize IAM permissions on ECS task role\", \"components\": [\"ecsTaskRole\", \"Personalization Models (Personalize)\"], \"description\": \"ecsTaskRole.addToPolicy grants personalize:GetRecommendations/GetPersonalizedRanking on resources: ['*'] instead of a specific campaign ARN. If the ECS container is compromised (e.g. via SSRF or a vulnerable dependency in the recommendation engine image), the attacker can query recommendations/rankings from any Personalize campaign in the account, not just this app's.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]},\n{\"name\": \"ECS Exec backdoor via enableExecuteCommand\", \"components\": [\"RecommendationService (Fargate)\", \"ecsTaskRole\", \"ecsServiceSG\"], \"description\": \"The Fargate service is created with enableExecuteCommand: true for debugging. Anyone holding ecs:ExecuteCommand/ssmmessages IAM permissions (e.g. an over-privileged CI/CD role or compromised operator credential) can open an interactive shell inside the recommendation container, bypassing the API layer entirely and reaching DynamoDB, Redis, and S3 credentials mounted in the task.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]},\n{\"name\": \"Recommendation/training data poisoning via unvalidated client events\", \"components\": [\"Mobile Users\", \"Event Processor Lambda\", \"Kinesis Event Stream\", \"Real-time Analytics\", \"S3 Data Lake\", \"Personalize\"], \"description\": \"Client-originated interaction events flow unvalidated from mobile devices through the Event Processor into Kinesis, then into the S3 data lake used to retrain Personalize models. An attacker scripting many fake interactions (clicks/purchases) can poison the training data, skewing recommendations for themselves or other users (e.g., promoting malicious content).\", \"stride\": [\"Tampering\"]},\n{\"name\": \"Sensitive data leakage via API Gateway full request/response logging\", \"components\": [\"API Gateway deployOptions (dataTraceEnabled)\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled: true and loggingLevel INFO cause API Gateway to log full request and response bodies, which may include user tokens, PII from profile lookups, or recommendation payloads. Anyone with CloudWatch Logs read access (over-provisioned IAM users/roles, or a compromised monitoring integration) can harvest this sensitive data at rest in logs.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"No WAF / rate limiting on public API\", \"components\": [\"API Gateway\", \"Lambda API Handlers\", \"ECS Recommendation Engine\"], \"description\": \"The API Gateway is internet-facing with no AWS WAF WebACL or usage-plan throttling configured. An attacker can flood the endpoint with requests, driving up Lambda concurrency/ECS load and Personalize API calls, causing service degradation or runaway AWS billing (economic DoS).\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"Unauthenticated/unencrypted ElastiCache Redis\", \"components\": [\"ElastiCache ResponseCacheCluster\", \"redisSG\", \"ECS Recommendation Engine\"], \"description\": \"The CfnCacheCluster is created without an AUTH token (no AuthToken property) and without TransitEncryptionEnabled/AtRestEncryptionEnabled, relying solely on the security group for protection. Any workload that can reach the redisSG-protected ENI (e.g. a compromised Lambda or ECS task in the same VPC, or a security-group misconfiguration) can read/write cached personalization responses and user session data in plaintext.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]},\n{\"name\": \"Unverified ECS container image supply chain\", \"components\": [\"RecommendationTaskDef\", \"amazon/amazon-ecs-sample image\"], \"description\": \"The task definition pulls image ecs.ContainerImage.fromRegistry('amazon/amazon-ecs-sample'), a public placeholder image with no ECR image scanning, signing, or digest pinning configured. If deployed as-is or replaced with an unvetted registry image, an attacker who compromises the registry or performs a tag-mutation attack can run arbitrary code with ecsTaskRole's DynamoDB/S3/Kinesis/Personalize permissions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Unencrypted internal Lambda-to-ECS traffic\", \"components\": [\"ApiHandlerLambda\", \"RECOMMENDATION_SERVICE_ENDPOINT\", \"ECS Recommendation Engine\"], \"description\": \"The API handler calls the recommendation service over plain HTTP on port 8080 inside the VPC (no TLS, no ALB/service-mesh mTLS configured), and recommendationService.loadBalancer is actually undefined since FargateService has no ALB attached, leaving the endpoint value broken or defaulting to a placeholder string. An attacker who gains a foothold inside the VPC (e.g., via a compromised NAT-routed resource) can sniff or intercept these internal calls and injected request parameters like userId.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]},\n{\"name\": \"SQS poison-pill / DLQ starvation DoS\", \"components\": [\"Event Queue (SQS FIFO)\", \"Event DLQ\", \"ECS Recommendation Engine\"], \"description\": \"Malformed or adversarially crafted messages that repeatedly fail processing in the FIFO queue will exhaust maxReceiveCount (5) and move to the DLQ; because it's FIFO, a single poison message head-of-line blocks all subsequent recommendation updates for that message group until redriven, letting an attacker degrade real-time personalization updates for all users.\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"Shared security group enabling lateral movement between Lambdas\", \"components\": [\"apiLambdaSG\", \"ApiHandlerLambda\", \"EventProcessorLambda\", \"AnalyticsLambda\"], \"description\": \"The same apiLambdaSG is reused for the API handler, event processor, and analytics Lambda functions. If network-level segmentation is later tightened based on this SG, compromise of the lowest-trust function (e.g. event processor ingesting raw client data) would inherit the same network reachability as the API handler, easing lateral movement toward VPC-internal resources like Redis.\", \"stride\": [\"Elevation of Privilege\"]},\n{\"name\": \"Insufficient action attribution / repudiation\", \"components\": [\"API Gateway\", \"CloudWatch Monitoring\", \"DynamoDB User Profiles\"], \"description\": \"With no enforced caller authentication and generic Lambda execution logs, there is no reliable per-user audit trail tying profile reads/writes or recommendation requests to an authenticated identity. A malicious user or insider can perform unauthorized profile queries or data manipulation and later deny responsibility since logs cannot attribute actions to a verified principal.\", \"stride\": [\"Repudiation\"]},\n{\"name\": \"Data lake over-permissioned for both training and raw ingestion\", \"components\": [\"S3 Data Lake\", \"ecsTaskRole\", \"lambdaExecutionRole\", \"Personalize\"], \"description\": \"The single dataLakeBucket is granted readWrite to both ecsTaskRole and lambdaExecutionRole and also feeds Personalize training directly, with no path-level (prefix) IAM scoping. Compromise of either the ECS service or any Lambda allows tampering with historical training data or exfiltrating the entire data lake, including analytics records from other users.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]},\n{\"name\": \"Mobile client credential/secret extraction\", \"components\": [\"Mobile Users\", \"API Gateway\"], \"description\": \"If any API key, Cognito client secret, or bearer token is embedded in the mobile app to satisfy the diagram's 'Authenticate & Authorize' step, it can be extracted via APK/IPA reverse engineering or MITM proxying, since there's no attestation (e.g., App Attest/Play Integrity) or certificate pinning indicated. The attacker can then impersonate legitimate app traffic to the open API.\", \"stride\": [\"Spoofing\"]},\n{\"name\": \"Single NAT Gateway / single-shard Kinesis as availability single point of failure\", \"components\": [\"AppVPC NAT Gateway\", \"Event Stream (Kinesis, shardCount:1)\"], \"description\": \"The VPC is provisioned with natGateways:1 and the Kinesis stream with shardCount:1, meaning an attacker who can generate high event volume (e.g., via the open API) or target the single NAT path can throttle outbound Lambda/ECS connectivity or exceed Kinesis shard throughput limits (ProvisionedThroughputExceededException), stalling the entire real-time pipeline.\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"Analytics Lambda event-source mapping abuse for cost/resource exhaustion\", \"components\": [\"AnalyticsLambda\", \"Event Stream\", \"SQS Event Queue\"], \"description\": \"The analytics Lambda is wired via addEventSourceMapping with batchSize 100 and a 1-minute batching window directly off the Kinesis stream; because ingestion from mobile clients is unauthenticated/unthrottled, an attacker can flood the stream to force continuous Lambda invocations and SQS message publishing, driving up cost and potentially exhausting Lambda concurrency shared with other functions via the same execution role/VPC.\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"DynamoDB table lacks fine-grained conditions / customer-managed encryption\",\n\"components\": [\"UserProfilesDB\", \"ecsTaskRole\", \"lambdaExecutionRole\"],\n\"description\": \"userProfilesTable.grantReadWriteData(ecsTaskRole) and grantReadData(lambdaExecutionRole) grant table-wide access with default AWS-managed SSE and no IAM condition restricting access to specific userId items (e.g. via LeadingKeys conditions). This widens blast radius so any compromised component with table access can enumerate or exfiltrate the entire user base's profile data in one scan.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"Redis cache poisoning affecting served recommendations\", \"components\": [\"ElastiCache ResponseCacheCluster\", \"ECS Recommendation Engine\", \"Lambda API Handlers\"], \"description\": \"Because the cache lacks AUTH and relies only on security-group isolation, and because the same ECS task writes cache entries keyed potentially by user-controllable identifiers, an attacker able to reach the cache (via a compromised VPC-resident workload or crafted request) could overwrite cached recommendation responses for arbitrary users, serving manipulated or malicious personalized content.\", \"stride\": [\"Tampering\"]}\n]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11512,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7228,
+    "output_tokens_details": {
+     "thinking_tokens": 2778
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11512,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7228,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11512,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11512
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

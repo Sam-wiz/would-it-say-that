@@ -1,0 +1,272 @@
+{
+ "system": "gaming-screenshot-processor",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Hardcoded authorizer bypass ('mockTokenAllow')",
+   "components": [
+    "Custom Authorizer Lambda",
+    "API Gateway TokenAuthorizer",
+    "Cognito"
+   ],
+   "description": "The deployed custom-authorizer.ts placeholder grants Allow whenever the Authorization header equals 'Bearer mockTokenAllow', and otherwise never actually validates the JWT against the Cognito User Pool (COGNITO_USER_POOL_ID is wired in but unused). Any attacker who discovers this string in source/CI artifacts gets full access to /upload and /retrieve without ever authenticating through Cognito.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IDOR on Image Retrieval endpoint",
+   "components": [
+    "Image Retrieval Lambda",
+    "DynamoDB ImageMetadataTable",
+    "API Gateway /retrieve/{imageId}"
+   ],
+   "description": "image-retrieval.ts reads the imageId path parameter and queries DynamoDB with no check that the authenticated principal (from the authorizer context) owns that imageId. Any authenticated (or spoofed, per above) user can enumerate imageId values and pull other players' screenshot metadata and processed-image URLs.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated public access to processed images via CloudFront",
+   "components": [
+    "CloudFront CDN",
+    "Processed Images S3 Bucket",
+    "OAI"
+   ],
+   "description": "ProcessedImagesBucket is only protected by block-public-access + OAI, meaning anyone with a valid CloudFront URL/object key can fetch the image with no signed URLs/cookies or additional auth. Since DynamoDB imageIds/keys may be guessable or leaked via the IDOR above, screenshots (potentially containing PII, in-game chat, or moderation-flagged content) are retrievable by any internet user.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Content moderation bypass when feature flag disabled",
+   "components": [
+    "Upload Processor Lambda",
+    "Rekognition Content Moderator",
+    "Processed Images Bucket",
+    "CloudFront"
+   ],
+   "description": "enableContentModeration is an optional CDK context flag; when false (e.g., default dev deploy promoted to prod), Rekognition DetectModerationLabels is never called and no SNS notification fires, so illegal/abusive images (CSAM, harassment, doxxing screenshots) flow straight to the public CDN with zero content safety checks.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS with Authorization header exposed",
+   "components": [
+    "API Gateway",
+    "Community Site client"
+   ],
+   "description": "defaultCorsPreflightOptions allows allowOrigins: ALL_ORIGINS while also allowing the Authorization header and all methods. A malicious or compromised third-party site (including a look-alike 'Community Site') can make authenticated cross-origin XHR/fetch calls on behalf of a logged-in user's browser session, exfiltrating tokens or triggering uploads/retrievals.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No request validation / injection via imageId and upload parameters",
+   "components": [
+    "API Gateway",
+    "Upload Processor Lambda",
+    "Image Retrieval Lambda",
+    "Image Processor Lambda"
+   ],
+   "description": "No apigateway.RequestValidator or model schema is attached to /upload or /retrieve/{imageId}; the TODOs in the Lambda code confirm no sanitization happens before using imageId to build S3 keys or DynamoDB queries. An attacker can inject path-traversal sequences (../) or oversized/malformed payloads to manipulate S3 object keys or cause processing errors/crashes.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial-of-wallet via unthrottled uploads driving Rekognition calls",
+   "components": [
+    "API Gateway",
+    "Upload Processor Lambda",
+    "Rekognition"
+   ],
+   "description": "No UsagePlan, API key, or throttling is configured on the RestApi, and each /upload call can trigger a billed Rekognition DetectModerationLabels call plus Lambda/S3 writes. An attacker (especially once the authorizer is bypassed) can script mass uploads to rack up AWS costs and exhaust Lambda concurrency, denying service to legitimate players.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad S3 permissions on Upload Processor Lambda role",
+   "components": [
+    "Upload Processor Lambda Role",
+    "Raw Images Bucket"
+   ],
+   "description": "rawImagesBucket.grantReadWrite(uploadProcessorLambdaRole) grants full read+write (GetObject/PutObject/DeleteObject) across the entire raw bucket rather than scoping to a per-user prefix or put-only action. If the upload Lambda is compromised (e.g., via a crafted image triggering a code-execution bug or a vulnerable dependency), the attacker can read or tamper with every other user's raw screenshots.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data captured in API Gateway access/execution logs",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "deployOptions sets dataTraceEnabled: true and loggingLevel INFO, which causes API Gateway to log full request/response bodies and headers \u2014 including the raw Authorization bearer tokens and any image metadata \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (or a misconfigured log export/subscription) can harvest valid tokens and replay them.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Client-controlled imageId enables metadata/object overwrite",
+   "components": [
+    "Upload Processor Lambda",
+    "DynamoDB ImageMetadataTable",
+    "Raw/Processed Buckets"
+   ],
+   "description": "Nothing in the CDK or handler stubs shows imageId being generated server-side (e.g., UUID) and bound to the caller's userId before being used as the DynamoDB partition key / S3 key. A malicious client can submit a known or predicted imageId belonging to another user to overwrite their metadata row or processed image object.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Malicious file upload / polyglot image served via trusted CDN",
+   "components": [
+    "Upload Processor Lambda",
+    "Raw Images Bucket",
+    "Image Processor Lambda",
+    "CloudFront"
+   ],
+   "description": "There is no malware/file-type validation beyond an optional Rekognition moderation check (which only screens for inappropriate content, not malicious payloads). An attacker can upload a crafted SVG/polyglot/EXIF-XSS file that, once processed and served from the processed bucket via CloudFront under the app's trusted domain, executes script in other players' browsers (stored XSS) or serves as malware distribution.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted SNS topic subscription / moderation data leakage",
+   "components": [
+    "SNS Notification Service (ModerationNotificationTopic)"
+   ],
+   "description": "The SNS topic is created without an explicit resource policy restricting Subscribe/Publish to specific principals. If left at default permissive settings or misconfigured further, an external AWS account could subscribe to moderation notifications, learning which users uploaded flagged/inappropriate content (privacy and compliance leak).",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "DAX cluster deployed without VPC isolation or least-privilege data access",
+   "components": [
+    "DAX Cluster",
+    "DAX Service Role",
+    "DynamoDB"
+   ],
+   "description": "The CDK comments explicitly note DAX is created without subnetGroupName/securityGroupIds (not valid for real production use), and the DaxServiceRole is granted full grantReadWriteData on the whole table. If a VPC/subnet config is later bolted on insecurely (e.g., public subnet, 0.0.0.0/0 security group), DAX's unencrypted-in-transit protocol could be sniffed or accessed by any workload in the VPC, exposing all cached image metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No WAF / bot protection in front of API Gateway or CloudFront",
+   "components": [
+    "API Gateway",
+    "CloudFront",
+    "Cognito"
+   ],
+   "description": "Neither the RestApi nor the CloudFront distribution has an AWS WAF WebACL attached, leaving no protection against credential-stuffing on Cognito sign-in, SQL/NoSQL-injection probing, or volumetric L7 floods targeting the upload/retrieve endpoints.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Cognito self-signup abuse for fake account/bot farming",
+   "components": [
+    "Cognito User Pool"
+   ],
+   "description": "selfSignUpEnabled: true with only email auto-verification and no CAPTCHA, device fingerprinting, or advanced security mode configured allows attackers to script mass account creation, enabling spam uploads, quota abuse, or laundering of abusive content behind many throwaway identities.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Rekognition IAM action granted with wildcard resource",
+   "components": [
+    "Upload Processor Lambda Role",
+    "Rekognition"
+   ],
+   "description": "The policy statement grants rekognition:DetectModerationLabels on resources: ['*']; while this specific API is inherently resource-agnostic, the pattern of wildcard resources on this role sets a precedent that, combined with the already-broad S3 grantReadWrite, could be expanded carelessly in future changes to grant the Lambda role excessive cross-service reach if compromised.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing enforcement of encryption-in-transit (no aws:SecureTransport deny) on S3 buckets",
+   "components": [
+    "Raw Images Bucket",
+    "Processed Images Bucket"
+   ],
+   "description": "Bucket policies only rely on S3-managed encryption at rest and CloudFront OAI; there is no explicit bucket policy statement denying non-TLS (HTTP) requests. Any direct (non-CloudFront) S3 API access over plain HTTP from misconfigured internal tooling or a compromised Lambda could expose image bytes/metadata in transit.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Weak repudiation/audit trail for destructive or sensitive actions",
+   "components": [
+    "API Gateway",
+    "Custom Authorizer Lambda",
+    "DynamoDB",
+    "S3 Buckets"
+   ],
+   "description": "There is no CloudTrail data-events configuration, and the authorizer's returned context (stringKey/numberKey/booleanKey placeholders) does not carry a verified userId through to downstream Lambdas for audit logging. This makes it difficult to attribute who uploaded, overwrote, or retrieved a given image after an incident, hampering forensics and enabling plausible deniability for abusive uploaders.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Hardcoded authorizer bypass ('mockTokenAllow')\", \"components\": [\"Custom Authorizer Lambda\", \"API Gateway TokenAuthorizer\", \"Cognito\"], \"description\": \"The deployed custom-authorizer.ts placeholder grants Allow whenever the Authorization header equals 'Bearer mockTokenAllow', and otherwise never actually validates the JWT against the Cognito User Pool (COGNITO_USER_POOL_ID is wired in but unused). Any attacker who discovers this string in source/CI artifacts gets full access to /upload and /retrieve without ever authenticating through Cognito.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"IDOR on Image Retrieval endpoint\", \"components\": [\"Image Retrieval Lambda\", \"DynamoDB ImageMetadataTable\", \"API Gateway /retrieve/{imageId}\"], \"description\": \"image-retrieval.ts reads the imageId path parameter and queries DynamoDB with no check that the authenticated principal (from the authorizer context) owns that imageId. Any authenticated (or spoofed, per above) user can enumerate imageId values and pull other players' screenshot metadata and processed-image URLs.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated public access to processed images via CloudFront\", \"components\": [\"CloudFront CDN\", \"Processed Images S3 Bucket\", \"OAI\"], \"description\": \"ProcessedImagesBucket is only protected by block-public-access + OAI, meaning anyone with a valid CloudFront URL/object key can fetch the image with no signed URLs/cookies or additional auth. Since DynamoDB imageIds/keys may be guessable or leaked via the IDOR above, screenshots (potentially containing PII, in-game chat, or moderation-flagged content) are retrievable by any internet user.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Content moderation bypass when feature flag disabled\", \"components\": [\"Upload Processor Lambda\", \"Rekognition Content Moderator\", \"Processed Images Bucket\", \"CloudFront\"], \"description\": \"enableContentModeration is an optional CDK context flag; when false (e.g., default dev deploy promoted to prod), Rekognition DetectModerationLabels is never called and no SNS notification fires, so illegal/abusive images (CSAM, harassment, doxxing screenshots) flow straight to the public CDN with zero content safety checks.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly permissive CORS with Authorization header exposed\", \"components\": [\"API Gateway\", \"Community Site client\"], \"description\": \"defaultCorsPreflightOptions allows allowOrigins: ALL_ORIGINS while also allowing the Authorization header and all methods. A malicious or compromised third-party site (including a look-alike 'Community Site') can make authenticated cross-origin XHR/fetch calls on behalf of a logged-in user's browser session, exfiltrating tokens or triggering uploads/retrievals.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"No request validation / injection via imageId and upload parameters\", \"components\": [\"API Gateway\", \"Upload Processor Lambda\", \"Image Retrieval Lambda\", \"Image Processor Lambda\"], \"description\": \"No apigateway.RequestValidator or model schema is attached to /upload or /retrieve/{imageId}; the TODOs in the Lambda code confirm no sanitization happens before using imageId to build S3 keys or DynamoDB queries. An attacker can inject path-traversal sequences (../) or oversized/malformed payloads to manipulate S3 object keys or cause processing errors/crashes.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Denial-of-wallet via unthrottled uploads driving Rekognition calls\", \"components\": [\"API Gateway\", \"Upload Processor Lambda\", \"Rekognition\"], \"description\": \"No UsagePlan, API key, or throttling is configured on the RestApi, and each /upload call can trigger a billed Rekognition DetectModerationLabels call plus Lambda/S3 writes. An attacker (especially once the authorizer is bypassed) can script mass uploads to rack up AWS costs and exhaust Lambda concurrency, denying service to legitimate players.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overly broad S3 permissions on Upload Processor Lambda role\", \"components\": [\"Upload Processor Lambda Role\", \"Raw Images Bucket\"], \"description\": \"rawImagesBucket.grantReadWrite(uploadProcessorLambdaRole) grants full read+write (GetObject/PutObject/DeleteObject) across the entire raw bucket rather than scoping to a per-user prefix or put-only action. If the upload Lambda is compromised (e.g., via a crafted image triggering a code-execution bug or a vulnerable dependency), the attacker can read or tamper with every other user's raw screenshots.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Sensitive data captured in API Gateway access/execution logs\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"deployOptions sets dataTraceEnabled: true and loggingLevel INFO, which causes API Gateway to log full request/response bodies and headers \u2014 including the raw Authorization bearer tokens and any image metadata \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (or a misconfigured log export/subscription) can harvest valid tokens and replay them.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Client-controlled imageId enables metadata/object overwrite\", \"components\": [\"Upload Processor Lambda\", \"DynamoDB ImageMetadataTable\", \"Raw/Processed Buckets\"], \"description\": \"Nothing in the CDK or handler stubs shows imageId being generated server-side (e.g., UUID) and bound to the caller's userId before being used as the DynamoDB partition key / S3 key. A malicious client can submit a known or predicted imageId belonging to another user to overwrite their metadata row or processed image object.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Malicious file upload / polyglot image served via trusted CDN\", \"components\": [\"Upload Processor Lambda\", \"Raw Images Bucket\", \"Image Processor Lambda\", \"CloudFront\"], \"description\": \"There is no malware/file-type validation beyond an optional Rekognition moderation check (which only screens for inappropriate content, not malicious payloads). An attacker can upload a crafted SVG/polyglot/EXIF-XSS file that, once processed and served from the processed bucket via CloudFront under the app's trusted domain, executes script in other players' browsers (stored XSS) or serves as malware distribution.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted SNS topic subscription / moderation data leakage\", \"components\": [\"SNS Notification Service (ModerationNotificationTopic)\"], \"description\": \"The SNS topic is created without an explicit resource policy restricting Subscribe/Publish to specific principals. If left at default permissive settings or misconfigured further, an external AWS account could subscribe to moderation notifications, learning which users uploaded flagged/inappropriate content (privacy and compliance leak).\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"DAX cluster deployed without VPC isolation or least-privilege data access\", \"components\": [\"DAX Cluster\", \"DAX Service Role\", \"DynamoDB\"], \"description\": \"The CDK comments explicitly note DAX is created without subnetGroupName/securityGroupIds (not valid for real production use), and the DaxServiceRole is granted full grantReadWriteData on the whole table. If a VPC/subnet config is later bolted on insecurely (e.g., public subnet, 0.0.0.0/0 security group), DAX's unencrypted-in-transit protocol could be sniffed or accessed by any workload in the VPC, exposing all cached image metadata.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"No WAF / bot protection in front of API Gateway or CloudFront\", \"components\": [\"API Gateway\", \"CloudFront\", \"Cognito\"], \"description\": \"Neither the RestApi nor the CloudFront distribution has an AWS WAF WebACL attached, leaving no protection against credential-stuffing on Cognito sign-in, SQL/NoSQL-injection probing, or volumetric L7 floods targeting the upload/retrieve endpoints.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Cognito self-signup abuse for fake account/bot farming\", \"components\": [\"Cognito User Pool\"], \"description\": \"selfSignUpEnabled: true with only email auto-verification and no CAPTCHA, device fingerprinting, or advanced security mode configured allows attackers to script mass account creation, enabling spam uploads, quota abuse, or laundering of abusive content behind many throwaway identities.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Rekognition IAM action granted with wildcard resource\", \"components\": [\"Upload Processor Lambda Role\", \"Rekognition\"], \"description\": \"The policy statement grants rekognition:DetectModerationLabels on resources: ['*']; while this specific API is inherently resource-agnostic, the pattern of wildcard resources on this role sets a precedent that, combined with the already-broad S3 grantReadWrite, could be expanded carelessly in future changes to grant the Lambda role excessive cross-service reach if compromised.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Missing enforcement of encryption-in-transit (no aws:SecureTransport deny) on S3 buckets\", \"components\": [\"Raw Images Bucket\", \"Processed Images Bucket\"], \"description\": \"Bucket policies only rely on S3-managed encryption at rest and CloudFront OAI; there is no explicit bucket policy statement denying non-TLS (HTTP) requests. Any direct (non-CloudFront) S3 API access over plain HTTP from misconfigured internal tooling or a compromised Lambda could expose image bytes/metadata in transit.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Weak repudiation/audit trail for destructive or sensitive actions\", \"components\": [\"API Gateway\", \"Custom Authorizer Lambda\", \"DynamoDB\", \"S3 Buckets\"], \"description\": \"There is no CloudTrail data-events configuration, and the authorizer's returned context (stringKey/numberKey/booleanKey placeholders) does not carry a verified userId through to downstream Lambdas for audit logging. This makes it difficult to attribute who uploaded, overwrote, or retrieved a given image after an incident, hampering forensics and enabling plausible deniability for abusive uploaders.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12332,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6536,
+    "output_tokens_details": {
+     "thinking_tokens": 2712
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12332,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6536,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12332,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12332
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

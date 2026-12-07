@@ -1,0 +1,267 @@
+{
+ "system": "distributed-cache-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated Redis access within cache tier",
+   "components": [
+    "ElastiCache (Primary/Replica Cache)",
+    "Cache Security Group",
+    "App Server EC2/ASG"
+   ],
+   "description": "The CfnReplicationGroup enables transit and at-rest encryption but sets no 'AuthToken', so Redis AUTH is never configured. Any host that can reach port 6379 on the cache security group (e.g. a compromised app server, SSM-accessed instance, or pivoted Lambda-in-VPC) can run arbitrary Redis commands (GET/SET/FLUSHALL/CONFIG) with no credential check.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad IAM permissions on Regional/Global Lambdas",
+   "components": [
+    "Regional Cache Manager Lambda",
+    "Rollback Handler Lambda",
+    "Version Control Lambda",
+    "S3 Backup Bucket",
+    "DynamoDB Cache Metadata Table"
+   ],
+   "description": "The regional cache manager's policy grants elasticache:CreateSnapshot/ModifyReplicationGroup/DescribeReplicationGroups on resources:['*'], combined with grantReadWrite on the shared backup bucket and metadata table. A single compromised Lambda (via dependency/supply-chain bug in NodejsFunction bundling) can snapshot any cluster account-wide, exfiltrate backups to an attacker bucket, or tamper with version/rollback metadata used by every region.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Rollback Handler triggers cache poisoning / version rollback forgery",
+   "components": [
+    "Rollback Handler Lambda",
+    "Regional Cache Manager Lambda",
+    "DynamoDB Cache Metadata Table"
+   ],
+   "description": "The rollback handler invokes both regional cache managers based on DynamoDB version records with no signature/integrity check on the version entries. An attacker who can write to the metadata table (via a compromised version-control Lambda or weak IAM) can craft a malicious 'rollback' that forces caches in both regions to serve stale or attacker-chosen data.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SNS topic abuse to trigger health-check/rollback workflows",
+   "components": [
+    "SNS Cache Notifications Topic",
+    "Health Check Lambda",
+    "CloudWatch"
+   ],
+   "description": "No explicit SNS topic policy is defined restricting Publish to CloudWatch Alarms/specific principals; the topic's default resource policy may allow same-account principals (or misconfigured cross-account access) to publish. An attacker with sns:Publish can flood/trigger the Health Check Lambda to cause unnecessary failover actions or mask real alerts (alert fatigue), undermining the health-check/rollback control loop.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "ALB direct-access bypass of CloudFront/WAF",
+   "components": [
+    "Application Load Balancer (West/East)",
+    "CloudFront",
+    "Route 53 latency record (app-latency.domain)"
+   ],
+   "description": "The ALB security group opens port 80 to 0.0.0.0/0 and Route 53 publishes a separate latency-based 'app-latency' A record pointing directly at each regional ALB, bypassing CloudFront entirely. Because there is no WAF or CloudFront-only origin restriction (e.g., custom header check), attackers can hit the ALB directly in cleartext, bypassing edge caching, geo/rate controls, and TLS.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cleartext CloudFront-to-origin traffic",
+   "components": [
+    "CloudFront",
+    "Application Load Balancer"
+   ],
+   "description": "CloudFront's origin policy is set to HTTP_ONLY, meaning all traffic between the CloudFront edge and the regional ALBs travels unencrypted. An attacker positioned on the AWS backbone path or exploiting a misrouted VPC/TGW configuration could intercept or tamper with session tokens, cache keys, or application data in transit.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Transit Gateway over-permissive route propagation enabling cross-region lateral movement",
+   "components": [
+    "Transit Gateway",
+    "Primary VPC",
+    "Secondary VPC",
+    "Cache Security Group"
+   ],
+   "description": "The TGW is created with defaultRouteTableAssociation/Propagation set to 'enable' for all attachments, meaning the primary and secondary VPCs (including isolated subnets hosting ElastiCache) are fully routable to each other with no segmentation. A foothold in the DR region's app tier can reach primary-region cache nodes directly via TGW, well beyond the intended replication-only traffic shown in the diagram.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shared global backup bucket and metadata table as single point of compromise",
+   "components": [
+    "S3 Backup Bucket",
+    "DynamoDB Cache Metadata Table",
+    "Regional Cache Manager Lambda (both regions)"
+   ],
+   "description": "Both regions' cache managers read/write the same S3 bucket and DynamoDB table without per-region/least-privilege prefixing or condition keys. Compromising either regional Lambda yields read/write access to all cross-region snapshots and version metadata, allowing an attacker to restore a poisoned snapshot or roll back the DR region using data exfiltrated from the primary.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ElastiCache Global Datastore replication of poisoned data",
+   "components": [
+    "ElastiCache Global Datastore",
+    "Primary Cache",
+    "Replica Cache",
+    "Transit Gateway"
+   ],
+   "description": "Because automaticFailoverEnabled and cross-region replication are active, any data corruption, injected command, or ransomware-style FLUSHALL executed against the primary cache (enabled by the earlier unauthenticated-Redis issue) is automatically propagated to the DR replica, defeating the DR region's value as a clean recovery target.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "DynamoDB Global Table replication stream exposure",
+   "components": [
+    "DynamoDB Cache Metadata Global Table",
+    "DynamoDB Streams"
+   ],
+   "description": "Enabling NEW_AND_OLD_IMAGES streams for the global table for cross-region replication also creates an additional consumable data-plane surface; if IAM for stream consumers is not tightly scoped, an attacker with dynamodb:GetRecords/ListStreams in either region can read full version-history metadata (including cache key names/versions) revealing information about cached application data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of Redis command auditing / repudiation gap",
+   "components": [
+    "ElastiCache Primary/Replica Cache",
+    "CloudWatch Monitoring"
+   ],
+   "description": "Only CPU/metric-level CloudWatch monitoring is configured; there is no SLOWLOG/command audit or Redis Enterprise-style access logging. If a privileged party (compromised Lambda, insider with VPC access) issues destructive commands (FLUSHALL, CONFIG SET), there is no forensic trail to attribute the action, hampering incident response.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Predictable/guessable S3 backup bucket name enabling bucket-squatting or targeting",
+   "components": [
+    "S3 Backup Bucket"
+   ],
+   "description": "The bucket name is deterministically derived from appName, account ID, and region ({appName}-cache-backups-{account}-{region}). While account ID limits direct guessing, an attacker who learns the account ID (e.g., via leaked ARNs in CloudWatch/logs) can precisely target this bucket for S3 bucket policy misconfiguration scans or request smuggling attacks, and the bucket lacks an explicit deny-non-TLS / deny-cross-account policy statement.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No WAF on CloudFront distribution",
+   "components": [
+    "CloudFront",
+    "Application Load Balancer",
+    "Auto Scaling App Servers"
+   ],
+   "description": "The CloudFront distribution has no AWS WAFv2 WebACL attached, leaving the application tier exposed to L7 attacks (SQLi, credential stuffing, scraping, volumetric HTTP floods) that would otherwise be filtered at the edge before reaching app servers and, downstream, the Redis cache tier.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SSM-enabled app servers as pivot into cache tier",
+   "components": [
+    "Auto Scaling App Servers (EC2)",
+    "AmazonSSMManagedInstanceCore role",
+    "Cache Security Group"
+   ],
+   "description": "App servers are granted SSM Session Manager access and their security group has unauthenticated access to the Redis port (per threat #1). An attacker who compromises SSM credentials (e.g., via stolen IAM keys or a vulnerable instance role) can open a session directly on an app server and pivot into the cache tier, bypassing the ALB/CloudFront entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudWatch Dashboard information leakage",
+   "components": [
+    "CloudWatch Global Dashboard",
+    "ElastiCache cluster IDs"
+   ],
+   "description": "The dashboard embeds cache cluster replication-group IDs and regional topology for both primary and DR environments. Overly broad IAM read access to CloudWatch (e.g., a read-only role intended for a different team) would disclose internal architecture naming conventions and cluster identifiers useful for targeting reconnaissance.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Route53 hosted zone / CNAME hijack risk",
+   "components": [
+    "Route 53",
+    "CloudFront Distribution",
+    "Application Load Balancer"
+   ],
+   "description": "Latency-based and alias records point to CloudFront/ALB DNS names; if a regional ALB or CloudFront distribution is ever deleted/decommissioned without removing the corresponding Route 53 record, the dangling DNS entry becomes susceptible to subdomain takeover by an attacker who provisions a matching resource in the same account pattern or region.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "DoS via Auto Scaling exhaustion / cache connection storms",
+   "components": [
+    "Auto Scaling App Servers",
+    "Application Load Balancer",
+    "ElastiCache Primary Cache"
+   ],
+   "description": "appServerMaxCapacity defaults to only 2 instances with a hard ceiling; a traffic spike or deliberate request flood (especially via direct ALB access bypassing CloudFront, per earlier threat) can exhaust app-tier capacity and/or open excessive connections against the Redis primary (no maxclients/connection-pooling guard mentioned), degrading cache availability for legitimate traffic region-wide.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated Redis access within cache tier\", \"components\": [\"ElastiCache (Primary/Replica Cache)\", \"Cache Security Group\", \"App Server EC2/ASG\"], \"description\": \"The CfnReplicationGroup enables transit and at-rest encryption but sets no 'AuthToken', so Redis AUTH is never configured. Any host that can reach port 6379 on the cache security group (e.g. a compromised app server, SSM-accessed instance, or pivoted Lambda-in-VPC) can run arbitrary Redis commands (GET/SET/FLUSHALL/CONFIG) with no credential check.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Overly broad IAM permissions on Regional/Global Lambdas\", \"components\": [\"Regional Cache Manager Lambda\", \"Rollback Handler Lambda\", \"Version Control Lambda\", \"S3 Backup Bucket\", \"DynamoDB Cache Metadata Table\"], \"description\": \"The regional cache manager's policy grants elasticache:CreateSnapshot/ModifyReplicationGroup/DescribeReplicationGroups on resources:['*'], combined with grantReadWrite on the shared backup bucket and metadata table. A single compromised Lambda (via dependency/supply-chain bug in NodejsFunction bundling) can snapshot any cluster account-wide, exfiltrate backups to an attacker bucket, or tamper with version/rollback metadata used by every region.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Rollback Handler triggers cache poisoning / version rollback forgery\", \"components\": [\"Rollback Handler Lambda\", \"Regional Cache Manager Lambda\", \"DynamoDB Cache Metadata Table\"], \"description\": \"The rollback handler invokes both regional cache managers based on DynamoDB version records with no signature/integrity check on the version entries. An attacker who can write to the metadata table (via a compromised version-control Lambda or weak IAM) can craft a malicious 'rollback' that forces caches in both regions to serve stale or attacker-chosen data.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"SNS topic abuse to trigger health-check/rollback workflows\", \"components\": [\"SNS Cache Notifications Topic\", \"Health Check Lambda\", \"CloudWatch\"], \"description\": \"No explicit SNS topic policy is defined restricting Publish to CloudWatch Alarms/specific principals; the topic's default resource policy may allow same-account principals (or misconfigured cross-account access) to publish. An attacker with sns:Publish can flood/trigger the Health Check Lambda to cause unnecessary failover actions or mask real alerts (alert fatigue), undermining the health-check/rollback control loop.\", \"stride\": [\"Spoofing\", \"Denial of Service\", \"Repudiation\"]}, {\"name\": \"ALB direct-access bypass of CloudFront/WAF\", \"components\": [\"Application Load Balancer (West/East)\", \"CloudFront\", \"Route 53 latency record (app-latency.domain)\"], \"description\": \"The ALB security group opens port 80 to 0.0.0.0/0 and Route 53 publishes a separate latency-based 'app-latency' A record pointing directly at each regional ALB, bypassing CloudFront entirely. Because there is no WAF or CloudFront-only origin restriction (e.g., custom header check), attackers can hit the ALB directly in cleartext, bypassing edge caching, geo/rate controls, and TLS.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Cleartext CloudFront-to-origin traffic\", \"components\": [\"CloudFront\", \"Application Load Balancer\"], \"description\": \"CloudFront's origin policy is set to HTTP_ONLY, meaning all traffic between the CloudFront edge and the regional ALBs travels unencrypted. An attacker positioned on the AWS backbone path or exploiting a misrouted VPC/TGW configuration could intercept or tamper with session tokens, cache keys, or application data in transit.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Transit Gateway over-permissive route propagation enabling cross-region lateral movement\", \"components\": [\"Transit Gateway\", \"Primary VPC\", \"Secondary VPC\", \"Cache Security Group\"], \"description\": \"The TGW is created with defaultRouteTableAssociation/Propagation set to 'enable' for all attachments, meaning the primary and secondary VPCs (including isolated subnets hosting ElastiCache) are fully routable to each other with no segmentation. A foothold in the DR region's app tier can reach primary-region cache nodes directly via TGW, well beyond the intended replication-only traffic shown in the diagram.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Shared global backup bucket and metadata table as single point of compromise\", \"components\": [\"S3 Backup Bucket\", \"DynamoDB Cache Metadata Table\", \"Regional Cache Manager Lambda (both regions)\"], \"description\": \"Both regions' cache managers read/write the same S3 bucket and DynamoDB table without per-region/least-privilege prefixing or condition keys. Compromising either regional Lambda yields read/write access to all cross-region snapshots and version metadata, allowing an attacker to restore a poisoned snapshot or roll back the DR region using data exfiltrated from the primary.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"ElastiCache Global Datastore replication of poisoned data\", \"components\": [\"ElastiCache Global Datastore\", \"Primary Cache\", \"Replica Cache\", \"Transit Gateway\"], \"description\": \"Because automaticFailoverEnabled and cross-region replication are active, any data corruption, injected command, or ransomware-style FLUSHALL executed against the primary cache (enabled by the earlier unauthenticated-Redis issue) is automatically propagated to the DR replica, defeating the DR region's value as a clean recovery target.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"DynamoDB Global Table replication stream exposure\", \"components\": [\"DynamoDB Cache Metadata Global Table\", \"DynamoDB Streams\"], \"description\": \"Enabling NEW_AND_OLD_IMAGES streams for the global table for cross-region replication also creates an additional consumable data-plane surface; if IAM for stream consumers is not tightly scoped, an attacker with dynamodb:GetRecords/ListStreams in either region can read full version-history metadata (including cache key names/versions) revealing information about cached application data.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lack of Redis command auditing / repudiation gap\", \"components\": [\"ElastiCache Primary/Replica Cache\", \"CloudWatch Monitoring\"], \"description\": \"Only CPU/metric-level CloudWatch monitoring is configured; there is no SLOWLOG/command audit or Redis Enterprise-style access logging. If a privileged party (compromised Lambda, insider with VPC access) issues destructive commands (FLUSHALL, CONFIG SET), there is no forensic trail to attribute the action, hampering incident response.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Predictable/guessable S3 backup bucket name enabling bucket-squatting or targeting\", \"components\": [\"S3 Backup Bucket\"], \"description\": \"The bucket name is deterministically derived from appName, account ID, and region ({appName}-cache-backups-{account}-{region}). While account ID limits direct guessing, an attacker who learns the account ID (e.g., via leaked ARNs in CloudWatch/logs) can precisely target this bucket for S3 bucket policy misconfiguration scans or request smuggling attacks, and the bucket lacks an explicit deny-non-TLS / deny-cross-account policy statement.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"No WAF on CloudFront distribution\", \"components\": [\"CloudFront\", \"Application Load Balancer\", \"Auto Scaling App Servers\"], \"description\": \"The CloudFront distribution has no AWS WAFv2 WebACL attached, leaving the application tier exposed to L7 attacks (SQLi, credential stuffing, scraping, volumetric HTTP floods) that would otherwise be filtered at the edge before reaching app servers and, downstream, the Redis cache tier.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"SSM-enabled app servers as pivot into cache tier\", \"components\": [\"Auto Scaling App Servers (EC2)\", \"AmazonSSMManagedInstanceCore role\", \"Cache Security Group\"], \"description\": \"App servers are granted SSM Session Manager access and their security group has unauthenticated access to the Redis port (per threat #1). An attacker who compromises SSM credentials (e.g., via stolen IAM keys or a vulnerable instance role) can open a session directly on an app server and pivot into the cache tier, bypassing the ALB/CloudFront entirely.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"CloudWatch Dashboard information leakage\", \"components\": [\"CloudWatch Global Dashboard\", \"ElastiCache cluster IDs\"], \"description\": \"The dashboard embeds cache cluster replication-group IDs and regional topology for both primary and DR environments. Overly broad IAM read access to CloudWatch (e.g., a read-only role intended for a different team) would disclose internal architecture naming conventions and cluster identifiers useful for targeting reconnaissance.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Route53 hosted zone / CNAME hijack risk\", \"components\": [\"Route 53\", \"CloudFront Distribution\", \"Application Load Balancer\"], \"description\": \"Latency-based and alias records point to CloudFront/ALB DNS names; if a regional ALB or CloudFront distribution is ever deleted/decommissioned without removing the corresponding Route 53 record, the dangling DNS entry becomes susceptible to subdomain takeover by an attacker who provisions a matching resource in the same account pattern or region.\", \"stride\": [\"Spoofing\"]}, {\"name\": \"DoS via Auto Scaling exhaustion / cache connection storms\", \"components\": [\"Auto Scaling App Servers\", \"Application Load Balancer\", \"ElastiCache Primary Cache\"], \"description\": \"appServerMaxCapacity defaults to only 2 instances with a hard ceiling; a traffic spike or deliberate request flood (especially via direct ALB access bypassing CloudFront, per earlier threat) can exhaust app-tier capacity and/or open excessive connections against the Redis primary (no maxclients/connection-pooling guard mentioned), degrading cache availability for legitimate traffic region-wide.\", \"stride\": [\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 19778,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5730,
+    "output_tokens_details": {
+     "thinking_tokens": 1927
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 19778,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5730,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 19778,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 19778
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

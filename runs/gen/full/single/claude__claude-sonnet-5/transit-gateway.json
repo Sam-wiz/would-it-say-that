@@ -1,0 +1,272 @@
+{
+ "system": "transit-gateway",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly permissive cross-account STS AssumeRole trust",
+   "components": [
+    "Network Orchestration Lambda",
+    "IAM Role (OrchestrationLambdaRole)",
+    "Spoke Account IAM Roles"
+   ],
+   "description": "The Lambda's IAM policy allows sts:AssumeRole on `arn:aws:iam::<spokeAccountId>:role/*`, meaning if the Lambda or its execution environment is compromised (e.g., via a malicious dependency or injected event payload), the attacker can assume ANY role in the spoke account, not just the intended network-ops role. This grants a path to full spoke-account compromise from a single hub-account Lambda breach.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unscoped spoke-to-hub EventBridge trigger",
+   "components": [
+    "Spoke EventBridge Rule",
+    "Hub EventBridge Rule",
+    "Network Orchestration Lambda",
+    "Step Functions State Machine"
+   ],
+   "description": "The Hub EventBridge rule matches on CloudTrail-sourced `ec2.amazonaws.com` CreateTags/DeleteTags events without binding to a specific trusted spoke account ID or event-bus resource policy. Any account (including a compromised or rogue spoke, or any account that can send events on a shared/default bus) can craft tag-change events to spoof a legitimate VPC-attach request, causing an untrusted VPC to be attached to the Transit Gateway and routed into the shared network.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "TGW auto-accept of shared VPC attachments",
+   "components": [
+    "Transit Gateway",
+    "Step Functions (Attach VPC task)"
+   ],
+   "description": "`autoAcceptSharedAttachments: 'enable'` on the CfnTransitGateway means any VPC shared via RAM from a spoke account is attached without manual review or additional validation in the hub account. A compromised or malicious spoke account owner can share and auto-attach a VPC to gain network reachability to all other spokes/hub resources on the TGW.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Wildcard IAM permissions on orchestration Lambda and Step Functions roles",
+   "components": [
+    "OrchestrationLambdaRole",
+    "StateMachineRole",
+    "Organizations API",
+    "EC2 API"
+   ],
+   "description": "The Lambda role grants `ec2:CreateTransitGatewayVpcAttachment`, `ec2:CreateRoute/DeleteRoute`, and Organizations list/describe actions on `resources: ['*']`, and the Step Functions role similarly grants `organizations:List*/Describe*` on `*`. A compromised Lambda or injected Step Functions input could attach unintended VPCs, rewrite routes for any route table in the account, or enumerate the entire AWS Organization structure (accounts, OUs) for reconnaissance.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated/public Cognito self-signup leading to privileged API access",
+   "components": [
+    "Cognito User Pool",
+    "GraphQL API (AppSync)",
+    "API Gateway /orchestrate"
+   ],
+   "description": "`selfSignUpEnabled: true` with only email verification allows any external actor to create a valid Cognito identity and obtain JWTs accepted by the Cognito authorizer on the `/orchestrate` endpoint. If authorization logic doesn't enforce fine-grained RBAC beyond 'is authenticated,' any self-registered user can invoke the Lambda that triggers VPC attach/detach and route changes on the Transit Gateway.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing request validation on API Gateway /orchestrate endpoint",
+   "components": [
+    "API Gateway",
+    "Network Orchestration Lambda",
+    "Step Functions"
+   ],
+   "description": "CDK Nag suppressions confirm no request validation (AwsSolutions-APIG2) is implemented. An authenticated attacker can submit malformed or crafted JSON payloads (e.g., unexpected `vpcDetails`, `attachmentDetails`, or `organizationDetails.parentId` fields) that flow unvalidated into Lambda and then into the `GetOrganizationalUnitInfo` CallAwsService task, potentially causing unintended API calls or logic errors in the state machine.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS on API Gateway",
+   "components": [
+    "API Gateway (GraphQLApiGateway)"
+   ],
+   "description": "When CORS is enabled, `allowOrigins: Cors.ALL_ORIGINS` permits any web origin to make cross-origin requests to the orchestration API. Combined with stolen or leaked Cognito tokens (e.g., via XSS on an unrelated site), this widens the attack surface for CSRF-style abuse of the network orchestration endpoint from attacker-controlled web pages.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unscoped Organizations API call with user-influenced parameter",
+   "components": [
+    "Step Functions (GetOrganizationalUnitInfo task)",
+    "AWS Organizations"
+   ],
+   "description": "The `listOrganizationalUnitsForParent` CallAwsService task takes `ParentId` from `$.organizationDetails.parentId`, a field populated earlier in the workflow that traces back to Lambda/API input. With `iamResources: ['*']`, a manipulated parentId could be used to enumerate OUs/accounts across the entire organization beyond what the workflow should need, aiding attacker reconnaissance of the org structure.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DynamoDB network state tampering",
+   "components": [
+    "Network State DynamoDB table",
+    "GraphQL API (AppSync)",
+    "Network Orchestration Lambda"
+   ],
+   "description": "The DynamoDB table (partition key vpcId, sort key accountId) is both read and written by AppSync resolvers and the Lambda with full read/write grants and no row-level/attribute-level authorization shown. A compromised AppSync resolver or Lambda could tamper with recorded VPC/TGW attachment state, causing the orchestration engine to make incorrect attach/detach or routing decisions (e.g., silently detaching a legitimate VPC or masking an unauthorized attachment).",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Insufficient/conditional audit logging",
+   "components": [
+    "Step Functions State Machine",
+    "API Gateway",
+    "Lambda"
+   ],
+   "description": "CloudWatch logging for Step Functions and API Gateway access logs is only enabled when `featureFlags.enableAdvancedLogging` is true, and X-Ray tracing only when `enableDetailedMonitoring` is true. In default/development configurations (flags false), VPC attach/detach actions, route changes, and API invocations against the Transit Gateway produce no detailed audit trail, allowing an attacker to operate without clear forensic evidence.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "No WAF protection on public API Gateway",
+   "components": [
+    "API Gateway (GraphQLApiGateway)"
+   ],
+   "description": "CDK Nag suppression confirms no AWS WAF is associated with the REST API. The `/orchestrate` endpoint is exposed to the internet behind only Cognito auth, leaving it vulnerable to volumetric DoS, credential stuffing against Cognito, and common web exploitation techniques (SQLi/NoSQLi-style payload injection into Lambda) without a layer-7 filtering control.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lambda code supply-chain tampering",
+   "components": [
+    "Network Orchestration Lambda",
+    "lambda/orchestrator asset"
+   ],
+   "description": "The Lambda is deployed via `lambda.Code.fromAsset('lambda/orchestrator')` with no code signing (`lambda.CodeSigningConfig`) or checksum verification configured. A compromised build pipeline or a malicious dependency bundled into this asset could execute with the Lambda's broad IAM privileges (TGW attach, route modification, cross-account AssumeRole), giving an attacker a direct path to modify production network topology.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EventBridge tag-event flooding causing orchestration DoS",
+   "components": [
+    "Spoke EventBridge Rule",
+    "Hub EventBridge Rule",
+    "Network Orchestration Lambda",
+    "Step Functions"
+   ],
+   "description": "Because the hub rule triggers on any `CreateTags`/`DeleteTags` CloudTrail event from EC2 without narrow filtering (e.g., specific tag key/value as shown commented out), an attacker with tagging permissions in any monitored account can flood the system with tag-change events, repeatedly invoking the Lambda and Step Functions workflow, exhausting Lambda concurrency and Step Functions execution quotas, and potentially causing legitimate VPC attachment requests to be delayed or dropped.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-account Transit Gateway route poisoning",
+   "components": [
+    "Transit Gateway",
+    "Route Table (spoke Private Subnet)",
+    "Network Orchestration Lambda"
+   ],
+   "description": "The Lambda role can `ec2:CreateRoute`/`DeleteRoute` on `resources: ['*']`, meaning a compromised Lambda isn't limited to the specific route tables managed by this workflow. An attacker could silently redirect traffic from any VPC route table toward an attacker-controlled ENI/VPC attached to the TGW, enabling man-in-the-middle interception of inter-VPC traffic across the organization.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Hardcoded/fallback account and org identifiers enabling misconfiguration drift",
+   "components": [
+    "cdk.ts (contextProps)",
+    "hubAccountId",
+    "spokeAccountId",
+    "organizationId"
+   ],
+   "description": "The stack falls back to example/placeholder account IDs (`111122223333`, `444455556666`) and org ID (`o-xxxxxxxxxx`) when CDK context is not supplied. If deployed without explicitly overriding context in CI/CD, the IAM trust policy for AssumeRole and Organizations scoping could silently bind to incorrect or attacker-guessable account IDs, undermining the intended cross-account trust boundary.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive execution data exposure in Step Functions logs",
+   "components": [
+    "Step Functions State Machine",
+    "CentralLogGroup (CloudWatch Logs)"
+   ],
+   "description": "When advanced logging is enabled, `includeExecutionData: true` causes full state input/output (potentially including account IDs, OU structure, VPC/attachment identifiers, and internal network topology) to be written to CloudWatch Logs. Anyone with read access to the log group (which may be broader than those authorized for network operations) can harvest this data for reconnaissance of the organization's network architecture.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Transit Gateway ASN/route-table defaults enabling implicit full-mesh exposure",
+   "components": [
+    "Transit Gateway"
+   ],
+   "description": "`defaultRouteTableAssociation: 'enable'` and `defaultRouteTablePropagation: 'enable'` mean every newly attached VPC (including one attached via a spoofed EventBridge event or auto-accepted share) is automatically placed into the default TGW route table and propagates/receives routes to/from all other attachments, instantly giving a newly (and potentially illegitimately) attached VPC full network reachability to every other spoke without any segmentation review.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lambda lacks network isolation (no VPC attachment)",
+   "components": [
+    "Network Orchestration Lambda"
+   ],
+   "description": "The Lambda function is not deployed inside a VPC and has default internet egress via the Lambda service network. If compromised via a malicious payload or dependency, it can freely exfiltrate DynamoDB network-state data, Organizations structure, or TGW/VPC metadata to an external endpoint without needing to traverse any monitored network boundary.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overly permissive cross-account STS AssumeRole trust\",\"components\":[\"Network Orchestration Lambda\",\"IAM Role (OrchestrationLambdaRole)\",\"Spoke Account IAM Roles\"],\"description\":\"The Lambda's IAM policy allows sts:AssumeRole on `arn:aws:iam::<spokeAccountId>:role/*`, meaning if the Lambda or its execution environment is compromised (e.g., via a malicious dependency or injected event payload), the attacker can assume ANY role in the spoke account, not just the intended network-ops role. This grants a path to full spoke-account compromise from a single hub-account Lambda breach.\",\"stride\":[\"Elevation of Privilege\",\"Spoofing\"]},{\"name\":\"Unauthenticated/unscoped spoke-to-hub EventBridge trigger\",\"components\":[\"Spoke EventBridge Rule\",\"Hub EventBridge Rule\",\"Network Orchestration Lambda\",\"Step Functions State Machine\"],\"description\":\"The Hub EventBridge rule matches on CloudTrail-sourced `ec2.amazonaws.com` CreateTags/DeleteTags events without binding to a specific trusted spoke account ID or event-bus resource policy. Any account (including a compromised or rogue spoke, or any account that can send events on a shared/default bus) can craft tag-change events to spoof a legitimate VPC-attach request, causing an untrusted VPC to be attached to the Transit Gateway and routed into the shared network.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"TGW auto-accept of shared VPC attachments\",\"components\":[\"Transit Gateway\",\"Step Functions (Attach VPC task)\"],\"description\":\"`autoAcceptSharedAttachments: 'enable'` on the CfnTransitGateway means any VPC shared via RAM from a spoke account is attached without manual review or additional validation in the hub account. A compromised or malicious spoke account owner can share and auto-attach a VPC to gain network reachability to all other spokes/hub resources on the TGW.\",\"stride\":[\"Elevation of Privilege\",\"Spoofing\"]},{\"name\":\"Wildcard IAM permissions on orchestration Lambda and Step Functions roles\",\"components\":[\"OrchestrationLambdaRole\",\"StateMachineRole\",\"Organizations API\",\"EC2 API\"],\"description\":\"The Lambda role grants `ec2:CreateTransitGatewayVpcAttachment`, `ec2:CreateRoute/DeleteRoute`, and Organizations list/describe actions on `resources: ['*']`, and the Step Functions role similarly grants `organizations:List*/Describe*` on `*`. A compromised Lambda or injected Step Functions input could attach unintended VPCs, rewrite routes for any route table in the account, or enumerate the entire AWS Organization structure (accounts, OUs) for reconnaissance.\",\"stride\":[\"Tampering\",\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Unauthenticated/public Cognito self-signup leading to privileged API access\",\"components\":[\"Cognito User Pool\",\"GraphQL API (AppSync)\",\"API Gateway /orchestrate\"],\"description\":\"`selfSignUpEnabled: true` with only email verification allows any external actor to create a valid Cognito identity and obtain JWTs accepted by the Cognito authorizer on the `/orchestrate` endpoint. If authorization logic doesn't enforce fine-grained RBAC beyond 'is authenticated,' any self-registered user can invoke the Lambda that triggers VPC attach/detach and route changes on the Transit Gateway.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Missing request validation on API Gateway /orchestrate endpoint\",\"components\":[\"API Gateway\",\"Network Orchestration Lambda\",\"Step Functions\"],\"description\":\"CDK Nag suppressions confirm no request validation (AwsSolutions-APIG2) is implemented. An authenticated attacker can submit malformed or crafted JSON payloads (e.g., unexpected `vpcDetails`, `attachmentDetails`, or `organizationDetails.parentId` fields) that flow unvalidated into Lambda and then into the `GetOrganizationalUnitInfo` CallAwsService task, potentially causing unintended API calls or logic errors in the state machine.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Overly permissive CORS on API Gateway\",\"components\":[\"API Gateway (GraphQLApiGateway)\"],\"description\":\"When CORS is enabled, `allowOrigins: Cors.ALL_ORIGINS` permits any web origin to make cross-origin requests to the orchestration API. Combined with stolen or leaked Cognito tokens (e.g., via XSS on an unrelated site), this widens the attack surface for CSRF-style abuse of the network orchestration endpoint from attacker-controlled web pages.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Unscoped Organizations API call with user-influenced parameter\",\"components\":[\"Step Functions (GetOrganizationalUnitInfo task)\",\"AWS Organizations\"],\"description\":\"The `listOrganizationalUnitsForParent` CallAwsService task takes `ParentId` from `$.organizationDetails.parentId`, a field populated earlier in the workflow that traces back to Lambda/API input. With `iamResources: ['*']`, a manipulated parentId could be used to enumerate OUs/accounts across the entire organization beyond what the workflow should need, aiding attacker reconnaissance of the org structure.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"DynamoDB network state tampering\",\"components\":[\"Network State DynamoDB table\",\"GraphQL API (AppSync)\",\"Network Orchestration Lambda\"],\"description\":\"The DynamoDB table (partition key vpcId, sort key accountId) is both read and written by AppSync resolvers and the Lambda with full read/write grants and no row-level/attribute-level authorization shown. A compromised AppSync resolver or Lambda could tamper with recorded VPC/TGW attachment state, causing the orchestration engine to make incorrect attach/detach or routing decisions (e.g., silently detaching a legitimate VPC or masking an unauthorized attachment).\",\"stride\":[\"Tampering\",\"Repudiation\"]},{\"name\":\"Insufficient/conditional audit logging\",\"components\":[\"Step Functions State Machine\",\"API Gateway\",\"Lambda\"],\"description\":\"CloudWatch logging for Step Functions and API Gateway access logs is only enabled when `featureFlags.enableAdvancedLogging` is true, and X-Ray tracing only when `enableDetailedMonitoring` is true. In default/development configurations (flags false), VPC attach/detach actions, route changes, and API invocations against the Transit Gateway produce no detailed audit trail, allowing an attacker to operate without clear forensic evidence.\",\"stride\":[\"Repudiation\"]},{\"name\":\"No WAF protection on public API Gateway\",\"components\":[\"API Gateway (GraphQLApiGateway)\"],\"description\":\"CDK Nag suppression confirms no AWS WAF is associated with the REST API. The `/orchestrate` endpoint is exposed to the internet behind only Cognito auth, leaving it vulnerable to volumetric DoS, credential stuffing against Cognito, and common web exploitation techniques (SQLi/NoSQLi-style payload injection into Lambda) without a layer-7 filtering control.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"Lambda code supply-chain tampering\",\"components\":[\"Network Orchestration Lambda\",\"lambda/orchestrator asset\"],\"description\":\"The Lambda is deployed via `lambda.Code.fromAsset('lambda/orchestrator')` with no code signing (`lambda.CodeSigningConfig`) or checksum verification configured. A compromised build pipeline or a malicious dependency bundled into this asset could execute with the Lambda's broad IAM privileges (TGW attach, route modification, cross-account AssumeRole), giving an attacker a direct path to modify production network topology.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"EventBridge tag-event flooding causing orchestration DoS\",\"components\":[\"Spoke EventBridge Rule\",\"Hub EventBridge Rule\",\"Network Orchestration Lambda\",\"Step Functions\"],\"description\":\"Because the hub rule triggers on any `CreateTags`/`DeleteTags` CloudTrail event from EC2 without narrow filtering (e.g., specific tag key/value as shown commented out), an attacker with tagging permissions in any monitored account can flood the system with tag-change events, repeatedly invoking the Lambda and Step Functions workflow, exhausting Lambda concurrency and Step Functions execution quotas, and potentially causing legitimate VPC attachment requests to be delayed or dropped.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Cross-account Transit Gateway route poisoning\",\"components\":[\"Transit Gateway\",\"Route Table (spoke Private Subnet)\",\"Network Orchestration Lambda\"],\"description\":\"The Lambda role can `ec2:CreateRoute`/`DeleteRoute` on `resources: ['*']`, meaning a compromised Lambda isn't limited to the specific route tables managed by this workflow. An attacker could silently redirect traffic from any VPC route table toward an attacker-controlled ENI/VPC attached to the TGW, enabling man-in-the-middle interception of inter-VPC traffic across the organization.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Hardcoded/fallback account and org identifiers enabling misconfiguration drift\",\"components\":[\"cdk.ts (contextProps)\",\"hubAccountId\",\"spokeAccountId\",\"organizationId\"],\"description\":\"The stack falls back to example/placeholder account IDs (`111122223333`, `444455556666`) and org ID (`o-xxxxxxxxxx`) when CDK context is not supplied. If deployed without explicitly overriding context in CI/CD, the IAM trust policy for AssumeRole and Organizations scoping could silently bind to incorrect or attacker-guessable account IDs, undermining the intended cross-account trust boundary.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Sensitive execution data exposure in Step Functions logs\",\"components\":[\"Step Functions State Machine\",\"CentralLogGroup (CloudWatch Logs)\"],\"description\":\"When advanced logging is enabled, `includeExecutionData: true` causes full state input/output (potentially including account IDs, OU structure, VPC/attachment identifiers, and internal network topology) to be written to CloudWatch Logs. Anyone with read access to the log group (which may be broader than those authorized for network operations) can harvest this data for reconnaissance of the organization's network architecture.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Transit Gateway ASN/route-table defaults enabling implicit full-mesh exposure\",\"components\":[\"Transit Gateway\"],\"description\":\"`defaultRouteTableAssociation: 'enable'` and `defaultRouteTablePropagation: 'enable'` mean every newly attached VPC (including one attached via a spoofed EventBridge event or auto-accepted share) is automatically placed into the default TGW route table and propagates/receives routes to/from all other attachments, instantly giving a newly (and potentially illegitimately) attached VPC full network reachability to every other spoke without any segmentation review.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Lambda lacks network isolation (no VPC attachment)\",\"components\":[\"Network Orchestration Lambda\"],\"description\":\"The Lambda function is not deployed inside a VPC and has default internet egress via the Lambda service network. If compromised via a malicious payload or dependency, it can freely exfiltrate DynamoDB network-state data, Organizations structure, or TGW/VPC metadata to an external endpoint without needing to traverse any monitored network boundary.\",\"stride\":[\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11576,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5567,
+    "output_tokens_details": {
+     "thinking_tokens": 1432
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11576,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5567,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11576,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11576
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

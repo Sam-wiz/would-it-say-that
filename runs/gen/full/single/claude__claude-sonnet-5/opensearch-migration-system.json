@@ -1,0 +1,289 @@
+{
+ "system": "opensearch-migration-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated public exposure of Migration Management Console",
+   "components": [
+    "ALB (mgmtConsoleService.loadBalancer)",
+    "Migration Management Console (ECS/Fargate)",
+    "Source Cluster",
+    "Target Cluster"
+   ],
+   "description": "The CDK stack sets `publicLoadBalancer: true` for the Migration Management Console with no Cognito/IAM/OIDC authentication configured on the listener. Anyone who can reach the ALB DNS name can invoke RFS migration jobs, trigger snapshot/restore operations against the source and target OpenSearch domains, or manipulate the Traffic Replayer, effectively gaining control-plane access to two production clusters.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Single overprivileged shared IAM task role across all services",
+   "components": [
+    "ecsTaskRole",
+    "Migration Management Console",
+    "Traffic Capture Proxy",
+    "Traffic Replayer"
+   ],
+   "description": "One `ecsTaskRole` is attached to the Proxy, Management Console and Replayer tasks and grants `es:ESHttpPost/Put/Get` on both the source and target domains, MSK cluster admin actions, and broad S3 access. Compromising the least-privileged component (e.g., the internet-facing Traffic Capture Proxy via its sample container image) grants the attacker the same reach into both OpenSearch accounts and the snapshot bucket as the migration console itself.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive S3 bucket policy on snapshot storage",
+   "components": [
+    "Snapshot Storage (S3)",
+    "ecsTaskRole"
+   ],
+   "description": "The inline policy grants `s3:ListBucket/GetObject/PutObject/DeleteObject` on `arn:aws:s3:::*/*`, not scoped to the snapshot bucket. Any task using this role (including the lower-trust Proxy) can read, overwrite, or delete objects in any bucket in the account, enabling exfiltration of unrelated sensitive data or destruction of migration snapshots.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unencrypted HTTP listener on public ALB",
+   "components": [
+    "Application Load Balancer",
+    "Migration Management Console"
+   ],
+   "description": "The ALB listener is configured on port 80 with no ACM certificate or HTTPS redirect enabled (commented out in code). Credentials, session tokens, and migration commands sent to the console traverse the network in plaintext, allowing on-path attackers to intercept or inject admin commands (e.g., trigger a bogus RFS run or delete snapshots).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive production traffic captured into Kafka without guaranteed encryption",
+   "components": [
+    "Traffic Capture Proxy",
+    "Amazon MSK (Kafka Cluster)",
+    "Traffic Replayer"
+   ],
+   "description": "The Traffic Capture Proxy mirrors live source-cluster requests (which may include auth headers, API keys, or PII in query bodies) into the MSK topic `captured-traffic`. If `enableEncryptionInTransit`/`enableEncryptionAtRest` feature flags are set false, broker traffic reverts to PLAINTEXT and at-rest encryption uses only the default AWS managed key, exposing captured credentials/PII to anyone with network or storage access to the broker.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Replay of captured authentication material against Target Cluster",
+   "components": [
+    "Traffic Replayer",
+    "Amazon MSK",
+    "Target Cluster (OpenSearch)"
+   ],
+   "description": "The Replayer consumes raw captured HTTP traffic from Kafka and resends it to the Target OpenSearch domain, including any original auth cookies/tokens embedded in the captured requests. If those credentials are still valid, this effectively replays authenticated sessions against the target account's cluster outside the original user's control, enabling unauthorized actions or lateral movement into the target account.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Untrusted/placeholder container images without supply-chain controls",
+   "components": [
+    "Traffic Capture Proxy",
+    "Migration Management Console",
+    "Traffic Replayer (ECS tasks)"
+   ],
+   "description": "All three ECS services reference `amazon/amazon-ecs-sample` as a placeholder image pulled from a public registry with no image signing, ECR scanning, or pinned digest. An attacker who can influence the registry/tag (or a supply-chain compromise of whatever real image replaces it) can get malicious code executed with the broad `ecsTaskRole` permissions across both OpenSearch accounts.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing/ill-defined cross-account trust boundary for OpenSearch access",
+   "components": [
+    "ecsTaskRole",
+    "Source Cluster (Source Account)",
+    "Target Cluster (Target Account)"
+   ],
+   "description": "The migration account's task role is granted `es:ESHttpPost/Put/Get` directly on domain ARNs in the source and target accounts, but the stack's own TODOs admit the reciprocal trust roles in those accounts aren't yet defined with least privilege. This blind spot can result in either overly broad cross-account trust policies being hand-configured later, or migration-account compromise directly yielding unaudited write access to customer production search clusters in two separate AWS accounts.",
+   "stride": [
+    "Elevation of Privilege",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Broad MSK IAM permissions including AlterCluster and wildcard bootstrap discovery",
+   "components": [
+    "ecsTaskRole",
+    "Amazon MSK (Kafka Cluster)"
+   ],
+   "description": "The task role is granted `kafka-cluster:AlterCluster` and `kafka:GetBootstrapBrokers` on resource `*` in addition to topic read/write. A compromised ECS task (e.g., the Proxy) could reconfigure the MSK cluster itself (e.g., disable logging, change broker config) rather than being limited to producing/consuming the `captured-traffic` topic.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No WAF/Shield Advanced on internet-facing ALB despite DoS risk",
+   "components": [
+    "Application Load Balancer",
+    "Migration Management Console",
+    "Traffic Capture Proxy"
+   ],
+   "description": "Although the diagram includes a Shield icon, the CDK stack does not attach AWS WAF or Shield Advanced to the public ALB. Volumetric or application-layer floods (e.g., repeated RFS trigger calls or large snapshot requests) can exhaust ECS/Fargate capacity or drive up cost, degrading the migration pipeline and potentially the source/target clusters via amplified backend calls.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs capturing full request/response bodies with sensitive data",
+   "components": [
+    "CloudWatch Logs",
+    "Traffic Capture Proxy",
+    "Traffic Replayer",
+    "Amazon MSK"
+   ],
+   "description": "Log groups for the Proxy, Replayer, and MSK broker logs likely capture full captured HTTP payloads and Kafka activity, including any PII or credentials present in source cluster queries. With default log group ACLs (any principal with `logs:GetLogEvents` in the account) and one-month retention but no redaction/encryption-at-rest with CMK, this becomes a secondary, less-guarded copy of sensitive data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Path-based routing exposing internal Proxy target group on shared public ALB",
+   "components": [
+    "Application Load Balancer",
+    "Traffic Capture Proxy",
+    "listener rule /proxy/*"
+   ],
+   "description": "The same public listener used for the Management Console also routes `/proxy/*` to the Traffic Capture Proxy's target group with no additional authentication layer specific to that path. An external attacker can directly reach the traffic-capture ingestion path meant only for internal source-cluster mirroring, potentially injecting crafted traffic into the Kafka pipeline or probing the proxy's internal API.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "MSK security group allows broad ECS-to-broker access on Kafka port",
+   "components": [
+    "mskSg",
+    "ecsSg",
+    "Amazon MSK"
+   ],
+   "description": "The MSK security group ingress rule allows the entire `ecsSg` (shared by Proxy, Console, and Replayer tasks) to reach port 9092, rather than scoping per-service least-privilege network paths. Any one compromised ECS task in that security group \u2014 even one that shouldn't need Kafka access \u2014 can directly connect to brokers and read/write the captured-traffic topic.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Feature-flag driven encryption can be silently disabled",
+   "components": [
+    "S3 Snapshot Storage",
+    "Amazon MSK",
+    "featureFlags config"
+   ],
+   "description": "`enableEncryptionAtRest`/`enableEncryptionInTransit` are simple boolean context flags; if misconfigured (e.g., defaulted to false in a given deployment context, or overridden via `cdk.json`), the snapshot bucket becomes `UNENCRYPTED` and MSK reverts to `PLAINTEXT` client-broker communication with no enforced guardrail or policy check preventing this at deploy time.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Stack outputs leak sensitive endpoint and role information",
+   "components": [
+    "CfnOutput (ManagementConsoleUrl, SnapshotBucketName, MskClusterArn, EcsTaskRoleArn)"
+   ],
+   "description": "CloudFormation outputs publish the ALB DNS name, snapshot bucket name, MSK cluster ARN, and the exact ECS task role ARN. Anyone with read access to the CloudFormation stack (or who finds these in build logs/CI output) gains reconnaissance data that materially aids targeting of the public console and crafting of policies to assume/confuse the task role.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No message/topic-level authorization in Kafka beyond IAM SASL",
+   "components": [
+    "Amazon MSK",
+    "Traffic Capture Proxy",
+    "Traffic Replayer"
+   ],
+   "description": "Client authentication is enabled via SASL/IAM, but no fine-grained Kafka ACLs are defined restricting the Proxy to produce-only and the Replayer to consume-only on the `captured-traffic` topic. A compromised Replayer task could use its IAM-authenticated session to produce forged messages into the topic that get played into the Target Cluster as if they were legitimate captured traffic.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Insufficient repudiation controls for migration actions",
+   "components": [
+    "Migration Management Console",
+    "Source Cluster",
+    "Target Cluster",
+    "CloudWatch Logs"
+   ],
+   "description": "RFS-triggered snapshot/restore and replay actions initiated from the console are logged only to generic CloudWatch log groups without structured audit trails or CloudTrail data events for ES/S3/MSK API calls tied to a specific authenticated user. This makes it hard to attribute who initiated a destructive or unauthorized migration action, especially given the console has no built-in auth to begin with.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lack of resource-level IAM scoping on cross-account ES actions",
+   "components": [
+    "ecsTaskRole",
+    "Source Cluster",
+    "Target Cluster"
+   ],
+   "description": "The `mgmtConsolePolicy` grants `es:ESHttpPost/Put/Get` with a wildcard path (`/*`) on both domain ARNs rather than scoping to specific indices or APIs needed for migration (e.g., `_snapshot`, `_reindex`). This lets a compromised task issue arbitrary OpenSearch REST calls (including destructive index deletes or security-plugin changes) against both the source and target production clusters.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service via unbounded Traffic Capture Proxy mirroring",
+   "components": [
+    "Traffic Capture Proxy",
+    "Source Cluster",
+    "Amazon MSK"
+   ],
+   "description": "Since the Proxy sits inline forwarding client traffic to the Source Cluster while also mirroring to Kafka, a volumetric attack or malformed-request flood directed at the proxy can simultaneously degrade the production Source Cluster's availability and overwhelm the MSK cluster/replayer pipeline, with only a single CPU-based CloudWatch alarm (no auto-scaling policy) to react.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Unauthenticated public exposure of Migration Management Console\",\"components\":[\"ALB (mgmtConsoleService.loadBalancer)\",\"Migration Management Console (ECS/Fargate)\",\"Source Cluster\",\"Target Cluster\"],\"description\":\"The CDK stack sets `publicLoadBalancer: true` for the Migration Management Console with no Cognito/IAM/OIDC authentication configured on the listener. Anyone who can reach the ALB DNS name can invoke RFS migration jobs, trigger snapshot/restore operations against the source and target OpenSearch domains, or manipulate the Traffic Replayer, effectively gaining control-plane access to two production clusters.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Single overprivileged shared IAM task role across all services\",\"components\":[\"ecsTaskRole\",\"Migration Management Console\",\"Traffic Capture Proxy\",\"Traffic Replayer\"],\"description\":\"One `ecsTaskRole` is attached to the Proxy, Management Console and Replayer tasks and grants `es:ESHttpPost/Put/Get` on both the source and target domains, MSK cluster admin actions, and broad S3 access. Compromising the least-privileged component (e.g., the internet-facing Traffic Capture Proxy via its sample container image) grants the attacker the same reach into both OpenSearch accounts and the snapshot bucket as the migration console itself.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"Overly permissive S3 bucket policy on snapshot storage\",\"components\":[\"Snapshot Storage (S3)\",\"ecsTaskRole\"],\"description\":\"The inline policy grants `s3:ListBucket/GetObject/PutObject/DeleteObject` on `arn:aws:s3:::*/*`, not scoped to the snapshot bucket. Any task using this role (including the lower-trust Proxy) can read, overwrite, or delete objects in any bucket in the account, enabling exfiltration of unrelated sensitive data or destruction of migration snapshots.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Unencrypted HTTP listener on public ALB\",\"components\":[\"Application Load Balancer\",\"Migration Management Console\"],\"description\":\"The ALB listener is configured on port 80 with no ACM certificate or HTTPS redirect enabled (commented out in code). Credentials, session tokens, and migration commands sent to the console traverse the network in plaintext, allowing on-path attackers to intercept or inject admin commands (e.g., trigger a bogus RFS run or delete snapshots).\",\"stride\":[\"Spoofing\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Sensitive production traffic captured into Kafka without guaranteed encryption\",\"components\":[\"Traffic Capture Proxy\",\"Amazon MSK (Kafka Cluster)\",\"Traffic Replayer\"],\"description\":\"The Traffic Capture Proxy mirrors live source-cluster requests (which may include auth headers, API keys, or PII in query bodies) into the MSK topic `captured-traffic`. If `enableEncryptionInTransit`/`enableEncryptionAtRest` feature flags are set false, broker traffic reverts to PLAINTEXT and at-rest encryption uses only the default AWS managed key, exposing captured credentials/PII to anyone with network or storage access to the broker.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Replay of captured authentication material against Target Cluster\",\"components\":[\"Traffic Replayer\",\"Amazon MSK\",\"Target Cluster (OpenSearch)\"],\"description\":\"The Replayer consumes raw captured HTTP traffic from Kafka and resends it to the Target OpenSearch domain, including any original auth cookies/tokens embedded in the captured requests. If those credentials are still valid, this effectively replays authenticated sessions against the target account's cluster outside the original user's control, enabling unauthorized actions or lateral movement into the target account.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Untrusted/placeholder container images without supply-chain controls\",\"components\":[\"Traffic Capture Proxy\",\"Migration Management Console\",\"Traffic Replayer (ECS tasks)\"],\"description\":\"All three ECS services reference `amazon/amazon-ecs-sample` as a placeholder image pulled from a public registry with no image signing, ECR scanning, or pinned digest. An attacker who can influence the registry/tag (or a supply-chain compromise of whatever real image replaces it) can get malicious code executed with the broad `ecsTaskRole` permissions across both OpenSearch accounts.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Missing/ill-defined cross-account trust boundary for OpenSearch access\",\"components\":[\"ecsTaskRole\",\"Source Cluster (Source Account)\",\"Target Cluster (Target Account)\"],\"description\":\"The migration account's task role is granted `es:ESHttpPost/Put/Get` directly on domain ARNs in the source and target accounts, but the stack's own TODOs admit the reciprocal trust roles in those accounts aren't yet defined with least privilege. This blind spot can result in either overly broad cross-account trust policies being hand-configured later, or migration-account compromise directly yielding unaudited write access to customer production search clusters in two separate AWS accounts.\",\"stride\":[\"Elevation of Privilege\",\"Repudiation\"]},{\"name\":\"Broad MSK IAM permissions including AlterCluster and wildcard bootstrap discovery\",\"components\":[\"ecsTaskRole\",\"Amazon MSK (Kafka Cluster)\"],\"description\":\"The task role is granted `kafka-cluster:AlterCluster` and `kafka:GetBootstrapBrokers` on resource `*` in addition to topic read/write. A compromised ECS task (e.g., the Proxy) could reconfigure the MSK cluster itself (e.g., disable logging, change broker config) rather than being limited to producing/consuming the `captured-traffic` topic.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"No WAF/Shield Advanced on internet-facing ALB despite DoS risk\",\"components\":[\"Application Load Balancer\",\"Migration Management Console\",\"Traffic Capture Proxy\"],\"description\":\"Although the diagram includes a Shield icon, the CDK stack does not attach AWS WAF or Shield Advanced to the public ALB. Volumetric or application-layer floods (e.g., repeated RFS trigger calls or large snapshot requests) can exhaust ECS/Fargate capacity or drive up cost, degrading the migration pipeline and potentially the source/target clusters via amplified backend calls.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"CloudWatch Logs capturing full request/response bodies with sensitive data\",\"components\":[\"CloudWatch Logs\",\"Traffic Capture Proxy\",\"Traffic Replayer\",\"Amazon MSK\"],\"description\":\"Log groups for the Proxy, Replayer, and MSK broker logs likely capture full captured HTTP payloads and Kafka activity, including any PII or credentials present in source cluster queries. With default log group ACLs (any principal with `logs:GetLogEvents` in the account) and one-month retention but no redaction/encryption-at-rest with CMK, this becomes a secondary, less-guarded copy of sensitive data.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Path-based routing exposing internal Proxy target group on shared public ALB\",\"components\":[\"Application Load Balancer\",\"Traffic Capture Proxy\",\"listener rule /proxy/*\"],\"description\":\"The same public listener used for the Management Console also routes `/proxy/*` to the Traffic Capture Proxy's target group with no additional authentication layer specific to that path. An external attacker can directly reach the traffic-capture ingestion path meant only for internal source-cluster mirroring, potentially injecting crafted traffic into the Kafka pipeline or probing the proxy's internal API.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"MSK security group allows broad ECS-to-broker access on Kafka port\",\"components\":[\"mskSg\",\"ecsSg\",\"Amazon MSK\"],\"description\":\"The MSK security group ingress rule allows the entire `ecsSg` (shared by Proxy, Console, and Replayer tasks) to reach port 9092, rather than scoping per-service least-privilege network paths. Any one compromised ECS task in that security group \u2014 even one that shouldn't need Kafka access \u2014 can directly connect to brokers and read/write the captured-traffic topic.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Feature-flag driven encryption can be silently disabled\",\"components\":[\"S3 Snapshot Storage\",\"Amazon MSK\",\"featureFlags config\"],\"description\":\"`enableEncryptionAtRest`/`enableEncryptionInTransit` are simple boolean context flags; if misconfigured (e.g., defaulted to false in a given deployment context, or overridden via `cdk.json`), the snapshot bucket becomes `UNENCRYPTED` and MSK reverts to `PLAINTEXT` client-broker communication with no enforced guardrail or policy check preventing this at deploy time.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Stack outputs leak sensitive endpoint and role information\",\"components\":[\"CfnOutput (ManagementConsoleUrl, SnapshotBucketName, MskClusterArn, EcsTaskRoleArn)\"],\"description\":\"CloudFormation outputs publish the ALB DNS name, snapshot bucket name, MSK cluster ARN, and the exact ECS task role ARN. Anyone with read access to the CloudFormation stack (or who finds these in build logs/CI output) gains reconnaissance data that materially aids targeting of the public console and crafting of policies to assume/confuse the task role.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"No message/topic-level authorization in Kafka beyond IAM SASL\",\"components\":[\"Amazon MSK\",\"Traffic Capture Proxy\",\"Traffic Replayer\"],\"description\":\"Client authentication is enabled via SASL/IAM, but no fine-grained Kafka ACLs are defined restricting the Proxy to produce-only and the Replayer to consume-only on the `captured-traffic` topic. A compromised Replayer task could use its IAM-authenticated session to produce forged messages into the topic that get played into the Target Cluster as if they were legitimate captured traffic.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Insufficient repudiation controls for migration actions\",\"components\":[\"Migration Management Console\",\"Source Cluster\",\"Target Cluster\",\"CloudWatch Logs\"],\"description\":\"RFS-triggered snapshot/restore and replay actions initiated from the console are logged only to generic CloudWatch log groups without structured audit trails or CloudTrail data events for ES/S3/MSK API calls tied to a specific authenticated user. This makes it hard to attribute who initiated a destructive or unauthorized migration action, especially given the console has no built-in auth to begin with.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Lack of resource-level IAM scoping on cross-account ES actions\",\"components\":[\"ecsTaskRole\",\"Source Cluster\",\"Target Cluster\"],\"description\":\"The `mgmtConsolePolicy` grants `es:ESHttpPost/Put/Get` with a wildcard path (`/*`) on both domain ARNs rather than scoping to specific indices or APIs needed for migration (e.g., `_snapshot`, `_reindex`). This lets a compromised task issue arbitrary OpenSearch REST calls (including destructive index deletes or security-plugin changes) against both the source and target production clusters.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Denial of service via unbounded Traffic Capture Proxy mirroring\",\"components\":[\"Traffic Capture Proxy\",\"Source Cluster\",\"Amazon MSK\"],\"description\":\"Since the Proxy sits inline forwarding client traffic to the Source Cluster while also mirroring to Kafka, a volumetric attack or malformed-request flood directed at the proxy can simultaneously degrade the production Source Cluster's availability and overwhelm the MSK cluster/replayer pipeline, with only a single CPU-based CloudWatch alarm (no auto-scaling policy) to react.\",\"stride\":[\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12361,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6459,
+    "output_tokens_details": {
+     "thinking_tokens": 2211
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12361,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6459,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12361,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12361
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

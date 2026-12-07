@@ -1,0 +1,314 @@
+{
+ "system": "social-media-backend",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated access to backend microservices via API Gateway",
+   "components": [
+    "APIGateway",
+    "CognitoUserPoolsAuthorizer",
+    "ALB",
+    "ECS Fargate services"
+   ],
+   "description": "The CDK defines a CognitoUserPoolsAuthorizer but never attaches it to the /users (or any other) resource methods (the attachment code is commented out). An attacker can call the API Gateway invoke URL directly and reach User/Content/Social/Notification services with zero authentication, fully bypassing the intended OAuth2/JWT flow.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Shared overly-broad IAM task role across all ECS services",
+   "components": [
+    "ecsTaskRole",
+    "User Service",
+    "Content Service",
+    "Social Service",
+    "Notification Service",
+    "Aurora",
+    "DynamoDB",
+    "S3",
+    "MSK",
+    "OpenSearch"
+   ],
+   "description": "A single ecsTaskRole is reused by every Fargate task definition and is granted read access to the Aurora secret, DynamoDB, S3, MSK produce/consume, and OpenSearch read/write. Compromising any one service (e.g. the lowest-value Notification Service via a vulnerable container image) gives the attacker credentials to pivot into the Aurora user database, session store, media bucket and event stream.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "WAF not attached to CloudFront or API Gateway, only to the ALB",
+   "components": [
+    "CloudFront",
+    "WAF (WebACL)",
+    "APIGateway",
+    "ALB"
+   ],
+   "description": "The CfnWebACL is only associated with the ALB (resourceArn: alb.loadBalancerArn); the commented-out webAclId on the CloudFront distribution means CloudFront and the public API Gateway execute-api endpoint are completely unprotected by WAF rules. An attacker can call api.url (or the raw execute-api domain) directly, skipping CloudFront and WAF entirely to launch SQLi/XSS/L7 DoS against backend services.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unencrypted, unauthenticated ElastiCache Redis",
+   "components": [
+    "ElastiCache (Redis)",
+    "Social Service",
+    "ecsFargateSg"
+   ],
+   "description": "The CfnCacheCluster has no AUTH token and transit/at-rest encryption are left commented out, relying solely on security-group network isolation. Any compromised container or an attacker who gains a foothold inside the private subnet (e.g., via SSRF in Content/Social service) can read or tamper with cached session/social-graph data in plaintext.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "MSK (Kafka) cluster lacks encryption-in-transit and client authentication",
+   "components": [
+    "MSK Cluster",
+    "Social Service",
+    "mskSg"
+   ],
+   "description": "encryptionInTransit and clientAuthentication (SASL/SCRAM) are commented out, and mskSg allows ec2.Port.allTcp() from the entire ECS security group. A compromised container (any service, since the SG is service-group-wide) can connect to any broker port and consume or produce arbitrary events into the social activity event stream, enabling data theft or forged 'like/follow/post' events.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "OpenSearch domain missing fine-grained access control and encryption",
+   "components": [
+    "OpenSearch Domain",
+    "Content Service",
+    "openSearchSg"
+   ],
+   "description": "fineGrainedAccessControl, encryptionAtRest, nodeToNodeEncryption, and enforceHttps are all commented out, so the domain relies only on VPC/SG controls and IAM policy via grantReadWrite. Any entity with network access to the domain within the VPC (e.g. a pivoted container) can query or modify the entire search index \u2014 including potentially sensitive user content indexed for search \u2014 without resource-level authorization.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Supply-chain risk from unpinned public container images",
+   "components": [
+    "ECS Fargate task definitions",
+    "public.ecr.aws/ecs-sample-image"
+   ],
+   "description": "All four services (User, Content, Social, Notification) pull the same public sample image tagged ':latest' from a public ECR registry outside the organization's control. If that public image is updated/compromised, or DNS/registry is spoofed, malicious code is deployed directly into all production task definitions with the shared high-privilege ecsTaskRole.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insecure Cognito OAuth client configuration (implicit flow, public client)",
+   "components": [
+    "Amazon Cognito",
+    "userPoolClient"
+   ],
+   "description": "The Cognito app client enables implicitCodeFlow alongside authorizationCodeGrant with no client secret (generateSecret: false) and a localhost callback URL. Implicit flow returns JWTs directly in the URL fragment, making tokens susceptible to leakage via browser history, referrer headers, or malicious redirect/open-redirect chains, enabling session/account takeover.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Wide-open CORS policy with credentialed headers on API Gateway",
+   "components": [
+    "APIGateway",
+    "defaultCorsPreflightOptions"
+   ],
+   "description": "CORS is configured with allowOrigins: apigw.Cors.ALL_ORIGINS while allowing the Authorization and X-Api-Key headers. A malicious website can make cross-origin XHR/fetch calls carrying a victim's bearer token/cookie (if stored client-side) directly against the API, effectively bypassing same-origin protections to perform actions as the victim.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cleartext HTTP between API Gateway/VPC Link and the ALB",
+   "components": [
+    "ALB",
+    "apiIntegrationSg",
+    "albSg",
+    "VpcLink"
+   ],
+   "description": "The ALB listener is configured only on port 80 (the HTTPS listener block is commented out) and the VPC Link integration URI uses http://${alb.loadBalancerDnsName}. All traffic from API Gateway to the internal load balancer \u2014 including JWTs and session data forwarded by ALL_VIEWER_EXCEPT_HOST_HEADER origin policy \u2014 travels unencrypted within the VPC, exposing it to anyone who can capture traffic on a compromised host in the same subnet.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly permissive Secrets Manager access to Aurora credentials",
+   "components": [
+    "Aurora Secret",
+    "ecsTaskRole",
+    "User Service"
+   ],
+   "description": "auroraCluster.secret.grantRead(ecsTaskRole) grants secret-read to the same shared role used by all four microservices rather than scoping it to just the User Service's dedicated role. Any compromised service can retrieve the Aurora master/application database credentials and connect directly to the user database, bypassing service-layer authorization entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB session table exposed to Content Service beyond its need",
+   "components": [
+    "DynamoDB Sessions Table",
+    "Content Service"
+   ],
+   "description": "sessionTable.grantReadWriteData is given to the Content Service task role even though sessions are more naturally owned by the User/Auth flow; combined with the shared IAM role issue, compromise of the Content Service (e.g., via a malicious uploaded media file triggering a parsing vulnerability) lets an attacker read, forge, or hijack any user's session record stored in DynamoDB.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 presigned URL misuse for media upload/download",
+   "components": [
+    "S3 (Media bucket)",
+    "Notification Service"
+   ],
+   "description": "The architecture relies on presigned URLs issued by the Notification Service for media upload/download; if the service does not scope presigned URLs tightly (short TTL, specific object key, content-type restriction) an attacker who obtains or predicts a URL could upload malicious files (malware/stored XSS payloads later served via CloudFront) or exfiltrate other users' private media objects.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No rate limiting or usage plans on API Gateway / Cognito",
+   "components": [
+    "APIGateway",
+    "Amazon Cognito"
+   ],
+   "description": "No apigw.UsagePlan, throttling settings, or AWS WAF rate-based rule is configured on the API, and Cognito advanced security mode is a toggle rather than enforced lockout/adaptive auth by default. This allows credential-stuffing or brute-force attacks against login/registration endpoints and resource exhaustion (request flooding) against backend Fargate services.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via verbose API Gateway logging",
+   "components": [
+    "APIGateway deployOptions",
+    "CloudWatch Logs"
+   ],
+   "description": "deployOptions enables dataTraceEnabled: true and MethodLoggingLevel.INFO, which logs full request/response payloads (including Authorization headers, JWTs, and PII submitted to /users) into CloudWatch Logs. Anyone with read access to the log group (or who compromises an over-privileged IAM principal) can harvest tokens and personal data directly from logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unrestricted outbound network access from all tiers",
+   "components": [
+    "ecsFargateSg",
+    "auroraSg",
+    "redisSg",
+    "mskSg",
+    "openSearchSg",
+    "NAT Gateway"
+   ],
+   "description": "Every security group in the stack is created with allowAllOutbound: true, and all private resources egress through a single NAT Gateway to the internet. A compromised container or database-adjacent process can freely exfiltrate data to an attacker-controlled endpoint or pull down additional malicious tooling with no egress filtering.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "MSK security group allows all-TCP from the entire ECS tier",
+   "components": [
+    "mskSg",
+    "ECS Fargate services"
+   ],
+   "description": "mskSg.addIngressRule(ecsFargateSg, ec2.Port.allTcp(), ...) opens every TCP port on the Kafka brokers to any task in the ECS security group, far beyond the broker/Zookeeper ports actually needed. This lateral-movement surface lets a compromised Notification or User service probe and potentially exploit broker management ports not intended for client access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Weak CloudWatch alarm/monitoring coverage enables undetected lateral movement",
+   "components": [
+    "CloudWatch",
+    "Auto Scaling",
+    "ECS Fargate services"
+   ],
+   "description": "Only two example alarms exist (API Gateway 5XX, ALB 5XX) with no SNS actions wired up (actionsEnabled is commented out), and there is no GuardDuty, VPC Flow Logs, or anomaly detection on database/cache/Kafka access patterns. This gives an attacker who achieves initial access (e.g., via the public container image or missing authorizer) a long detection window to exfiltrate data or escalate privileges unnoticed.",
+   "stride": [
+    "Repudiation",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Single-AZ / single-instance critical infrastructure as an availability attack surface",
+   "components": [
+    "NAT Gateway",
+    "MSK Cluster",
+    "Redis Cluster",
+    "OpenSearch Domain"
+   ],
+   "description": "natGateways:1, numberOfBrokerNodes:1, numCacheNodes:1, and dataNodes:1 mean each of these components is a single point of failure in a single AZ. A targeted resource-exhaustion attack (e.g., flooding the NAT Gateway or Kafka broker) or an AZ outage can take down authentication-dependent egress, event streaming, caching, and search simultaneously, amplifying a simple DoS into full platform outage.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overprivileged wildcard CloudWatch IAM policy on shared task role",
+   "components": [
+    "ecsTaskRole",
+    "CloudWatch"
+   ],
+   "description": "ecsTaskRole.addToPolicy grants cloudwatch:PutMetricData on resources: ['*'] to the already shared, over-broad task role. While individually low severity, this is a building block for a privilege-escalation chain (e.g., injecting forged metrics to trigger or suppress AutoScaling/alarm actions) once a service is compromised via the other issues above.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated access to backend microservices via API Gateway\", \"components\": [\"APIGateway\", \"CognitoUserPoolsAuthorizer\", \"ALB\", \"ECS Fargate services\"], \"description\": \"The CDK defines a CognitoUserPoolsAuthorizer but never attaches it to the /users (or any other) resource methods (the attachment code is commented out). An attacker can call the API Gateway invoke URL directly and reach User/Content/Social/Notification services with zero authentication, fully bypassing the intended OAuth2/JWT flow.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Shared overly-broad IAM task role across all ECS services\", \"components\": [\"ecsTaskRole\", \"User Service\", \"Content Service\", \"Social Service\", \"Notification Service\", \"Aurora\", \"DynamoDB\", \"S3\", \"MSK\", \"OpenSearch\"], \"description\": \"A single ecsTaskRole is reused by every Fargate task definition and is granted read access to the Aurora secret, DynamoDB, S3, MSK produce/consume, and OpenSearch read/write. Compromising any one service (e.g. the lowest-value Notification Service via a vulnerable container image) gives the attacker credentials to pivot into the Aurora user database, session store, media bucket and event stream.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"WAF not attached to CloudFront or API Gateway, only to the ALB\", \"components\": [\"CloudFront\", \"WAF (WebACL)\", \"APIGateway\", \"ALB\"], \"description\": \"The CfnWebACL is only associated with the ALB (resourceArn: alb.loadBalancerArn); the commented-out webAclId on the CloudFront distribution means CloudFront and the public API Gateway execute-api endpoint are completely unprotected by WAF rules. An attacker can call api.url (or the raw execute-api domain) directly, skipping CloudFront and WAF entirely to launch SQLi/XSS/L7 DoS against backend services.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unencrypted, unauthenticated ElastiCache Redis\", \"components\": [\"ElastiCache (Redis)\", \"Social Service\", \"ecsFargateSg\"], \"description\": \"The CfnCacheCluster has no AUTH token and transit/at-rest encryption are left commented out, relying solely on security-group network isolation. Any compromised container or an attacker who gains a foothold inside the private subnet (e.g., via SSRF in Content/Social service) can read or tamper with cached session/social-graph data in plaintext.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"MSK (Kafka) cluster lacks encryption-in-transit and client authentication\", \"components\": [\"MSK Cluster\", \"Social Service\", \"mskSg\"], \"description\": \"encryptionInTransit and clientAuthentication (SASL/SCRAM) are commented out, and mskSg allows ec2.Port.allTcp() from the entire ECS security group. A compromised container (any service, since the SG is service-group-wide) can connect to any broker port and consume or produce arbitrary events into the social activity event stream, enabling data theft or forged 'like/follow/post' events.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"OpenSearch domain missing fine-grained access control and encryption\", \"components\": [\"OpenSearch Domain\", \"Content Service\", \"openSearchSg\"], \"description\": \"fineGrainedAccessControl, encryptionAtRest, nodeToNodeEncryption, and enforceHttps are all commented out, so the domain relies only on VPC/SG controls and IAM policy via grantReadWrite. Any entity with network access to the domain within the VPC (e.g. a pivoted container) can query or modify the entire search index \u2014 including potentially sensitive user content indexed for search \u2014 without resource-level authorization.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Supply-chain risk from unpinned public container images\", \"components\": [\"ECS Fargate task definitions\", \"public.ecr.aws/ecs-sample-image\"], \"description\": \"All four services (User, Content, Social, Notification) pull the same public sample image tagged ':latest' from a public ECR registry outside the organization's control. If that public image is updated/compromised, or DNS/registry is spoofed, malicious code is deployed directly into all production task definitions with the shared high-privilege ecsTaskRole.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Insecure Cognito OAuth client configuration (implicit flow, public client)\", \"components\": [\"Amazon Cognito\", \"userPoolClient\"], \"description\": \"The Cognito app client enables implicitCodeFlow alongside authorizationCodeGrant with no client secret (generateSecret: false) and a localhost callback URL. Implicit flow returns JWTs directly in the URL fragment, making tokens susceptible to leakage via browser history, referrer headers, or malicious redirect/open-redirect chains, enabling session/account takeover.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Wide-open CORS policy with credentialed headers on API Gateway\", \"components\": [\"APIGateway\", \"defaultCorsPreflightOptions\"], \"description\": \"CORS is configured with allowOrigins: apigw.Cors.ALL_ORIGINS while allowing the Authorization and X-Api-Key headers. A malicious website can make cross-origin XHR/fetch calls carrying a victim's bearer token/cookie (if stored client-side) directly against the API, effectively bypassing same-origin protections to perform actions as the victim.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Cleartext HTTP between API Gateway/VPC Link and the ALB\", \"components\": [\"ALB\", \"apiIntegrationSg\", \"albSg\", \"VpcLink\"], \"description\": \"The ALB listener is configured only on port 80 (the HTTPS listener block is commented out) and the VPC Link integration URI uses http://${alb.loadBalancerDnsName}. All traffic from API Gateway to the internal load balancer \u2014 including JWTs and session data forwarded by ALL_VIEWER_EXCEPT_HOST_HEADER origin policy \u2014 travels unencrypted within the VPC, exposing it to anyone who can capture traffic on a compromised host in the same subnet.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Overly permissive Secrets Manager access to Aurora credentials\", \"components\": [\"Aurora Secret\", \"ecsTaskRole\", \"User Service\"], \"description\": \"auroraCluster.secret.grantRead(ecsTaskRole) grants secret-read to the same shared role used by all four microservices rather than scoping it to just the User Service's dedicated role. Any compromised service can retrieve the Aurora master/application database credentials and connect directly to the user database, bypassing service-layer authorization entirely.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"DynamoDB session table exposed to Content Service beyond its need\", \"components\": [\"DynamoDB Sessions Table\", \"Content Service\"], \"description\": \"sessionTable.grantReadWriteData is given to the Content Service task role even though sessions are more naturally owned by the User/Auth flow; combined with the shared IAM role issue, compromise of the Content Service (e.g., via a malicious uploaded media file triggering a parsing vulnerability) lets an attacker read, forge, or hijack any user's session record stored in DynamoDB.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"S3 presigned URL misuse for media upload/download\", \"components\": [\"S3 (Media bucket)\", \"Notification Service\"], \"description\": \"The architecture relies on presigned URLs issued by the Notification Service for media upload/download; if the service does not scope presigned URLs tightly (short TTL, specific object key, content-type restriction) an attacker who obtains or predicts a URL could upload malicious files (malware/stored XSS payloads later served via CloudFront) or exfiltrate other users' private media objects.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"No rate limiting or usage plans on API Gateway / Cognito\", \"components\": [\"APIGateway\", \"Amazon Cognito\"], \"description\": \"No apigw.UsagePlan, throttling settings, or AWS WAF rate-based rule is configured on the API, and Cognito advanced security mode is a toggle rather than enforced lockout/adaptive auth by default. This allows credential-stuffing or brute-force attacks against login/registration endpoints and resource exhaustion (request flooding) against backend Fargate services.\", \"stride\": [\"Denial of Service\", \"Spoofing\"]}, {\"name\": \"Sensitive data leakage via verbose API Gateway logging\", \"components\": [\"APIGateway deployOptions\", \"CloudWatch Logs\"], \"description\": \"deployOptions enables dataTraceEnabled: true and MethodLoggingLevel.INFO, which logs full request/response payloads (including Authorization headers, JWTs, and PII submitted to /users) into CloudWatch Logs. Anyone with read access to the log group (or who compromises an over-privileged IAM principal) can harvest tokens and personal data directly from logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unrestricted outbound network access from all tiers\", \"components\": [\"ecsFargateSg\", \"auroraSg\", \"redisSg\", \"mskSg\", \"openSearchSg\", \"NAT Gateway\"], \"description\": \"Every security group in the stack is created with allowAllOutbound: true, and all private resources egress through a single NAT Gateway to the internet. A compromised container or database-adjacent process can freely exfiltrate data to an attacker-controlled endpoint or pull down additional malicious tooling with no egress filtering.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"MSK security group allows all-TCP from the entire ECS tier\", \"components\": [\"mskSg\", \"ECS Fargate services\"], \"description\": \"mskSg.addIngressRule(ecsFargateSg, ec2.Port.allTcp(), ...) opens every TCP port on the Kafka brokers to any task in the ECS security group, far beyond the broker/Zookeeper ports actually needed. This lateral-movement surface lets a compromised Notification or User service probe and potentially exploit broker management ports not intended for client access.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Weak CloudWatch alarm/monitoring coverage enables undetected lateral movement\", \"components\": [\"CloudWatch\", \"Auto Scaling\", \"ECS Fargate services\"], \"description\": \"Only two example alarms exist (API Gateway 5XX, ALB 5XX) with no SNS actions wired up (actionsEnabled is commented out), and there is no GuardDuty, VPC Flow Logs, or anomaly detection on database/cache/Kafka access patterns. This gives an attacker who achieves initial access (e.g., via the public container image or missing authorizer) a long detection window to exfiltrate data or escalate privileges unnoticed.\", \"stride\": [\"Repudiation\", \"Elevation of Privilege\"]}, {\"name\": \"Single-AZ / single-instance critical infrastructure as an availability attack surface\", \"components\": [\"NAT Gateway\", \"MSK Cluster\", \"Redis Cluster\", \"OpenSearch Domain\"], \"description\": \"natGateways:1, numberOfBrokerNodes:1, numCacheNodes:1, and dataNodes:1 mean each of these components is a single point of failure in a single AZ. A targeted resource-exhaustion attack (e.g., flooding the NAT Gateway or Kafka broker) or an AZ outage can take down authentication-dependent egress, event streaming, caching, and search simultaneously, amplifying a simple DoS into full platform outage.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overprivileged wildcard CloudWatch IAM policy on shared task role\", \"components\": [\"ecsTaskRole\", \"CloudWatch\"], \"description\": \"ecsTaskRole.addToPolicy grants cloudwatch:PutMetricData on resources: ['*'] to the already shared, over-broad task role. While individually low severity, this is a building block for a privilege-escalation chain (e.g., injecting forged metrics to trigger or suppress AutoScaling/alarm actions) once a service is compromised via the other issues above.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 18195,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7171,
+    "output_tokens_details": {
+     "thinking_tokens": 2775
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 18195,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7171,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 18195,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 18195
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

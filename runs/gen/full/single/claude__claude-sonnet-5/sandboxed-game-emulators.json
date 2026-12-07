@@ -1,0 +1,269 @@
+{
+ "system": "sandboxed-game-emulators",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Emulator Core Remote Code Execution via Malicious ROM/Game Input",
+   "components": [
+    "EC2 Emulator Instances",
+    "Auto Scaling Group",
+    "EFS Game ROM Storage",
+    "S3 Game Assets"
+   ],
+   "description": "Emulator software (SNES/NES/etc. cores) is notoriously bug-prone; a player uploads or triggers loading of a crafted ROM/save-state that exploits a memory-corruption bug in the emulator binary running on the EC2 instance. Successful exploitation gives the attacker code execution inside the instance, from which they can pivot using the instance's IAM role, SSM access, and VPC network reachability to RDS/ElastiCache/EFS.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Over-Privileged Shared EmulatorInstanceRole Enables Fleet-Wide Blast Radius",
+   "components": [
+    "IAM EmulatorInstanceRole",
+    "Secrets Manager",
+    "S3 Game Assets",
+    "Auto Scaling Group"
+   ],
+   "description": "Every EC2 instance in the Auto Scaling Group shares one IAM role with grantRead on both the S3 assets bucket and the Secrets Manager secret used for the RDS master credentials, plus AmazonSSMManagedInstanceCore. Compromising a single emulator instance (e.g., via the RCE above) therefore yields the DB master password, write-capable S3 asset access, and SSM control-plane access for the entire fleet instead of just that instance's narrow needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "RDS Master Credential Theft via Secrets Manager",
+   "components": [
+    "Secrets Manager",
+    "RDS Game State DB",
+    "EC2 Emulator Instances"
+   ],
+   "description": "The Secrets Manager secret holding the Postgres 'dbadmin' master credentials is readable by any emulator instance via secretsManagerSecret.grantRead(emulatorInstanceRole). An attacker who compromises any single emulator (untrusted-code execution) can call GetSecretValue and obtain full administrative access to the Game State DB, including other players' save states and PII.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-Tenant Session/Save-State Data Leakage via Shared EFS and Multi-Tenant Instances",
+   "components": [
+    "EFS Game ROM Storage",
+    "EC2 Emulator Instances",
+    "ElastiCache Session Cache"
+   ],
+   "description": "EFS is mounted identically on every emulator instance with no per-user access points or application-layer isolation, and the ALB routes any player to any healthy emulator instance without guaranteed session-to-host binding. A malicious player's session on a shared instance can read, overwrite, or plant malicious ROM/save files that another player's session will later load, or scrape another user's session data from the shared cache connection.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unencrypted Player Traffic to ALB (HTTP Only, No TLS)",
+   "components": [
+    "Application Load Balancer",
+    "WAF",
+    "Game Players"
+   ],
+   "description": "The listener is configured on port 80 with no HTTPS/ACM certificate, so all traffic between players and the ALB (login tokens, session cookies, game commands) traverses the internet in plaintext. An on-path attacker (malicious Wi-Fi, ISP, or CDN edge) can sniff or inject into sessions, leading to session hijacking or account takeover.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF/Shield Protections Disabled by Default Feature Flag",
+   "components": [
+    "WAF",
+    "Shield",
+    "Application Load Balancer"
+   ],
+   "description": "enableAdvancedSecurityFeatures defaults to false in the dev stack (and is only a boolean gate in prod), meaning the WebACL with the AWS Managed Rule Set and rate-based rule is never attached to the ALB unless explicitly enabled. This leaves the internet-facing load balancer exposed to SQLi/XSS payloads, bot scraping, and L7 flood attacks with no compensating control.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IMDSv1 Credential Theft via SSRF",
+   "components": [
+    "EC2 Emulator Instances",
+    "IAM EmulatorInstanceRole"
+   ],
+   "description": "The ASG's LaunchTemplate does not explicitly enforce IMDSv2 (HttpTokens=required), so if the emulator's game-asset-fetching or web-frontend code is tricked into making an attacker-controlled HTTP request (SSRF via a crafted game URL/asset reference), the attacker can hit 169.254.169.254 and steal the instance's temporary IAM credentials without needing full RCE.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unrestricted Outbound Egress Enables C2 and Data Exfiltration",
+   "components": [
+    "EmulatorSg Security Group",
+    "NAT Gateway",
+    "EC2 Emulator Instances"
+   ],
+   "description": "emulatorSg is created with allowAllOutbound: true, so a compromised emulator instance can freely reach any internet destination through the NAT Gateway. This allows an attacker to establish command-and-control channels, exfiltrate stolen secrets/game state/PII, or pull in additional attack tooling, with no egress filtering to detect or block it.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis Lacks AUTH Token and Encryption",
+   "components": [
+    "ElastiCache Session Cache",
+    "EC2 Emulator Instances"
+   ],
+   "description": "The CfnCacheCluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled, so Redis accepts unauthenticated plaintext connections from anything in the security group. Any compromised host that can reach port 6379 (e.g., a pivoted emulator instance or a misconfigured peered network) can read or tamper with all players' session tokens and in-flight game session state.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SSM RunCommand Abuse for Lateral Movement / Mass Instance Control",
+   "components": [
+    "Systems Manager",
+    "IAM EmulatorInstanceRole",
+    "EC2 Emulator Instances"
+   ],
+   "description": "All emulator instances carry AmazonSSMManagedInstanceCore and are managed by Systems Manager for 'Control' (5b). If an attacker compromises credentials with ssm:SendCommand permission (e.g., via a misconfigured CI/CD pipeline or an over-permissioned operator), they can push arbitrary commands to the entire fleet simultaneously, turning a single foothold into fleet-wide takeover.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Imported S3 Game Assets Bucket Supply-Chain Tampering",
+   "components": [
+    "S3 Game Assets",
+    "EC2 Emulator Instances"
+   ],
+   "description": "The game assets bucket is referenced via s3.Bucket.fromBucketName without the CDK enforcing bucket policy, versioning, or block-public-access settings (those exist only in the commented-out create-new-bucket path). If the actual bucket permits public or weakly-scoped write access, an attacker can overwrite game asset files consumed by emulators, delivering malicious payloads to every connected player.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Database Credential Reuse Without Rotation",
+   "components": [
+    "Secrets Manager",
+    "RDS Game State DB"
+   ],
+   "description": "The Secrets Manager secret backing the RDS master credentials has no rotation schedule (rotateSecret not configured), so if credentials are ever leaked (e.g., threat #3) they remain valid indefinitely until manually rotated. This extends the attacker's window to repeatedly access or exfiltrate the Game State DB long after the initial compromise.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Missing VPC Flow Logs / CloudTrail Leaves Attacker Activity Unattributed",
+   "components": [
+    "CloudWatch",
+    "VPC",
+    "Systems Manager"
+   ],
+   "description": "The stack enables CloudWatch metrics/dashboards but does not configure VPC Flow Logs, CloudTrail, or GuardDuty. An attacker who pivots through an emulator instance, exfiltrates secrets, or issues SSM commands leaves little to no forensic trail, making detection and incident response after a breach significantly harder.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Resource-Exhaustion 'Denial of Wallet' via Emulator CPU Abuse",
+   "components": [
+    "Auto Scaling Group",
+    "EC2 Emulator Instances",
+    "CloudWatch"
+   ],
+   "description": "Emulation workloads are CPU-intensive, and scaling is driven purely by CPUUtilization target tracking (70%) with no per-player quota or abuse detection. A malicious actor can script many concurrent sessions requesting CPU-heavy emulation cores, forcing the ASG to scale to maxCapacity and inflating compute costs while potentially starving legitimate players (DoS via cost and capacity exhaustion).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Delayed Critical Patch Approval Window",
+   "components": [
+    "Systems Manager Patch Baseline",
+    "EC2 Emulator Instances"
+   ],
+   "description": "The SSM Patch Baseline approves even CRITICAL-severity security patches only after a 7-day delay (approveAfterDays: 7). Known emulator or OS CVEs disclosed publicly during that window remain exploitable against the production fleet, giving attackers a predictable grace period to weaponize n-day vulnerabilities.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "RDS/ElastiCache Removal Policy Enables Data Destruction in Dev",
+   "components": [
+    "RDS Game State DB",
+    "ElastiCache Session Cache"
+   ],
+   "description": "In non-prod, dbInstance uses RemovalPolicy.DESTROY and deletionProtection is false; similarly no deletion protection is set on the cache cluster. An attacker (or disgruntled insider) with stack-deployment or console delete permissions in the dev account can irrecoverably destroy the Game State DB and session cache, causing full data loss with no snapshot safety net.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Health-Check Endpoint as Unauthenticated Probe/Amplification Vector",
+   "components": [
+    "Application Load Balancer",
+    "EC2 Emulator Instances"
+   ],
+   "description": "The ALB target group health check hits /health on each emulator instance every 30 seconds without authentication; if this endpoint reveals version/build information or is reachable by crafted direct requests, attackers can fingerprint the exact emulator build to select known exploits, or flood it to affect ASG health-check-driven scaling/recycling decisions.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Emulator Core Remote Code Execution via Malicious ROM/Game Input\",\"components\":[\"EC2 Emulator Instances\",\"Auto Scaling Group\",\"EFS Game ROM Storage\",\"S3 Game Assets\"],\"description\":\"Emulator software (SNES/NES/etc. cores) is notoriously bug-prone; a player uploads or triggers loading of a crafted ROM/save-state that exploits a memory-corruption bug in the emulator binary running on the EC2 instance. Successful exploitation gives the attacker code execution inside the instance, from which they can pivot using the instance's IAM role, SSM access, and VPC network reachability to RDS/ElastiCache/EFS.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Over-Privileged Shared EmulatorInstanceRole Enables Fleet-Wide Blast Radius\",\"components\":[\"IAM EmulatorInstanceRole\",\"Secrets Manager\",\"S3 Game Assets\",\"Auto Scaling Group\"],\"description\":\"Every EC2 instance in the Auto Scaling Group shares one IAM role with grantRead on both the S3 assets bucket and the Secrets Manager secret used for the RDS master credentials, plus AmazonSSMManagedInstanceCore. Compromising a single emulator instance (e.g., via the RCE above) therefore yields the DB master password, write-capable S3 asset access, and SSM control-plane access for the entire fleet instead of just that instance's narrow needs.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"RDS Master Credential Theft via Secrets Manager\",\"components\":[\"Secrets Manager\",\"RDS Game State DB\",\"EC2 Emulator Instances\"],\"description\":\"The Secrets Manager secret holding the Postgres 'dbadmin' master credentials is readable by any emulator instance via secretsManagerSecret.grantRead(emulatorInstanceRole). An attacker who compromises any single emulator (untrusted-code execution) can call GetSecretValue and obtain full administrative access to the Game State DB, including other players' save states and PII.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Cross-Tenant Session/Save-State Data Leakage via Shared EFS and Multi-Tenant Instances\",\"components\":[\"EFS Game ROM Storage\",\"EC2 Emulator Instances\",\"ElastiCache Session Cache\"],\"description\":\"EFS is mounted identically on every emulator instance with no per-user access points or application-layer isolation, and the ALB routes any player to any healthy emulator instance without guaranteed session-to-host binding. A malicious player's session on a shared instance can read, overwrite, or plant malicious ROM/save files that another player's session will later load, or scrape another user's session data from the shared cache connection.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Unencrypted Player Traffic to ALB (HTTP Only, No TLS)\",\"components\":[\"Application Load Balancer\",\"WAF\",\"Game Players\"],\"description\":\"The listener is configured on port 80 with no HTTPS/ACM certificate, so all traffic between players and the ALB (login tokens, session cookies, game commands) traverses the internet in plaintext. An on-path attacker (malicious Wi-Fi, ISP, or CDN edge) can sniff or inject into sessions, leading to session hijacking or account takeover.\",\"stride\":[\"Spoofing\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"WAF/Shield Protections Disabled by Default Feature Flag\",\"components\":[\"WAF\",\"Shield\",\"Application Load Balancer\"],\"description\":\"enableAdvancedSecurityFeatures defaults to false in the dev stack (and is only a boolean gate in prod), meaning the WebACL with the AWS Managed Rule Set and rate-based rule is never attached to the ALB unless explicitly enabled. This leaves the internet-facing load balancer exposed to SQLi/XSS payloads, bot scraping, and L7 flood attacks with no compensating control.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"IMDSv1 Credential Theft via SSRF\",\"components\":[\"EC2 Emulator Instances\",\"IAM EmulatorInstanceRole\"],\"description\":\"The ASG's LaunchTemplate does not explicitly enforce IMDSv2 (HttpTokens=required), so if the emulator's game-asset-fetching or web-frontend code is tricked into making an attacker-controlled HTTP request (SSRF via a crafted game URL/asset reference), the attacker can hit 169.254.169.254 and steal the instance's temporary IAM credentials without needing full RCE.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Unrestricted Outbound Egress Enables C2 and Data Exfiltration\",\"components\":[\"EmulatorSg Security Group\",\"NAT Gateway\",\"EC2 Emulator Instances\"],\"description\":\"emulatorSg is created with allowAllOutbound: true, so a compromised emulator instance can freely reach any internet destination through the NAT Gateway. This allows an attacker to establish command-and-control channels, exfiltrate stolen secrets/game state/PII, or pull in additional attack tooling, with no egress filtering to detect or block it.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"ElastiCache Redis Lacks AUTH Token and Encryption\",\"components\":[\"ElastiCache Session Cache\",\"EC2 Emulator Instances\"],\"description\":\"The CfnCacheCluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled, so Redis accepts unauthenticated plaintext connections from anything in the security group. Any compromised host that can reach port 6379 (e.g., a pivoted emulator instance or a misconfigured peered network) can read or tamper with all players' session tokens and in-flight game session state.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Spoofing\"]},{\"name\":\"SSM RunCommand Abuse for Lateral Movement / Mass Instance Control\",\"components\":[\"Systems Manager\",\"IAM EmulatorInstanceRole\",\"EC2 Emulator Instances\"],\"description\":\"All emulator instances carry AmazonSSMManagedInstanceCore and are managed by Systems Manager for 'Control' (5b). If an attacker compromises credentials with ssm:SendCommand permission (e.g., via a misconfigured CI/CD pipeline or an over-permissioned operator), they can push arbitrary commands to the entire fleet simultaneously, turning a single foothold into fleet-wide takeover.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\",\"Denial of Service\"]},{\"name\":\"Imported S3 Game Assets Bucket Supply-Chain Tampering\",\"components\":[\"S3 Game Assets\",\"EC2 Emulator Instances\"],\"description\":\"The game assets bucket is referenced via s3.Bucket.fromBucketName without the CDK enforcing bucket policy, versioning, or block-public-access settings (those exist only in the commented-out create-new-bucket path). If the actual bucket permits public or weakly-scoped write access, an attacker can overwrite game asset files consumed by emulators, delivering malicious payloads to every connected player.\",\"stride\":[\"Tampering\",\"Spoofing\"]},{\"name\":\"Database Credential Reuse Without Rotation\",\"components\":[\"Secrets Manager\",\"RDS Game State DB\"],\"description\":\"The Secrets Manager secret backing the RDS master credentials has no rotation schedule (rotateSecret not configured), so if credentials are ever leaked (e.g., threat #3) they remain valid indefinitely until manually rotated. This extends the attacker's window to repeatedly access or exfiltrate the Game State DB long after the initial compromise.\",\"stride\":[\"Information Disclosure\",\"Repudiation\"]},{\"name\":\"Missing VPC Flow Logs / CloudTrail Leaves Attacker Activity Unattributed\",\"components\":[\"CloudWatch\",\"VPC\",\"Systems Manager\"],\"description\":\"The stack enables CloudWatch metrics/dashboards but does not configure VPC Flow Logs, CloudTrail, or GuardDuty. An attacker who pivots through an emulator instance, exfiltrates secrets, or issues SSM commands leaves little to no forensic trail, making detection and incident response after a breach significantly harder.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Resource-Exhaustion 'Denial of Wallet' via Emulator CPU Abuse\",\"components\":[\"Auto Scaling Group\",\"EC2 Emulator Instances\",\"CloudWatch\"],\"description\":\"Emulation workloads are CPU-intensive, and scaling is driven purely by CPUUtilization target tracking (70%) with no per-player quota or abuse detection. A malicious actor can script many concurrent sessions requesting CPU-heavy emulation cores, forcing the ASG to scale to maxCapacity and inflating compute costs while potentially starving legitimate players (DoS via cost and capacity exhaustion).\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Delayed Critical Patch Approval Window\",\"components\":[\"Systems Manager Patch Baseline\",\"EC2 Emulator Instances\"],\"description\":\"The SSM Patch Baseline approves even CRITICAL-severity security patches only after a 7-day delay (approveAfterDays: 7). Known emulator or OS CVEs disclosed publicly during that window remain exploitable against the production fleet, giving attackers a predictable grace period to weaponize n-day vulnerabilities.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"RDS/ElastiCache Removal Policy Enables Data Destruction in Dev\",\"components\":[\"RDS Game State DB\",\"ElastiCache Session Cache\"],\"description\":\"In non-prod, dbInstance uses RemovalPolicy.DESTROY and deletionProtection is false; similarly no deletion protection is set on the cache cluster. An attacker (or disgruntled insider) with stack-deployment or console delete permissions in the dev account can irrecoverably destroy the Game State DB and session cache, causing full data loss with no snapshot safety net.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"Health-Check Endpoint as Unauthenticated Probe/Amplification Vector\",\"components\":[\"Application Load Balancer\",\"EC2 Emulator Instances\"],\"description\":\"The ALB target group health check hits /health on each emulator instance every 30 seconds without authentication; if this endpoint reveals version/build information or is reachable by crafted direct requests, attackers can fingerprint the exact emulator build to select known exploits, or flood it to affect ASG health-check-driven scaling/recycling decisions.\",\"stride\":[\"Information Disclosure\",\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10523,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5937,
+    "output_tokens_details": {
+     "thinking_tokens": 2196
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10523,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5937,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10523,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10523
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

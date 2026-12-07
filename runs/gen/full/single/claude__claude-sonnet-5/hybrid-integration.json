@@ -1,0 +1,248 @@
+{
+ "system": "hybrid-integration",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Authentication-free private API Gateway invocation",
+   "components": [
+    "APIGateway",
+    "IAM",
+    "Lambda Integration Service",
+    "VPC Interface Endpoint"
+   ],
+   "description": "The CDK API Gateway resource policy grants execute-api:Invoke to iam.AnyPrincipal() scoped only by the aws:SourceVpc condition, and the /items POST method has no IAM/Lambda authorizer attached despite the diagram showing an IAM permission-check step. Anyone who can reach the VPC interface endpoint (e.g. a compromised EC2 instance, a pivot from on-prem via Direct Connect/VPN, or an SSRF from another workload in the VPC) can invoke the integration Lambda with no identity check, driving arbitrary writes to S3/RDS/SQS/SNS.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Plaintext DB/Oracle credentials embedded in CloudFormation via DMS endpoints",
+   "components": [
+    "AWS DMS",
+    "Secrets Manager",
+    "RDS",
+    "CloudFormation"
+   ],
+   "description": "DMSSourceEndpoint and DMSTargetEndpoint set username/password using dmsSourceSecret.secretValueFromJson(...).toString() and dbInstance.secret.secretValueFromJson('password').toString(), which resolves the secret at synth/deploy time and bakes it as a plaintext property into the CloudFormation template and stack resource metadata. Anyone with cloudformation:GetTemplate/DescribeStackResource or CloudTrail read access on the stack can recover the RDS master password and on-prem Oracle credentials.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unencrypted Direct Connect link sniffing",
+   "components": [
+    "Direct Connect",
+    "Virtual Private Gateway",
+    "On-prem Application Server",
+    "Legacy Oracle DB"
+   ],
+   "description": "Direct Connect provides a private, dedicated circuit but does not encrypt traffic by default (no MACsec configured). An adversary with access to the cross-connect, colocation facility, or carrier-hotel fiber tap between the on-prem Application Server and the AWS VGW/Private VIF can passively capture API requests, Oracle CDC replication traffic, and credentials in the clear, while the VPN backup path is encrypted and thus not vulnerable to this same attack.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad Integration Lambda IAM role enabling lateral movement",
+   "components": [
+    "Lambda Integration Service",
+    "IntegrationLambdaRole",
+    "S3 File Storage",
+    "RDS Cloud Database",
+    "SQS",
+    "SNS"
+   ],
+   "description": "integrationLambdaRole receives fileStorageBucket.grantReadWrite (full bucket, not prefix-scoped), dbInstance.grantConnect, messageQueue.grantSendMessages, and notificationTopic.grantPublish, with no least-privilege resource scoping. If the Lambda is compromised (vulnerable dependency, injected payload via the unauthenticated API, or a tampered deployment package), the attacker inherits read/write to all stored files, direct DB connectivity, and the ability to inject fraudulent queue/notification messages.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Full request/response payload leakage via API Gateway CloudWatch tracing",
+   "components": [
+    "APIGateway",
+    "CloudWatch"
+   ],
+   "description": "deployOptions set dataTraceEnabled: true with INFO logging level, which writes complete request and response bodies (potentially including auth tokens, PII, or DB-bound payloads passed through to Lambda) into CloudWatch Logs. Any principal with logs:GetLogEvents/FilterLogEvents on that log group - a far larger IAM blast radius than the API itself - can read sensitive payload data after the fact.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unfiltered DMS CDC replication from legacy Oracle poisoning Cloud RDS",
+   "components": [
+    "AWS DMS",
+    "Legacy Oracle DB (on-prem)",
+    "RDS Cloud Database"
+   ],
+   "description": "The DMS replication task uses migrationType 'cdc' with an empty/placeholder tableMappings, meaning no table-level filtering, column masking, or validation rules are enforced before data lands in RDS. If the on-prem Oracle instance is compromised or has stale/malicious data injected, that data is silently and continuously replicated into the production cloud database, corrupting downstream integration results without triggering any integrity check.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No WAF/throttling on API Gateway enabling DoS and injection against the integration pipeline",
+   "components": [
+    "APIGateway",
+    "Lambda Integration Service",
+    "RDS"
+   ],
+   "description": "No AWS WAF, usage plan, or request validator is attached to the API; the POST /items method forwards arbitrary bodies straight to the 'Transform & Route' Lambda, which talks to RDS. An attacker can flood the endpoint (exhausting Lambda concurrency and the single-NAT-gateway egress path) or send crafted payloads intended to be interpreted unsafely during the Lambda's RDS operations, causing service degradation or injection-style tampering.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise of Lambda deployment artifact",
+   "components": [
+    "Lambda Integration Service",
+    "lambda-handler code asset"
+   ],
+   "description": "lambda.Code.fromAsset('lambda-handler') packages and deploys whatever is in that local directory with no artifact signing, SBOM check, or CI provenance verification referenced in the stack. A compromised dependency or build pipeline can smuggle malicious code into production, which then runs with the Lambda's VPC-attached, RDS-connected, S3-read/write IAM role.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unencrypted SQS Dead Letter Queue",
+   "components": [
+    "SQS Dead Letter Queue",
+    "SQS Message Queue"
+   ],
+   "description": "The primary MessageQueue specifies QueueEncryption.KMS_MANAGED, but the inline DeadLetterQueue created alongside it has no encryption configuration, defaulting to no server-side encryption. Failed integration messages (which may contain file references, transaction details, or PII) sit in plaintext and are readable by anyone with sqs:ReceiveMessage on that queue.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "On-premises Application Server/Oracle DB as a pivot into the VPC",
+   "components": [
+    "On-prem Application Server",
+    "Direct Connect",
+    "VPN Backup",
+    "VPC private subnets"
+   ],
+   "description": "Both the Private VIF (via Direct Connect) and the Site-to-Site VPN terminate into the same VPC/VGW with routes to the private and isolated subnets. If the on-prem Application Server or Oracle DB is compromised (e.g., through a separate enterprise network breach), the attacker gains a direct, trusted network path into AWS private subnets hosting RDS and the Lambda ENIs, bypassing internet-facing controls entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Data exfiltration via shared NAT Gateway egress",
+   "components": [
+    "NAT Gateway",
+    "Lambda Integration Service",
+    "S3 File Storage"
+   ],
+   "description": "The VPC is configured with a single NAT Gateway for all PRIVATE_WITH_EGRESS subnet egress, and S3 access from the Lambda goes over the public S3 endpoint via NAT rather than a VPC Gateway Endpoint with a restrictive bucket policy. A compromised Lambda can exfiltrate data to attacker-controlled external endpoints or the public internet through this shared, unmonitored egress path.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "VPN Customer Gateway spoofing via static routes",
+   "components": [
+    "Customer Gateway",
+    "Site-to-Site VPN",
+    "Virtual Private Gateway"
+   ],
+   "description": "The VPN connection is configured with staticRoutesOnly: true and a placeholder/hardcoded customer gateway IP and BGP ASN (65000), meaning route validation relies solely on the configured peer IP rather than dynamic BGP authentication. An attacker who can spoof or take over the on-prem VPN public IP (e.g., via BGP hijack or ISP compromise) could establish a rogue tunnel claiming to be the legitimate on-prem network and inject traffic into the VPC's private routes.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly broad API Gateway resource policy ARN scope",
+   "components": [
+    "APIGateway",
+    "IAM resource policy"
+   ],
+   "description": "The resource policy statement uses resources: ['execute-api:/*/*/*'], granting invoke rights across every current and future stage/method/resource of the API rather than scoping to the specific /items POST method and stage. Any future endpoint added to this API automatically inherits the same overly permissive AnyPrincipal+SourceVpc trust, silently expanding the unauthenticated attack surface described above.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Sensitive connection metadata exposed via Lambda environment variables",
+   "components": [
+    "Lambda Integration Service",
+    "Secrets Manager",
+    "RDS"
+   ],
+   "description": "Environment variables DB_HOST, DB_PORT, DB_NAME, and DB_SECRET_ARN are set directly on the Lambda function configuration, which is readable by any principal with lambda:GetFunctionConfiguration in the account. Combined with overly broad Secrets Manager read grants to the DMS service principal, an attacker with limited IAM footprint can enumerate enough connection details to target the RDS instance directly once they obtain or brute-force the referenced secret.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS notification spoofing/interception at subscription time",
+   "components": [
+    "SNS Notification Topic",
+    "Enterprise Users"
+   ],
+   "description": "The EmailSubscription is added for notificationsEmail (a context-driven value defaulting to notify@example.com) with no confirmation-monitoring or topic access policy restricting who can publish. An attacker who can publish to the topic ARN (if IAM policies are later loosened) or intercept the subscription confirmation email can inject fraudulent push notifications to Enterprise Users or redirect legitimate alerts to an attacker-controlled address.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Single-AZ RDS reduces resilience to targeted resource exhaustion",
+   "components": [
+    "RDS Cloud Database"
+   ],
+   "description": "multiAz is set to false, meaning the Cloud Database has no automatic failover. An attacker who can trigger connection exhaustion or a crash of the DB instance (via the unauthenticated API path feeding into Lambda's DB operations) can cause extended downtime of the entire integration pipeline until manual recovery, well beyond what a single malicious request should be able to achieve.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Authentication-free private API Gateway invocation\", \"components\": [\"APIGateway\", \"IAM\", \"Lambda Integration Service\", \"VPC Interface Endpoint\"], \"description\": \"The CDK API Gateway resource policy grants execute-api:Invoke to iam.AnyPrincipal() scoped only by the aws:SourceVpc condition, and the /items POST method has no IAM/Lambda authorizer attached despite the diagram showing an IAM permission-check step. Anyone who can reach the VPC interface endpoint (e.g. a compromised EC2 instance, a pivot from on-prem via Direct Connect/VPN, or an SSRF from another workload in the VPC) can invoke the integration Lambda with no identity check, driving arbitrary writes to S3/RDS/SQS/SNS.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Plaintext DB/Oracle credentials embedded in CloudFormation via DMS endpoints\", \"components\": [\"AWS DMS\", \"Secrets Manager\", \"RDS\", \"CloudFormation\"], \"description\": \"DMSSourceEndpoint and DMSTargetEndpoint set username/password using dmsSourceSecret.secretValueFromJson(...).toString() and dbInstance.secret.secretValueFromJson('password').toString(), which resolves the secret at synth/deploy time and bakes it as a plaintext property into the CloudFormation template and stack resource metadata. Anyone with cloudformation:GetTemplate/DescribeStackResource or CloudTrail read access on the stack can recover the RDS master password and on-prem Oracle credentials.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unencrypted Direct Connect link sniffing\", \"components\": [\"Direct Connect\", \"Virtual Private Gateway\", \"On-prem Application Server\", \"Legacy Oracle DB\"], \"description\": \"Direct Connect provides a private, dedicated circuit but does not encrypt traffic by default (no MACsec configured). An adversary with access to the cross-connect, colocation facility, or carrier-hotel fiber tap between the on-prem Application Server and the AWS VGW/Private VIF can passively capture API requests, Oracle CDC replication traffic, and credentials in the clear, while the VPN backup path is encrypted and thus not vulnerable to this same attack.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly broad Integration Lambda IAM role enabling lateral movement\", \"components\": [\"Lambda Integration Service\", \"IntegrationLambdaRole\", \"S3 File Storage\", \"RDS Cloud Database\", \"SQS\", \"SNS\"], \"description\": \"integrationLambdaRole receives fileStorageBucket.grantReadWrite (full bucket, not prefix-scoped), dbInstance.grantConnect, messageQueue.grantSendMessages, and notificationTopic.grantPublish, with no least-privilege resource scoping. If the Lambda is compromised (vulnerable dependency, injected payload via the unauthenticated API, or a tampered deployment package), the attacker inherits read/write to all stored files, direct DB connectivity, and the ability to inject fraudulent queue/notification messages.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Full request/response payload leakage via API Gateway CloudWatch tracing\", \"components\": [\"APIGateway\", \"CloudWatch\"], \"description\": \"deployOptions set dataTraceEnabled: true with INFO logging level, which writes complete request and response bodies (potentially including auth tokens, PII, or DB-bound payloads passed through to Lambda) into CloudWatch Logs. Any principal with logs:GetLogEvents/FilterLogEvents on that log group - a far larger IAM blast radius than the API itself - can read sensitive payload data after the fact.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unfiltered DMS CDC replication from legacy Oracle poisoning Cloud RDS\", \"components\": [\"AWS DMS\", \"Legacy Oracle DB (on-prem)\", \"RDS Cloud Database\"], \"description\": \"The DMS replication task uses migrationType 'cdc' with an empty/placeholder tableMappings, meaning no table-level filtering, column masking, or validation rules are enforced before data lands in RDS. If the on-prem Oracle instance is compromised or has stale/malicious data injected, that data is silently and continuously replicated into the production cloud database, corrupting downstream integration results without triggering any integrity check.\", \"stride\": [\"Tampering\"]}, {\"name\": \"No WAF/throttling on API Gateway enabling DoS and injection against the integration pipeline\", \"components\": [\"APIGateway\", \"Lambda Integration Service\", \"RDS\"], \"description\": \"No AWS WAF, usage plan, or request validator is attached to the API; the POST /items method forwards arbitrary bodies straight to the 'Transform & Route' Lambda, which talks to RDS. An attacker can flood the endpoint (exhausting Lambda concurrency and the single-NAT-gateway egress path) or send crafted payloads intended to be interpreted unsafely during the Lambda's RDS operations, causing service degradation or injection-style tampering.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Supply-chain compromise of Lambda deployment artifact\", \"components\": [\"Lambda Integration Service\", \"lambda-handler code asset\"], \"description\": \"lambda.Code.fromAsset('lambda-handler') packages and deploys whatever is in that local directory with no artifact signing, SBOM check, or CI provenance verification referenced in the stack. A compromised dependency or build pipeline can smuggle malicious code into production, which then runs with the Lambda's VPC-attached, RDS-connected, S3-read/write IAM role.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unencrypted SQS Dead Letter Queue\", \"components\": [\"SQS Dead Letter Queue\", \"SQS Message Queue\"], \"description\": \"The primary MessageQueue specifies QueueEncryption.KMS_MANAGED, but the inline DeadLetterQueue created alongside it has no encryption configuration, defaulting to no server-side encryption. Failed integration messages (which may contain file references, transaction details, or PII) sit in plaintext and are readable by anyone with sqs:ReceiveMessage on that queue.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"On-premises Application Server/Oracle DB as a pivot into the VPC\", \"components\": [\"On-prem Application Server\", \"Direct Connect\", \"VPN Backup\", \"VPC private subnets\"], \"description\": \"Both the Private VIF (via Direct Connect) and the Site-to-Site VPN terminate into the same VPC/VGW with routes to the private and isolated subnets. If the on-prem Application Server or Oracle DB is compromised (e.g., through a separate enterprise network breach), the attacker gains a direct, trusted network path into AWS private subnets hosting RDS and the Lambda ENIs, bypassing internet-facing controls entirely.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Data exfiltration via shared NAT Gateway egress\", \"components\": [\"NAT Gateway\", \"Lambda Integration Service\", \"S3 File Storage\"], \"description\": \"The VPC is configured with a single NAT Gateway for all PRIVATE_WITH_EGRESS subnet egress, and S3 access from the Lambda goes over the public S3 endpoint via NAT rather than a VPC Gateway Endpoint with a restrictive bucket policy. A compromised Lambda can exfiltrate data to attacker-controlled external endpoints or the public internet through this shared, unmonitored egress path.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"VPN Customer Gateway spoofing via static routes\", \"components\": [\"Customer Gateway\", \"Site-to-Site VPN\", \"Virtual Private Gateway\"], \"description\": \"The VPN connection is configured with staticRoutesOnly: true and a placeholder/hardcoded customer gateway IP and BGP ASN (65000), meaning route validation relies solely on the configured peer IP rather than dynamic BGP authentication. An attacker who can spoof or take over the on-prem VPN public IP (e.g., via BGP hijack or ISP compromise) could establish a rogue tunnel claiming to be the legitimate on-prem network and inject traffic into the VPC's private routes.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Overly broad API Gateway resource policy ARN scope\", \"components\": [\"APIGateway\", \"IAM resource policy\"], \"description\": \"The resource policy statement uses resources: ['execute-api:/*/*/*'], granting invoke rights across every current and future stage/method/resource of the API rather than scoping to the specific /items POST method and stage. Any future endpoint added to this API automatically inherits the same overly permissive AnyPrincipal+SourceVpc trust, silently expanding the unauthenticated attack surface described above.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Sensitive connection metadata exposed via Lambda environment variables\", \"components\": [\"Lambda Integration Service\", \"Secrets Manager\", \"RDS\"], \"description\": \"Environment variables DB_HOST, DB_PORT, DB_NAME, and DB_SECRET_ARN are set directly on the Lambda function configuration, which is readable by any principal with lambda:GetFunctionConfiguration in the account. Combined with overly broad Secrets Manager read grants to the DMS service principal, an attacker with limited IAM footprint can enumerate enough connection details to target the RDS instance directly once they obtain or brute-force the referenced secret.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SNS notification spoofing/interception at subscription time\", \"components\": [\"SNS Notification Topic\", \"Enterprise Users\"], \"description\": \"The EmailSubscription is added for notificationsEmail (a context-driven value defaulting to notify@example.com) with no confirmation-monitoring or topic access policy restricting who can publish. An attacker who can publish to the topic ARN (if IAM policies are later loosened) or intercept the subscription confirmation email can inject fraudulent push notifications to Enterprise Users or redirect legitimate alerts to an attacker-controlled address.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Single-AZ RDS reduces resilience to targeted resource exhaustion\", \"components\": [\"RDS Cloud Database\"], \"description\": \"multiAz is set to false, meaning the Cloud Database has no automatic failover. An attacker who can trigger connection exhaustion or a crash of the DB instance (via the unauthenticated API path feeding into Lambda's DB operations) can cause extended downtime of the entire integration pipeline until manual recovery, well beyond what a single malicious request should be able to achieve.\", \"stride\": [\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11848,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7256,
+    "output_tokens_details": {
+     "thinking_tokens": 3432
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11848,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7256,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11848,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11848
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,239 @@
+{
+ "system": "multi-region-consensus-protocol",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "World-writable EFS access point enables cross-region state tampering",
+   "components": [
+    "EFS Primary",
+    "EFS Secondary (us-east-1)",
+    "EFS Secondary (eu-west-1)",
+    "Lambda Access Point",
+    "Consensus Controller Lambda"
+   ],
+   "description": "The EFS access point is created with `createAcl: {permissions: '0777'}` and POSIX uid/gid 1001, meaning any process that can mount the access point (including other Lambdas or compromised workloads sharing the SG) has full read/write/execute on consensus files. An attacker who compromises any single region's Lambda or gains network access to the mount target can corrupt or forge the replicated file-system state that drives consensus decisions globally.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No IAM-enforced EFS access \u2014 security-group-only mount authorization",
+   "components": [
+    "EFS Primary/Secondary",
+    "efsMountTargetSG",
+    "lambdaSG"
+   ],
+   "description": "EFS mounting is gated only by security group NFS (2049) rules, not an EFS file system policy requiring IAM auth (`efs.FileSystem` has no `fileSystemPolicy` restricting mounts to specific roles). Any compute resource placed in the VPC subnet that can reach the mount target SG (e.g., a lateral-moved EC2 instance or another Lambda) can mount and manipulate the shared consensus file store without any IAM check.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB Global Table last-writer-wins exploited for consensus split-brain",
+   "components": [
+    "DynamoDB Consensus State (us-west-2)",
+    "DynamoDB Replica (us-east-1)",
+    "DynamoDB Replica (eu-west-1)",
+    "Consensus Controller Lambda (all regions)"
+   ],
+   "description": "DynamoDB Global Tables use eventual consistency with last-writer-wins conflict resolution; there is no application-level vector clock, quorum check, or fencing token in the Lambda code. An attacker (or a network partition) can cause the us-west-2 and us-east-1 controllers to each accept conflicting writes to the same consensus record, and the later-timestamped write silently overwrites the other, corrupting the file-system consensus state without any error being raised.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad IAM grants allow full compromise of consensus state from single Lambda breach",
+   "components": [
+    "ConsensusLambdaRole",
+    "Consensus Controller Lambda",
+    "DynamoDB Consensus State",
+    "EFS Primary"
+   ],
+   "description": "`grantReadWriteData` and `grantReadWrite` give the Lambda execution role unrestricted CRUD on the DynamoDB table and EFS file system, with no resource- or condition-scoped policy (no `dynamodb:LeadingKeys`, no path-restricted EFS IAM policy). Compromising any one regional Lambda (e.g. via a vulnerable dependency or SSRF to IMDS) grants an attacker the ability to delete/overwrite all consensus records and files that replicate to every other region.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Transit Gateway auto-accept of shared attachments enables rogue VPC pivoting",
+   "components": [
+    "Transit Gateway",
+    "VPC West/East/EU"
+   ],
+   "description": "The CfnTransitGateway is configured with `autoAcceptSharedAttachments: 'enable'`, meaning any VPC attachment shared to this TGW (e.g. from a compromised or adjacent AWS account via RAM) is automatically accepted into the inter-region mesh with default route table association/propagation enabled. An attacker who can share a VPC attachment gains a network path directly into all three regional VPCs hosting the consensus Lambdas and EFS mount targets.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted Lambda egress enables consensus-state exfiltration",
+   "components": [
+    "Consensus Controller Lambda",
+    "lambdaSG",
+    "NAT Gateway"
+   ],
+   "description": "The Lambda security group is created with `allowAllOutbound: true` and no VPC endpoints are defined for DynamoDB/EFS, so all egress traverses the single NAT Gateway to the public internet. A compromised Lambda (via malicious dependency or injected payload) can freely exfiltrate consensus data, file contents, or credentials to an attacker-controlled endpoint with no network-layer restriction or DLP inspection.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Step Functions execution-data logging leaks consensus payloads to CloudWatch",
+   "components": [
+    "Orchestrator State Machine (all regions)",
+    "CloudWatch Logs"
+   ],
+   "description": "The state machine is configured with `includeExecutionData: true` and `LogLevel.ALL`, writing full input/output payloads (including DynamoDB keys and file paths) into CloudWatch Logs with only a 7-day default retention and no field-level redaction. Any principal with `logs:GetLogEvents` on these log groups (broader than those who should see consensus internals) can read sensitive state transition data, and short retention undermines forensic investigation after an incident.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Unauthenticated trigger of orchestrator enables forged consensus requests",
+   "components": [
+    "Orchestrator Step Functions",
+    "Consensus Controller Lambda"
+   ],
+   "description": "There is no caller identity/authorization check inside the Lambda handler or state machine input validation \u2014 any IAM principal with `states:StartExecution` (which may be broader than intended, e.g. via a misconfigured CI/CD role) can start an orchestration that writes arbitrary 'Write Request' / 'Update State' data to EFS and DynamoDB. This lets an attacker inject spoofed consensus decisions that propagate to secondary regions via Global Tables and file sync.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-region EFS 'file sync' has no real implementation \u2014 ad hoc replication channel risk",
+   "components": [
+    "EFS Primary",
+    "EFS Secondary (us-east-1/eu-west-1)",
+    "CfnOutput EfsReplicationSource/Destination"
+   ],
+   "description": "The CDK code only emits CfnOutputs naming source/destination EFS IDs and explicitly notes true replication must be built manually (e.g., via DataSync or scripts) outside of this IaC. Whatever ad hoc mechanism operators build to satisfy the diagram's 'File Sync' edge is unreviewed here and likely to use over-privileged IAM roles or unencrypted transfer agents, creating an unaudited path for tampering with replicated files between regions.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway per region creates regional denial-of-service point",
+   "components": [
+    "NAT Gateway",
+    "VPC West/East/EU",
+    "Consensus Controller Lambda"
+   ],
+   "description": "Each regional VPC is provisioned with `natGateways: 1` despite `maxAzs: 2`, so all Lambda egress (to DynamoDB/EFS APIs, since no VPC endpoints exist) funnels through a single NAT Gateway. An attacker able to generate volumetric traffic or exhaust NAT port allocations in one AZ can stall consensus-controller connectivity for an entire region, potentially forcing it out of the global consensus loop and skewing write-quorum behavior.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit enforcement on EFS NFS mounts",
+   "components": [
+    "EFS Primary/Secondary",
+    "efsMountTargetSG",
+    "Consensus Controller Lambda"
+   ],
+   "description": "`encrypted: true` only covers data at rest; the EFS file system has no mount policy requiring `elasticfilesystem:MountViaTls` / `aws:SecureTransport`, and the Lambda mounts over SG-permitted NFS (port 2049) without TLS enforced. An attacker with network visibility inside the VPC (e.g., from another compromised ENI in the same subnet) can sniff or tamper with consensus file data in transit.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No point-in-time recovery or deletion protection on DynamoDB consensus table",
+   "components": [
+    "DynamoDB Consensus State table"
+   ],
+   "description": "The table is created with `RemovalPolicy.RETAIN` but no `pointInTimeRecovery: true` and no `deletionProtection`. An attacker (or buggy automation) with write access who deletes or corrupts consensus items in bulk has no automated recovery path, leading to a potentially unrecoverable loss of the authoritative consensus state across all three regions.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shield Standard + Route 53 provide no application-layer protection for consensus endpoints",
+   "components": [
+    "AWS Shield",
+    "Route 53",
+    "Consensus Controller Lambda"
+   ],
+   "description": "The architecture relies on Shield (implicitly Standard tier, since no Shield Advanced subscription/protection group is configured) and Route 53 for 'DDoS protection,' but there is no WAF, API Gateway throttling, or Lambda reserved-concurrency isolation shown. An attacker can mount an application-layer flood against the consensus trigger path (e.g., repeated StartExecution calls) that Shield/Route 53 do not mitigate, exhausting Lambda concurrency or DynamoDB capacity and disrupting consensus for legitimate writers.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-account/region trust gap in DynamoDB Global Table replica IAM policies",
+   "components": [
+    "DynamoDB Consensus State (primary)",
+    "DynamoDB Replica (us-east-1/eu-west-1)",
+    "ConsensusLambdaRole (per region)"
+   ],
+   "description": "Each region's Lambda role independently calls `grantReadWriteData` against a `Table.fromTableName` reference for replicas, meaning IAM enforcement and least-privilege conditions are duplicated and can drift between regions (e.g., a laxer policy accidentally deployed in eu-west-1). A weaker secondary-region IAM configuration becomes the weakest link: compromising the eu-west-1 Lambda is sufficient to write fraudulent state that DynamoDB Global Tables then propagate as authoritative to us-west-2 and us-east-1.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unsigned/placeholder Lambda code path signals supply-chain risk at deploy time",
+   "components": [
+    "Consensus Controller Lambda (all regions)"
+   ],
+   "description": "The Lambda is deployed via `lambda.Code.fromInline` placeholder code with no code-signing (`codeSigningConfig`) or checksum verification configured in the stack. In the real deployment pipeline that replaces this placeholder, an attacker who compromises the CI/CD system or an artifact repository could inject malicious code into the consensus-critical function with no IaC-level control to detect or block it.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"World-writable EFS access point enables cross-region state tampering\", \"components\": [\"EFS Primary\", \"EFS Secondary (us-east-1)\", \"EFS Secondary (eu-west-1)\", \"Lambda Access Point\", \"Consensus Controller Lambda\"], \"description\": \"The EFS access point is created with `createAcl: {permissions: '0777'}` and POSIX uid/gid 1001, meaning any process that can mount the access point (including other Lambdas or compromised workloads sharing the SG) has full read/write/execute on consensus files. An attacker who compromises any single region's Lambda or gains network access to the mount target can corrupt or forge the replicated file-system state that drives consensus decisions globally.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No IAM-enforced EFS access \u2014 security-group-only mount authorization\", \"components\": [\"EFS Primary/Secondary\", \"efsMountTargetSG\", \"lambdaSG\"], \"description\": \"EFS mounting is gated only by security group NFS (2049) rules, not an EFS file system policy requiring IAM auth (`efs.FileSystem` has no `fileSystemPolicy` restricting mounts to specific roles). Any compute resource placed in the VPC subnet that can reach the mount target SG (e.g., a lateral-moved EC2 instance or another Lambda) can mount and manipulate the shared consensus file store without any IAM check.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"DynamoDB Global Table last-writer-wins exploited for consensus split-brain\", \"components\": [\"DynamoDB Consensus State (us-west-2)\", \"DynamoDB Replica (us-east-1)\", \"DynamoDB Replica (eu-west-1)\", \"Consensus Controller Lambda (all regions)\"], \"description\": \"DynamoDB Global Tables use eventual consistency with last-writer-wins conflict resolution; there is no application-level vector clock, quorum check, or fencing token in the Lambda code. An attacker (or a network partition) can cause the us-west-2 and us-east-1 controllers to each accept conflicting writes to the same consensus record, and the later-timestamped write silently overwrites the other, corrupting the file-system consensus state without any error being raised.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly broad IAM grants allow full compromise of consensus state from single Lambda breach\", \"components\": [\"ConsensusLambdaRole\", \"Consensus Controller Lambda\", \"DynamoDB Consensus State\", \"EFS Primary\"], \"description\": \"`grantReadWriteData` and `grantReadWrite` give the Lambda execution role unrestricted CRUD on the DynamoDB table and EFS file system, with no resource- or condition-scoped policy (no `dynamodb:LeadingKeys`, no path-restricted EFS IAM policy). Compromising any one regional Lambda (e.g. via a vulnerable dependency or SSRF to IMDS) grants an attacker the ability to delete/overwrite all consensus records and files that replicate to every other region.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Transit Gateway auto-accept of shared attachments enables rogue VPC pivoting\", \"components\": [\"Transit Gateway\", \"VPC West/East/EU\"], \"description\": \"The CfnTransitGateway is configured with `autoAcceptSharedAttachments: 'enable'`, meaning any VPC attachment shared to this TGW (e.g. from a compromised or adjacent AWS account via RAM) is automatically accepted into the inter-region mesh with default route table association/propagation enabled. An attacker who can share a VPC attachment gains a network path directly into all three regional VPCs hosting the consensus Lambdas and EFS mount targets.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted Lambda egress enables consensus-state exfiltration\", \"components\": [\"Consensus Controller Lambda\", \"lambdaSG\", \"NAT Gateway\"], \"description\": \"The Lambda security group is created with `allowAllOutbound: true` and no VPC endpoints are defined for DynamoDB/EFS, so all egress traverses the single NAT Gateway to the public internet. A compromised Lambda (via malicious dependency or injected payload) can freely exfiltrate consensus data, file contents, or credentials to an attacker-controlled endpoint with no network-layer restriction or DLP inspection.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Step Functions execution-data logging leaks consensus payloads to CloudWatch\", \"components\": [\"Orchestrator State Machine (all regions)\", \"CloudWatch Logs\"], \"description\": \"The state machine is configured with `includeExecutionData: true` and `LogLevel.ALL`, writing full input/output payloads (including DynamoDB keys and file paths) into CloudWatch Logs with only a 7-day default retention and no field-level redaction. Any principal with `logs:GetLogEvents` on these log groups (broader than those who should see consensus internals) can read sensitive state transition data, and short retention undermines forensic investigation after an incident.\", \"stride\": [\"Information Disclosure\", \"Repudiation\"]}, {\"name\": \"Unauthenticated trigger of orchestrator enables forged consensus requests\", \"components\": [\"Orchestrator Step Functions\", \"Consensus Controller Lambda\"], \"description\": \"There is no caller identity/authorization check inside the Lambda handler or state machine input validation \u2014 any IAM principal with `states:StartExecution` (which may be broader than intended, e.g. via a misconfigured CI/CD role) can start an orchestration that writes arbitrary 'Write Request' / 'Update State' data to EFS and DynamoDB. This lets an attacker inject spoofed consensus decisions that propagate to secondary regions via Global Tables and file sync.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Cross-region EFS 'file sync' has no real implementation \u2014 ad hoc replication channel risk\", \"components\": [\"EFS Primary\", \"EFS Secondary (us-east-1/eu-west-1)\", \"CfnOutput EfsReplicationSource/Destination\"], \"description\": \"The CDK code only emits CfnOutputs naming source/destination EFS IDs and explicitly notes true replication must be built manually (e.g., via DataSync or scripts) outside of this IaC. Whatever ad hoc mechanism operators build to satisfy the diagram's 'File Sync' edge is unreviewed here and likely to use over-privileged IAM roles or unencrypted transfer agents, creating an unaudited path for tampering with replicated files between regions.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Single NAT Gateway per region creates regional denial-of-service point\", \"components\": [\"NAT Gateway\", \"VPC West/East/EU\", \"Consensus Controller Lambda\"], \"description\": \"Each regional VPC is provisioned with `natGateways: 1` despite `maxAzs: 2`, so all Lambda egress (to DynamoDB/EFS APIs, since no VPC endpoints exist) funnels through a single NAT Gateway. An attacker able to generate volumetric traffic or exhaust NAT port allocations in one AZ can stall consensus-controller connectivity for an entire region, potentially forcing it out of the global consensus loop and skewing write-quorum behavior.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"No encryption-in-transit enforcement on EFS NFS mounts\", \"components\": [\"EFS Primary/Secondary\", \"efsMountTargetSG\", \"Consensus Controller Lambda\"], \"description\": \"`encrypted: true` only covers data at rest; the EFS file system has no mount policy requiring `elasticfilesystem:MountViaTls` / `aws:SecureTransport`, and the Lambda mounts over SG-permitted NFS (port 2049) without TLS enforced. An attacker with network visibility inside the VPC (e.g., from another compromised ENI in the same subnet) can sniff or tamper with consensus file data in transit.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"No point-in-time recovery or deletion protection on DynamoDB consensus table\", \"components\": [\"DynamoDB Consensus State table\"], \"description\": \"The table is created with `RemovalPolicy.RETAIN` but no `pointInTimeRecovery: true` and no `deletionProtection`. An attacker (or buggy automation) with write access who deletes or corrupts consensus items in bulk has no automated recovery path, leading to a potentially unrecoverable loss of the authoritative consensus state across all three regions.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Shield Standard + Route 53 provide no application-layer protection for consensus endpoints\", \"components\": [\"AWS Shield\", \"Route 53\", \"Consensus Controller Lambda\"], \"description\": \"The architecture relies on Shield (implicitly Standard tier, since no Shield Advanced subscription/protection group is configured) and Route 53 for 'DDoS protection,' but there is no WAF, API Gateway throttling, or Lambda reserved-concurrency isolation shown. An attacker can mount an application-layer flood against the consensus trigger path (e.g., repeated StartExecution calls) that Shield/Route 53 do not mitigate, exhausting Lambda concurrency or DynamoDB capacity and disrupting consensus for legitimate writers.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Cross-account/region trust gap in DynamoDB Global Table replica IAM policies\", \"components\": [\"DynamoDB Consensus State (primary)\", \"DynamoDB Replica (us-east-1/eu-west-1)\", \"ConsensusLambdaRole (per region)\"], \"description\": \"Each region's Lambda role independently calls `grantReadWriteData` against a `Table.fromTableName` reference for replicas, meaning IAM enforcement and least-privilege conditions are duplicated and can drift between regions (e.g., a laxer policy accidentally deployed in eu-west-1). A weaker secondary-region IAM configuration becomes the weakest link: compromising the eu-west-1 Lambda is sufficient to write fraudulent state that DynamoDB Global Tables then propagate as authoritative to us-west-2 and us-east-1.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Unsigned/placeholder Lambda code path signals supply-chain risk at deploy time\", \"components\": [\"Consensus Controller Lambda (all regions)\"], \"description\": \"The Lambda is deployed via `lambda.Code.fromInline` placeholder code with no code-signing (`codeSigningConfig`) or checksum verification configured in the stack. In the real deployment pipeline that replaces this placeholder, an attacker who compromises the CI/CD system or an artifact repository could inject malicious code into the consensus-critical function with no IaC-level control to detect or block it.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10371,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6545,
+    "output_tokens_details": {
+     "thinking_tokens": 2687
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10371,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6545,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10371,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10371
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

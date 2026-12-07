@@ -1,0 +1,298 @@
+{
+ "system": "serverless-payment-processing-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "API Gateway origin exposed, bypassing CloudFront/WAF",
+   "components": [
+    "API Gateway",
+    "CloudFront",
+    "WAF"
+   ],
+   "description": "The RestApi is deployed with EndpointType.EDGE but no resource policy restricting access to only the CloudFront distribution (e.g. no X-Origin-Verify secret header or VPC endpoint policy), so the default execute-api.{region}.amazonaws.com URL remains publicly callable. An attacker who discovers this URL can send requests directly to validator/payment Lambdas, completely bypassing the WAF Web ACL (webAclCloudFront) and its managed rule set / rate-limit rule.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Event Orchestrator bypasses fraud/validation pipeline",
+   "components": [
+    "Event Orchestrator Lambda",
+    "Payment Processor Lambda",
+    "Payment Reconciliation Lambda"
+   ],
+   "description": "eventOrchestratorLambda is granted direct invoke permission on paymentProcessorLambda and paymentReconciliationLambda, allowing payments to be processed and reconciled without passing through requestValidatorLambda, idempotencyCheckerLambda, or fraudDetectionLambda. If the orchestrator is compromised (e.g. via a malicious event source or injected payload) or its invoke permission is misused, an attacker can submit fraudulent/duplicate payments that skip all fraud and duplicate-detection controls.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted SSH ingress to heavy-processing EC2 instance",
+   "components": [
+    "EC2 Heavy Processing Cluster",
+    "Ec2ProcessorSecurityGroup"
+   ],
+   "description": "The security group for the EC2 instance that consumes mainPaymentQueue adds an ingress rule on tcp/22 from ec2.Peer.anyIpv4(), exposing SSH to the entire internet despite the private-subnet placement (SSH still reaches it via any NAT/bastion misconfiguration or if the SG is reused). An attacker who finds valid or brute-forced credentials/keys gains a foothold on an instance holding an IAM role with SQS consume, RDS connect, DynamoDB R/W, Lambda invoke and KMS decrypt permissions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Single shared KMS key grants broad decrypt to nearly every component",
+   "components": [
+    "KMS Key (PaymentProcessingKey)",
+    "all payment Lambdas",
+    "EC2 Heavy Processor",
+    "DynamoDB Transactions",
+    "RDS Customer Database"
+   ],
+   "description": "A single customer-managed KMS key encrypts DynamoDB, RDS, SQS, Kinesis and S3, and kmsKey.grantEncryptDecrypt / a broad kms:Decrypt,Encrypt,GenerateDataKey* policy is attached to validator, idempotency, fraud, processor, reconciliation Lambdas and the EC2 role. Compromise of the least-privileged component (e.g. requestValidatorLambda via a crafted payment payload) yields decrypt rights over all customer PII, transaction records, and backups, since there is no per-service key separation or least-privilege scoping on KMS actions.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Wildcard CORS with Authorization header enables credential replay",
+   "components": [
+    "API Gateway",
+    "Cognito User Pools"
+   ],
+   "description": "defaultCorsPreflightOptions sets allowOrigins to apigateway.Cors.ALL_ORIGINS while allowing the Authorization header used for Cognito JWTs. A malicious website can trick an authenticated user's browser into sending cross-origin requests with their Cognito token to the /payment endpoint, resulting in unauthorized payment submissions (CSRF-like token replay) under the victim's identity.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive payment data logged in cleartext via API Gateway data tracing",
+   "components": [
+    "API Gateway",
+    "CloudWatch"
+   ],
+   "description": "deployOptions sets dataTraceEnabled: true and loggingLevel INFO, causing full request/response bodies \u2014 including card data, PII, and amounts submitted to /payment \u2014 to be written to CloudWatch Logs. CloudWatch Logs are not covered by the KMS-based data-at-rest controls applied to DynamoDB/RDS/S3, so anyone with logs:GetLogEvents permission (a much broader IAM surface) can read raw payment payloads, violating PCI-DSS scope.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Database credentials/secret ARN exposed via Lambda environment variables",
+   "components": [
+    "Payment Processor Lambda",
+    "Payment Reconciliation Lambda",
+    "RDS Customer Database"
+   ],
+   "description": "lambdaCommonProps.environment includes RDS_SECRET_ARN and KMS_KEY_ARN in plaintext Lambda configuration. Anyone with lambda:GetFunctionConfiguration or console read access (a common low-privilege IAM grant) can retrieve these ARNs and, combined with any accidental IAM over-grant, pull the Secrets Manager secret to obtain RDS credentials directly rather than going through IAM database authentication.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Compromised EC2 heavy processor as lateral-movement pivot",
+   "components": [
+    "EC2 Heavy Processing Cluster",
+    "HeavyProcessorRole",
+    "Main Payment Queue",
+    "RDS",
+    "DynamoDB"
+   ],
+   "description": "heavyProcessorRole is granted mainPaymentQueue consume, paymentReconciliationLambda invoke, transactionsTable read/write, rdsInstance connect, and KMS decrypt \u2014 a very broad set of permissions for a single EC2 instance running untrusted/complex 'heavy processing' code. A remote code execution bug in that workload (e.g. a vulnerable library processing untrusted queue payloads) lets an attacker read/write transaction data, invoke reconciliation logic, and decrypt customer records.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Idempotency check race condition enables duplicate payment processing",
+   "components": [
+    "Idempotency Checker Lambda",
+    "DynamoDB Transactions"
+   ],
+   "description": "The idempotency check-and-set against DynamoDB is implemented in Lambda code outside this IaC and is not shown to use a conditional write (e.g. ConditionExpression attribute_not_exists); if implemented as separate read-then-write calls, concurrent requests with the same idempotency key racing through fraud_check and payment_processor can both pass the check, resulting in the same payment being charged/processed twice.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SQS main/retry/DLQ topology allows reprocessing and duplicate-charge loops",
+   "components": [
+    "Main Payment Queue",
+    "Retry Queue",
+    "Dead Letter Queue",
+    "Payment Processor Lambda"
+   ],
+   "description": "retryQueue is both consumed by paymentProcessorLambda (via SqsEventSource) and configured to redrive into paymentDlq after 3 failures, while paymentProcessorLambda itself can resend to retryQueue on failure. Without strict idempotency keys enforced at the processor, a payment that partially succeeds (e.g., charged upstream but Lambda times out before marking success) can be retried and re-charged against the same customer, and DLQ messages reprocessed by an operator could reinject already-settled transactions.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cognito Advanced Security disabled outside production",
+   "components": [
+    "Cognito User Pools"
+   ],
+   "description": "useCognitoAdvancedSecurityMode is only ENFORCED when envName === 'prod', leaving dev/staging user pools without compromised-credential detection, adaptive authentication, or risk-based challenges. If dev/staging shares the same account/VPC or backend services as prod (common in this stack given shared constructs), credential-stuffing against the weaker pool can be used as a stepping stone to access shared payment infrastructure.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Audit log and backup S3 buckets lack versioning/Object Lock",
+   "components": [
+    "S3 Audit Logs Bucket",
+    "S3 Backups Bucket",
+    "Kinesis Audit Stream"
+   ],
+   "description": "auditLogsBucket and backupsBucket are encrypted and block public access, but no s3.BucketVersioning or Object Lock (WORM) configuration is set. An attacker or insider with s3:PutObject/DeleteObject on these buckets (e.g. via an over-permissioned reconciliation Lambda role) can overwrite or delete audit trail evidence of fraudulent transactions, undermining forensic investigation and regulatory audit requirements.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF default-allow policy with minimal rule coverage",
+   "components": [
+    "WAF Web ACL (CloudFront)"
+   ],
+   "description": "webAclCloudFront's defaultAction is allow with only AWSManagedRulesCommonRuleSet and a 1000-req/5-min IP rate limit; there is no SQLi-specific rule group, no bot control, and no scope-down on the rate limit via the defined (but unused) ipSet. Attackers can craft payloads that evade the Common Rule Set (e.g. encoded SQL injection targeting the fraud_check or reconciliation logic) or distribute attacks across many IPs to stay under the rate limit threshold, reaching backend Lambdas unfiltered.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Plaintext payment data accessible to any KMS-decrypt-capable component",
+   "components": [
+    "Fraud Detection Lambda",
+    "Payment Processor Lambda",
+    "DynamoDB Transactions",
+    "KMS"
+   ],
+   "description": "Protection relies solely on envelope encryption at rest (DynamoDB/RDS/SQS with the shared KMS key); there is no application-level tokenization or field-level encryption of card/account data, so any Lambda in the processing chain (validator, idempotency, fraud, processor) that is granted decrypt sees full plaintext PAN/customer data. A code-injection bug in any single low-trust function (e.g. request validator parsing attacker-controlled JSON) results in full exposure of payment card data, not just that function's intended scope.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Hardcoded, predictable RDS IAM auth usernames shared across roles",
+   "components": [
+    "RDS Customer Database",
+    "Payment Reconciliation Lambda",
+    "EC2 Heavy Processor"
+   ],
+   "description": "Both paymentReconciliationLambda and the EC2 processor role call rdsInstance.grantConnect with fixed usernames ('reconciliationUser', 'processorUser') rather than per-principal dynamically scoped DB users. If RDS parameter/user-mapping is ever misconfigured, or if one role's IAM policy is broadened, the predictable username pattern makes it straightforward for a compromised identity to assume another service's database privileges via IAM database authentication.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unrestricted Lambda egress enables data exfiltration on compromise",
+   "components": [
+    "LambdaSecurityGroup",
+    "Request Validator/Fraud/Processor Lambdas"
+   ],
+   "description": "lambdaSecurityGroup is created with allowAllOutbound: true for every payment-processing Lambda, and functions pull dependencies via lambda.Code.fromAsset without mention of supply-chain controls. A compromised dependency (npm supply-chain attack) in any Lambda can freely exfiltrate decrypted transaction data, Cognito tokens, or KMS-protected secrets to an attacker-controlled endpoint over the NAT gateway with no egress filtering or VPC endpoint restriction to only AWS service traffic.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No mTLS/domain validation between CloudFront and API Gateway allows spoofed origin traffic",
+   "components": [
+    "CloudFront",
+    "API Gateway"
+   ],
+   "description": "The HttpOrigin configuration uses HTTPS_ONLY but there is no custom origin verify header/secret checked by API Gateway (e.g. via a request validator or Lambda authorizer check), and the commented-out ACM certificate/domain means the CDN is likely still using the default cloudfront.net domain without a custom TLS identity. This allows traffic impersonating legitimate CloudFront requests to reach the API without cryptographic proof of origin, compounding the direct-API-access risk (#1).",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "CloudWatch/SNS alerting pipeline lacks integrity protection, enabling alert suppression",
+   "components": [
+    "CloudWatch Alarms",
+    "SNS Alerts Topic"
+   ],
+   "description": "alertsTopic's resource policy only restricts who can publish (cloudwatch.amazonaws.com) but any IAM principal with cloudwatch:DisableAlarmActions or cloudwatch:DeleteAlarms (a common operational permission) can silently disable the PaymentDLQAlarm or per-Lambda error alarms. An attacker who has already gained a foothold (e.g. via one of the Lambda compromises above) could disable alerting before triggering fraudulent transactions to avoid detection.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Dead Letter Queue reprocessing without re-validation enables replay/tampering",
+   "components": [
+    "Dead Letter Queue",
+    "Payment Processor Lambda"
+   ],
+   "description": "Messages redriven from paymentDlq back into processing (a common operational runbook) are not shown to be re-validated against fraud_check or idempotency_checker before re-entering payment_processor. An attacker who can write to the DLQ (via an over-permissioned role) or who manipulates a legitimately failed message before manual redrive could get a tampered payment instruction processed outside the full validation pipeline.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "RDS Multi-AZ and encryption-at-rest do not mitigate account-level KMS key deletion/compromise",
+   "components": [
+    "KMS Key",
+    "RDS Customer Database",
+    "DynamoDB Transactions"
+   ],
+   "description": "The KMS key has RemovalPolicy.RETAIN and key rotation enabled, but no explicit key policy shown restricting kms:ScheduleKeyDeletion or cross-account usage; an over-privileged administrative IAM identity (e.g. via a misconfigured break-glass role) could schedule deletion of the single key encrypting both RDS and DynamoDB, rendering all customer and transaction data permanently unrecoverable, a catastrophic denial-of-service against the entire platform.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"API Gateway origin exposed, bypassing CloudFront/WAF\",\n      \"components\": [\"API Gateway\", \"CloudFront\", \"WAF\"],\n      \"description\": \"The RestApi is deployed with EndpointType.EDGE but no resource policy restricting access to only the CloudFront distribution (e.g. no X-Origin-Verify secret header or VPC endpoint policy), so the default execute-api.{region}.amazonaws.com URL remains publicly callable. An attacker who discovers this URL can send requests directly to validator/payment Lambdas, completely bypassing the WAF Web ACL (webAclCloudFront) and its managed rule set / rate-limit rule.\",\n      \"stride\": [\"Spoofing\", \"Denial of Service\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Event Orchestrator bypasses fraud/validation pipeline\",\n      \"components\": [\"Event Orchestrator Lambda\", \"Payment Processor Lambda\", \"Payment Reconciliation Lambda\"],\n      \"description\": \"eventOrchestratorLambda is granted direct invoke permission on paymentProcessorLambda and paymentReconciliationLambda, allowing payments to be processed and reconciled without passing through requestValidatorLambda, idempotencyCheckerLambda, or fraudDetectionLambda. If the orchestrator is compromised (e.g. via a malicious event source or injected payload) or its invoke permission is misused, an attacker can submit fraudulent/duplicate payments that skip all fraud and duplicate-detection controls.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unrestricted SSH ingress to heavy-processing EC2 instance\",\n      \"components\": [\"EC2 Heavy Processing Cluster\", \"Ec2ProcessorSecurityGroup\"],\n      \"description\": \"The security group for the EC2 instance that consumes mainPaymentQueue adds an ingress rule on tcp/22 from ec2.Peer.anyIpv4(), exposing SSH to the entire internet despite the private-subnet placement (SSH still reaches it via any NAT/bastion misconfiguration or if the SG is reused). An attacker who finds valid or brute-forced credentials/keys gains a foothold on an instance holding an IAM role with SQS consume, RDS connect, DynamoDB R/W, Lambda invoke and KMS decrypt permissions.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Single shared KMS key grants broad decrypt to nearly every component\",\n      \"components\": [\"KMS Key (PaymentProcessingKey)\", \"all payment Lambdas\", \"EC2 Heavy Processor\", \"DynamoDB Transactions\", \"RDS Customer Database\"],\n      \"description\": \"A single customer-managed KMS key encrypts DynamoDB, RDS, SQS, Kinesis and S3, and kmsKey.grantEncryptDecrypt / a broad kms:Decrypt,Encrypt,GenerateDataKey* policy is attached to validator, idempotency, fraud, processor, reconciliation Lambdas and the EC2 role. Compromise of the least-privileged component (e.g. requestValidatorLambda via a crafted payment payload) yields decrypt rights over all customer PII, transaction records, and backups, since there is no per-service key separation or least-privilege scoping on KMS actions.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Wildcard CORS with Authorization header enables credential replay\",\n      \"components\": [\"API Gateway\", \"Cognito User Pools\"],\n      \"description\": \"defaultCorsPreflightOptions sets allowOrigins to apigateway.Cors.ALL_ORIGINS while allowing the Authorization header used for Cognito JWTs. A malicious website can trick an authenticated user's browser into sending cross-origin requests with their Cognito token to the /payment endpoint, resulting in unauthorized payment submissions (CSRF-like token replay) under the victim's identity.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Sensitive payment data logged in cleartext via API Gateway data tracing\",\n      \"components\": [\"API Gateway\", \"CloudWatch\"],\n      \"description\": \"deployOptions sets dataTraceEnabled: true and loggingLevel INFO, causing full request/response bodies \u2014 including card data, PII, and amounts submitted to /payment \u2014 to be written to CloudWatch Logs. CloudWatch Logs are not covered by the KMS-based data-at-rest controls applied to DynamoDB/RDS/S3, so anyone with logs:GetLogEvents permission (a much broader IAM surface) can read raw payment payloads, violating PCI-DSS scope.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Database credentials/secret ARN exposed via Lambda environment variables\",\n      \"components\": [\"Payment Processor Lambda\", \"Payment Reconciliation Lambda\", \"RDS Customer Database\"],\n      \"description\": \"lambdaCommonProps.environment includes RDS_SECRET_ARN and KMS_KEY_ARN in plaintext Lambda configuration. Anyone with lambda:GetFunctionConfiguration or console read access (a common low-privilege IAM grant) can retrieve these ARNs and, combined with any accidental IAM over-grant, pull the Secrets Manager secret to obtain RDS credentials directly rather than going through IAM database authentication.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Compromised EC2 heavy processor as lateral-movement pivot\",\n      \"components\": [\"EC2 Heavy Processing Cluster\", \"HeavyProcessorRole\", \"Main Payment Queue\", \"RDS\", \"DynamoDB\"],\n      \"description\": \"heavyProcessorRole is granted mainPaymentQueue consume, paymentReconciliationLambda invoke, transactionsTable read/write, rdsInstance connect, and KMS decrypt \u2014 a very broad set of permissions for a single EC2 instance running untrusted/complex 'heavy processing' code. A remote code execution bug in that workload (e.g. a vulnerable library processing untrusted queue payloads) lets an attacker read/write transaction data, invoke reconciliation logic, and decrypt customer records.\",\n      \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Idempotency check race condition enables duplicate payment processing\",\n      \"components\": [\"Idempotency Checker Lambda\", \"DynamoDB Transactions\"],\n      \"description\": \"The idempotency check-and-set against DynamoDB is implemented in Lambda code outside this IaC and is not shown to use a conditional write (e.g. ConditionExpression attribute_not_exists); if implemented as separate read-then-write calls, concurrent requests with the same idempotency key racing through fraud_check and payment_processor can both pass the check, resulting in the same payment being charged/processed twice.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"SQS main/retry/DLQ topology allows reprocessing and duplicate-charge loops\",\n      \"components\": [\"Main Payment Queue\", \"Retry Queue\", \"Dead Letter Queue\", \"Payment Processor Lambda\"],\n      \"description\": \"retryQueue is both consumed by paymentProcessorLambda (via SqsEventSource) and configured to redrive into paymentDlq after 3 failures, while paymentProcessorLambda itself can resend to retryQueue on failure. Without strict idempotency keys enforced at the processor, a payment that partially succeeds (e.g., charged upstream but Lambda times out before marking success) can be retried and re-charged against the same customer, and DLQ messages reprocessed by an operator could reinject already-settled transactions.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Cognito Advanced Security disabled outside production\",\n      \"components\": [\"Cognito User Pools\"],\n      \"description\": \"useCognitoAdvancedSecurityMode is only ENFORCED when envName === 'prod', leaving dev/staging user pools without compromised-credential detection, adaptive authentication, or risk-based challenges. If dev/staging shares the same account/VPC or backend services as prod (common in this stack given shared constructs), credential-stuffing against the weaker pool can be used as a stepping stone to access shared payment infrastructure.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Audit log and backup S3 buckets lack versioning/Object Lock\",\n      \"components\": [\"S3 Audit Logs Bucket\", \"S3 Backups Bucket\", \"Kinesis Audit Stream\"],\n      \"description\": \"auditLogsBucket and backupsBucket are encrypted and block public access, but no s3.BucketVersioning or Object Lock (WORM) configuration is set. An attacker or insider with s3:PutObject/DeleteObject on these buckets (e.g. via an over-permissioned reconciliation Lambda role) can overwrite or delete audit trail evidence of fraudulent transactions, undermining forensic investigation and regulatory audit requirements.\",\n      \"stride\": [\"Repudiation\", \"Tampering\"]\n    },\n    {\n      \"name\": \"WAF default-allow policy with minimal rule coverage\",\n      \"components\": [\"WAF Web ACL (CloudFront)\"],\n      \"description\": \"webAclCloudFront's defaultAction is allow with only AWSManagedRulesCommonRuleSet and a 1000-req/5-min IP rate limit; there is no SQLi-specific rule group, no bot control, and no scope-down on the rate limit via the defined (but unused) ipSet. Attackers can craft payloads that evade the Common Rule Set (e.g. encoded SQL injection targeting the fraud_check or reconciliation logic) or distribute attacks across many IPs to stay under the rate limit threshold, reaching backend Lambdas unfiltered.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Plaintext payment data accessible to any KMS-decrypt-capable component\",\n      \"components\": [\"Fraud Detection Lambda\", \"Payment Processor Lambda\", \"DynamoDB Transactions\", \"KMS\"],\n      \"description\": \"Protection relies solely on envelope encryption at rest (DynamoDB/RDS/SQS with the shared KMS key); there is no application-level tokenization or field-level encryption of card/account data, so any Lambda in the processing chain (validator, idempotency, fraud, processor) that is granted decrypt sees full plaintext PAN/customer data. A code-injection bug in any single low-trust function (e.g. request validator parsing attacker-controlled JSON) results in full exposure of payment card data, not just that function's intended scope.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Hardcoded, predictable RDS IAM auth usernames shared across roles\",\n      \"components\": [\"RDS Customer Database\", \"Payment Reconciliation Lambda\", \"EC2 Heavy Processor\"],\n      \"description\": \"Both paymentReconciliationLambda and the EC2 processor role call rdsInstance.grantConnect with fixed usernames ('reconciliationUser', 'processorUser') rather than per-principal dynamically scoped DB users. If RDS parameter/user-mapping is ever misconfigured, or if one role's IAM policy is broadened, the predictable username pattern makes it straightforward for a compromised identity to assume another service's database privileges via IAM database authentication.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Unrestricted Lambda egress enables data exfiltration on compromise\",\n      \"components\": [\"LambdaSecurityGroup\", \"Request Validator/Fraud/Processor Lambdas\"],\n      \"description\": \"lambdaSecurityGroup is created with allowAllOutbound: true for every payment-processing Lambda, and functions pull dependencies via lambda.Code.fromAsset without mention of supply-chain controls. A compromised dependency (npm supply-chain attack) in any Lambda can freely exfiltrate decrypted transaction data, Cognito tokens, or KMS-protected secrets to an attacker-controlled endpoint over the NAT gateway with no egress filtering or VPC endpoint restriction to only AWS service traffic.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"No mTLS/domain validation between CloudFront and API Gateway allows spoofed origin traffic\",\n      \"components\": [\"CloudFront\", \"API Gateway\"],\n      \"description\": \"The HttpOrigin configuration uses HTTPS_ONLY but there is no custom origin verify header/secret checked by API Gateway (e.g. via a request validator or Lambda authorizer check), and the commented-out ACM certificate/domain means the CDN is likely still using the default cloudfront.net domain without a custom TLS identity. This allows traffic impersonating legitimate CloudFront requests to reach the API without cryptographic proof of origin, compounding the direct-API-access risk (#1).\",\n      \"stride\": [\"Spoofing\"]\n    },\n    {\n      \"name\": \"CloudWatch/SNS alerting pipeline lacks integrity protection, enabling alert suppression\",\n      \"components\": [\"CloudWatch Alarms\", \"SNS Alerts Topic\"],\n      \"description\": \"alertsTopic's resource policy only restricts who can publish (cloudwatch.amazonaws.com) but any IAM principal with cloudwatch:DisableAlarmActions or cloudwatch:DeleteAlarms (a common operational permission) can silently disable the PaymentDLQAlarm or per-Lambda error alarms. An attacker who has already gained a foothold (e.g. via one of the Lambda compromises above) could disable alerting before triggering fraudulent transactions to avoid detection.\",\n      \"stride\": [\"Repudiation\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Dead Letter Queue reprocessing without re-validation enables replay/tampering\",\n      \"components\": [\"Dead Letter Queue\", \"Payment Processor Lambda\"],\n      \"description\": \"Messages redriven from paymentDlq back into processing (a common operational runbook) are not shown to be re-validated against fraud_check or idempotency_checker before re-entering payment_processor. An attacker who can write to the DLQ (via an over-permissioned role) or who manipulates a legitimately failed message before manual redrive could get a tampered payment instruction processed outside the full validation pipeline.\",\n      \"stride\": [\"Tampering\", \"Repudiation\"]\n    },\n    {\n      \"name\": \"RDS Multi-AZ and encryption-at-rest do not mitigate account-level KMS key deletion/compromise\",\n      \"components\": [\"KMS Key\", \"RDS Customer Database\", \"DynamoDB Transactions\"],\n      \"description\": \"The KMS key has RemovalPolicy.RETAIN and key rotation enabled, but no explicit key policy shown restricting kms:ScheduleKeyDeletion or cross-account usage; an over-privileged administrative IAM identity (e.g. via a misconfigured break-glass role) could schedule deletion of the single key encrypting both RDS and DynamoDB, rendering all customer and transaction data permanently unrecoverable, a catastrophic denial-of-service against the entire platform.\",\n      \"stride\": [\"Denial of Service\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14868,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8408,
+    "output_tokens_details": {
+     "thinking_tokens": 2984
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14868,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8408,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14868,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14868
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

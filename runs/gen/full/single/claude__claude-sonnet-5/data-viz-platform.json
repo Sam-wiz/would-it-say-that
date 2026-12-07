@@ -1,0 +1,315 @@
+{
+ "system": "data-viz-platform",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated API Gateway endpoints despite claimed IAM auth",
+   "components": [
+    "API Gateway (Data API)",
+    "Upload Handler Lambda",
+    "Query Handler Lambda",
+    "IAM"
+   ],
+   "description": "The CDK wires 'POST /upload' and 'POST /query' with plain LambdaIntegration and no `authorizationType: IAM` or Cognito authorizer, while the diagram implies IAM-gated access. Any anonymous internet user reaching the CloudFront `/api/*` behavior or the execute-api URL directly can invoke upload/query functions, write arbitrary data to the raw bucket, or run Athena queries against processed data.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Direct execute-api origin bypasses CloudFront controls",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway",
+    "HttpOrigin"
+   ],
+   "description": "CloudFront forwards `/api/*` to the API Gateway's default `execute-api.<region>.amazonaws.com` endpoint, which remains publicly invocable on its own. An attacker can call the API Gateway URL directly, bypassing any CloudFront-level WAF, caching, or geo-restriction controls, undermining the edge security model entirely.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared over-privileged Lambda execution role",
+   "components": [
+    "LambdaExecutionRole",
+    "Upload Handler",
+    "Data Processor",
+    "Query Handler",
+    "Visualization Generator",
+    "Raw Data Bucket",
+    "Processed Data Bucket",
+    "Metadata Store"
+   ],
+   "description": "All four Lambdas share one IAM role with grantReadWrite on both S3 buckets, full read/write on DynamoDB, and Athena/Glue query rights. Compromising the least-trusted function (e.g., Upload Handler parsing attacker-controlled files) grants the attacker lateral access to read/tamper with processed data, metadata, and query engine results.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Static website S3 bucket is directly publicly readable/writable-policy, bypassing CloudFront OAC",
+   "components": [
+    "Static Website Bucket",
+    "CloudFront Distribution"
+   ],
+   "description": "`publicReadAccess: true` with a permissive BlockPublicAccess config exposes the bucket at its S3 endpoint, and CloudFront uses the legacy `S3Origin` without Origin Access Control, so the bucket is reachable independent of CloudFront. An attacker can enumerate, scrape, or (if bucket policy/ACL misconfigured further) deface site content without ever touching the CDN.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Wide-open CORS with Authorization header on all origins",
+   "components": [
+    "API Gateway"
+   ],
+   "description": "`defaultCorsPreflightOptions` allows `Cors.ALL_ORIGINS` plus the `Authorization` and `X-Api-Key` headers. A malicious web page can trick an authenticated victim's browser into making cross-origin calls to `/upload` or `/query` carrying credentials/tokens, exfiltrating uploaded data or query results (CSRF/credential-relay style attack).",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unvalidated file upload processed by Data Processor Lambda",
+   "components": [
+    "Upload Handler Lambda",
+    "Raw Data Bucket",
+    "Processing Queue (SQS)",
+    "Data Processor Lambda"
+   ],
+   "description": "Uploaded objects go straight to the Raw Data Bucket and are queued for processing with no schema/type/size validation, AV scanning, or sandboxing mentioned. A crafted file (malformed CSV/Parquet, zip bomb, path-traversal filename) can crash or exploit the parsing library in the Data Processor, enabling DoS, resource exhaustion, or code execution within the shared execution role's blast radius.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Athena query injection via Query Handler",
+   "components": [
+    "Query Handler Lambda",
+    "Athena (Data Query Engine)",
+    "Glue Data Catalog",
+    "Processed Data Bucket"
+   ],
+   "description": "The Query Handler takes user-supplied query parameters from `/query` and executes Athena queries with broad `athena:StartQueryExecution`/`glue:GetTable` permissions on wildcard table resources. Without parameterized/sanitized query construction, an attacker can inject SQL to read other tenants' data, enumerate the full Glue catalog, or exhaust Athena scan costs.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "SQS Processing Queue lacks restrictive access policy",
+   "components": [
+    "Processing Queue (SQS)",
+    "Upload Handler",
+    "Data Processor"
+   ],
+   "description": "The FIFO queue is granted broadly via `grantSendMessages`/`grantConsumeMessages` to the shared Lambda role with no explicit queue resource policy restricting principals. If the queue URL/ARN leaks or IAM is otherwise compromised, an attacker can inject spoofed processing tasks pointing to attacker-controlled S3 keys, causing the processor to ingest malicious data as trusted.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SNS Notifications topic open to unauthorized publish/subscribe",
+   "components": [
+    "Notifications Topic (SNS)",
+    "EventBridge Event Bus",
+    "Platform Users"
+   ],
+   "description": "No topic policy restricts who can publish to or subscribe on the SNS topic that ultimately reaches users. An attacker with any publish permission (or a misconfigured cross-account principal) could send spoofed/phishing notifications impersonating the platform, or subscribe to exfiltrate legitimate operational data sent in notifications.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Orphaned public-facing ALB with open ingress",
+   "components": [
+    "Application Load Balancer",
+    "VPC",
+    "ALB Security Group"
+   ],
+   "description": "An ALB is provisioned internet-facing with a security group allowing 0.0.0.0/0 on ports 80/443 and an open HTTP listener, but no target group/Lambda targets are actually attached in this stack. This creates unmonitored, undocumented attack surface (port scanning, default ALB responses, future accidental target attachment) that isn't part of the intended data flow and is easy to overlook in security reviews.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Full request/response tracing logged by API Gateway",
+   "components": [
+    "API Gateway",
+    "CloudWatch"
+   ],
+   "description": "`dataTraceEnabled: true` with `MethodLoggingLevel.INFO` causes API Gateway to log full request and response bodies \u2014 including any sensitive data uploaded via `/upload` or returned by `/query` \u2014 into CloudWatch Logs, which has broader IAM read access and longer/implicit retention than the data buckets themselves.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambdas not deployed in VPC enable unrestricted data exfiltration",
+   "components": [
+    "Upload Handler",
+    "Data Processor",
+    "Query Handler",
+    "Visualization Generator",
+    "Raw Data Bucket",
+    "Processed Data Bucket"
+   ],
+   "description": "Although a VPC is created in the stack, none of the four data-handling Lambdas are attached to it, so they have unrestricted internet egress. A compromised Lambda (via the upload/injection vectors above) can freely exfiltrate raw or processed data to an attacker-controlled external endpoint with no network-layer egress filtering or VPC endpoint enforcement.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Athena/Glue IAM policy grants read access to raw (pre-processing) data bucket",
+   "components": [
+    "LambdaExecutionRole",
+    "Raw Data Bucket",
+    "Athena"
+   ],
+   "description": "The Athena/Glue policy statement explicitly includes `rawDataBucket.bucketArn + '/*'` as a resource even though Athena is only meant to query the processed bucket. This violates data-processing boundaries, allowing a compromised Query Handler to read unprocessed/unsanitized uploads that may contain unredacted sensitive or malicious content.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No AWS WAF on CloudFront or API Gateway",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway"
+   ],
+   "description": "Neither the CDN nor the REST API has an associated WAFv2 WebACL, leaving no layer-7 protection against SQL/command injection, bot scraping, credential stuffing, or volumetric application-layer DoS targeting `/upload` and `/query`, which is especially risky given the unauthenticated endpoints noted above.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No throttling/usage plan on API Gateway",
+   "components": [
+    "API Gateway",
+    "Upload Handler",
+    "Query Handler"
+   ],
+   "description": "No `UsagePlan`, API key requirement, or per-method throttling is configured, so a single client (or botnet) can flood `/upload` and `/query`, driving Lambda concurrency limits, Athena scan costs, and SQS/S3 write volume into denial-of-service and cost-exhaustion territory ('Denial of Wallet').",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge rule pattern/target misconfiguration enables event spoofing",
+   "components": [
+    "EventBridge Event Bus",
+    "Notifications Topic (SNS)"
+   ],
+   "description": "The rule matches on a generic `aws.lambda` source and a detail-type that isn't a genuine native CloudTrail/Lambda event, suggesting the intended filtering is ineffective. Combined with a default event bus (not a custom bus with resource policy), any AWS service or account event matching the loose pattern could trigger spurious notifications to users, or legitimate processing events could be missed (silent failure of the alerting path).",
+   "stride": [
+    "Spoofing",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "AWS-managed (not customer-managed) encryption keys limit key-level audit/control",
+   "components": [
+    "Raw Data Bucket",
+    "Processed Data Bucket",
+    "Metadata Store (DynamoDB)",
+    "Processing Queue (SQS)"
+   ],
+   "description": "All data stores use SSE-S3/AWS-managed/SQS-managed encryption rather than customer-managed KMS keys, so there is no fine-grained key policy, no ability to revoke access via key disablement, and no CloudTrail visibility into key usage for sensitive raw uploads or metadata \u2014 reducing incident-response and data-sovereignty capabilities.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glue Crawler scheduled read access broadens schema exposure",
+   "components": [
+    "Glue Crawler",
+    "Glue Data Catalog",
+    "Processed Data Bucket"
+   ],
+   "description": "A daily crawler with a dedicated role reads the entire processed data bucket and auto-updates the Glue Catalog with `MergeNewColumns`/`LOG` behavior. If an attacker can write crafted files into the processed bucket (e.g., via a compromised Data Processor), they can manipulate the catalog schema or inject rogue tables/partitions that Athena and the Query Handler later trust.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "removalPolicy/autoDeleteObjects context flag risks destructive data loss",
+   "components": [
+    "Raw Data Bucket",
+    "Processed Data Bucket",
+    "Metadata Store",
+    "Static Website Bucket"
+   ],
+   "description": "Buckets and the DynamoDB table honor a single stack-wide `removalPolicy` context value; if `removalPolicy=destroy` is accidentally passed in a production deployment (or an attacker with deploy pipeline access sets this context), all raw/processed data and metadata are deleted on stack teardown with `autoDeleteObjects` enabled, with no independent safeguard.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Build-time dummy Lambda handler generation is a supply-chain injection point",
+   "components": [
+    "CDK synth process",
+    "Upload/Processor/Query/Viz Lambdas"
+   ],
+   "description": "The `createLambdaFunction` helper writes handler `.ts` files to disk at `cdk synth` time if they don't already exist. If the build/CI environment or repository is compromised, an attacker can pre-plant malicious handler files that get bundled and deployed as the actual Lambda code, achieving code execution under the over-privileged Lambda role.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated API Gateway endpoints despite claimed IAM auth\", \"components\": [\"API Gateway (Data API)\", \"Upload Handler Lambda\", \"Query Handler Lambda\", \"IAM\"], \"description\": \"The CDK wires 'POST /upload' and 'POST /query' with plain LambdaIntegration and no `authorizationType: IAM` or Cognito authorizer, while the diagram implies IAM-gated access. Any anonymous internet user reaching the CloudFront `/api/*` behavior or the execute-api URL directly can invoke upload/query functions, write arbitrary data to the raw bucket, or run Athena queries against processed data.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Direct execute-api origin bypasses CloudFront controls\", \"components\": [\"CloudFront Distribution\", \"API Gateway\", \"HttpOrigin\"], \"description\": \"CloudFront forwards `/api/*` to the API Gateway's default `execute-api.<region>.amazonaws.com` endpoint, which remains publicly invocable on its own. An attacker can call the API Gateway URL directly, bypassing any CloudFront-level WAF, caching, or geo-restriction controls, undermining the edge security model entirely.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Shared over-privileged Lambda execution role\", \"components\": [\"LambdaExecutionRole\", \"Upload Handler\", \"Data Processor\", \"Query Handler\", \"Visualization Generator\", \"Raw Data Bucket\", \"Processed Data Bucket\", \"Metadata Store\"], \"description\": \"All four Lambdas share one IAM role with grantReadWrite on both S3 buckets, full read/write on DynamoDB, and Athena/Glue query rights. Compromising the least-trusted function (e.g., Upload Handler parsing attacker-controlled files) grants the attacker lateral access to read/tamper with processed data, metadata, and query engine results.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Static website S3 bucket is directly publicly readable/writable-policy, bypassing CloudFront OAC\", \"components\": [\"Static Website Bucket\", \"CloudFront Distribution\"], \"description\": \"`publicReadAccess: true` with a permissive BlockPublicAccess config exposes the bucket at its S3 endpoint, and CloudFront uses the legacy `S3Origin` without Origin Access Control, so the bucket is reachable independent of CloudFront. An attacker can enumerate, scrape, or (if bucket policy/ACL misconfigured further) deface site content without ever touching the CDN.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Wide-open CORS with Authorization header on all origins\", \"components\": [\"API Gateway\"], \"description\": \"`defaultCorsPreflightOptions` allows `Cors.ALL_ORIGINS` plus the `Authorization` and `X-Api-Key` headers. A malicious web page can trick an authenticated victim's browser into making cross-origin calls to `/upload` or `/query` carrying credentials/tokens, exfiltrating uploaded data or query results (CSRF/credential-relay style attack).\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Unvalidated file upload processed by Data Processor Lambda\", \"components\": [\"Upload Handler Lambda\", \"Raw Data Bucket\", \"Processing Queue (SQS)\", \"Data Processor Lambda\"], \"description\": \"Uploaded objects go straight to the Raw Data Bucket and are queued for processing with no schema/type/size validation, AV scanning, or sandboxing mentioned. A crafted file (malformed CSV/Parquet, zip bomb, path-traversal filename) can crash or exploit the parsing library in the Data Processor, enabling DoS, resource exhaustion, or code execution within the shared execution role's blast radius.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Elevation of Privilege\"]}, {\"name\": \"Athena query injection via Query Handler\", \"components\": [\"Query Handler Lambda\", \"Athena (Data Query Engine)\", \"Glue Data Catalog\", \"Processed Data Bucket\"], \"description\": \"The Query Handler takes user-supplied query parameters from `/query` and executes Athena queries with broad `athena:StartQueryExecution`/`glue:GetTable` permissions on wildcard table resources. Without parameterized/sanitized query construction, an attacker can inject SQL to read other tenants' data, enumerate the full Glue catalog, or exhaust Athena scan costs.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"SQS Processing Queue lacks restrictive access policy\", \"components\": [\"Processing Queue (SQS)\", \"Upload Handler\", \"Data Processor\"], \"description\": \"The FIFO queue is granted broadly via `grantSendMessages`/`grantConsumeMessages` to the shared Lambda role with no explicit queue resource policy restricting principals. If the queue URL/ARN leaks or IAM is otherwise compromised, an attacker can inject spoofed processing tasks pointing to attacker-controlled S3 keys, causing the processor to ingest malicious data as trusted.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"SNS Notifications topic open to unauthorized publish/subscribe\", \"components\": [\"Notifications Topic (SNS)\", \"EventBridge Event Bus\", \"Platform Users\"], \"description\": \"No topic policy restricts who can publish to or subscribe on the SNS topic that ultimately reaches users. An attacker with any publish permission (or a misconfigured cross-account principal) could send spoofed/phishing notifications impersonating the platform, or subscribe to exfiltrate legitimate operational data sent in notifications.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Orphaned public-facing ALB with open ingress\", \"components\": [\"Application Load Balancer\", \"VPC\", \"ALB Security Group\"], \"description\": \"An ALB is provisioned internet-facing with a security group allowing 0.0.0.0/0 on ports 80/443 and an open HTTP listener, but no target group/Lambda targets are actually attached in this stack. This creates unmonitored, undocumented attack surface (port scanning, default ALB responses, future accidental target attachment) that isn't part of the intended data flow and is easy to overlook in security reviews.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"Full request/response tracing logged by API Gateway\", \"components\": [\"API Gateway\", \"CloudWatch\"], \"description\": \"`dataTraceEnabled: true` with `MethodLoggingLevel.INFO` causes API Gateway to log full request and response bodies \u2014 including any sensitive data uploaded via `/upload` or returned by `/query` \u2014 into CloudWatch Logs, which has broader IAM read access and longer/implicit retention than the data buckets themselves.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lambdas not deployed in VPC enable unrestricted data exfiltration\", \"components\": [\"Upload Handler\", \"Data Processor\", \"Query Handler\", \"Visualization Generator\", \"Raw Data Bucket\", \"Processed Data Bucket\"], \"description\": \"Although a VPC is created in the stack, none of the four data-handling Lambdas are attached to it, so they have unrestricted internet egress. A compromised Lambda (via the upload/injection vectors above) can freely exfiltrate raw or processed data to an attacker-controlled external endpoint with no network-layer egress filtering or VPC endpoint enforcement.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Athena/Glue IAM policy grants read access to raw (pre-processing) data bucket\", \"components\": [\"LambdaExecutionRole\", \"Raw Data Bucket\", \"Athena\"], \"description\": \"The Athena/Glue policy statement explicitly includes `rawDataBucket.bucketArn + '/*'` as a resource even though Athena is only meant to query the processed bucket. This violates data-processing boundaries, allowing a compromised Query Handler to read unprocessed/unsanitized uploads that may contain unredacted sensitive or malicious content.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"No AWS WAF on CloudFront or API Gateway\", \"components\": [\"CloudFront Distribution\", \"API Gateway\"], \"description\": \"Neither the CDN nor the REST API has an associated WAFv2 WebACL, leaving no layer-7 protection against SQL/command injection, bot scraping, credential stuffing, or volumetric application-layer DoS targeting `/upload` and `/query`, which is especially risky given the unauthenticated endpoints noted above.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"No throttling/usage plan on API Gateway\", \"components\": [\"API Gateway\", \"Upload Handler\", \"Query Handler\"], \"description\": \"No `UsagePlan`, API key requirement, or per-method throttling is configured, so a single client (or botnet) can flood `/upload` and `/query`, driving Lambda concurrency limits, Athena scan costs, and SQS/S3 write volume into denial-of-service and cost-exhaustion territory ('Denial of Wallet').\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"EventBridge rule pattern/target misconfiguration enables event spoofing\", \"components\": [\"EventBridge Event Bus\", \"Notifications Topic (SNS)\"], \"description\": \"The rule matches on a generic `aws.lambda` source and a detail-type that isn't a genuine native CloudTrail/Lambda event, suggesting the intended filtering is ineffective. Combined with a default event bus (not a custom bus with resource policy), any AWS service or account event matching the loose pattern could trigger spurious notifications to users, or legitimate processing events could be missed (silent failure of the alerting path).\", \"stride\": [\"Spoofing\", \"Repudiation\"]}, {\"name\": \"AWS-managed (not customer-managed) encryption keys limit key-level audit/control\", \"components\": [\"Raw Data Bucket\", \"Processed Data Bucket\", \"Metadata Store (DynamoDB)\", \"Processing Queue (SQS)\"], \"description\": \"All data stores use SSE-S3/AWS-managed/SQS-managed encryption rather than customer-managed KMS keys, so there is no fine-grained key policy, no ability to revoke access via key disablement, and no CloudTrail visibility into key usage for sensitive raw uploads or metadata \u2014 reducing incident-response and data-sovereignty capabilities.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Glue Crawler scheduled read access broadens schema exposure\", \"components\": [\"Glue Crawler\", \"Glue Data Catalog\", \"Processed Data Bucket\"], \"description\": \"A daily crawler with a dedicated role reads the entire processed data bucket and auto-updates the Glue Catalog with `MergeNewColumns`/`LOG` behavior. If an attacker can write crafted files into the processed bucket (e.g., via a compromised Data Processor), they can manipulate the catalog schema or inject rogue tables/partitions that Athena and the Query Handler later trust.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"removalPolicy/autoDeleteObjects context flag risks destructive data loss\", \"components\": [\"Raw Data Bucket\", \"Processed Data Bucket\", \"Metadata Store\", \"Static Website Bucket\"], \"description\": \"Buckets and the DynamoDB table honor a single stack-wide `removalPolicy` context value; if `removalPolicy=destroy` is accidentally passed in a production deployment (or an attacker with deploy pipeline access sets this context), all raw/processed data and metadata are deleted on stack teardown with `autoDeleteObjects` enabled, with no independent safeguard.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Build-time dummy Lambda handler generation is a supply-chain injection point\", \"components\": [\"CDK synth process\", \"Upload/Processor/Query/Viz Lambdas\"], \"description\": \"The `createLambdaFunction` helper writes handler `.ts` files to disk at `cdk synth` time if they don't already exist. If the build/CI environment or repository is compromised, an attacker can pre-plant malicious handler files that get bundled and deployed as the actual Lambda code, achieving code execution under the over-privileged Lambda role.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11514,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6990,
+    "output_tokens_details": {
+     "thinking_tokens": 2583
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11514,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6990,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11514,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11514
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

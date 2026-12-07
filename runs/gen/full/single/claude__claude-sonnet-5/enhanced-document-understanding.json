@@ -1,0 +1,284 @@
+{
+ "system": "enhanced-document-understanding",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "API Gateway origin exposed outside CloudFront",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway (REST)"
+   ],
+   "description": "The CDK configures CloudFront's API behavior with a custom origin pointing at the raw `execute-api` domain, but there is no API Gateway resource policy, custom header secret, or Origin Access Control restricting invocation to CloudFront only. An attacker can call `https://{api-id}.execute-api.{region}.amazonaws.com/{stage}/...` directly, bypassing any CloudFront-level protections (WAF, caching, geo-restriction) and hitting Lambdas/Cognito authorizer directly.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Open self-signup Cognito pool enables denial-of-wallet and tenant access",
+   "components": [
+    "Cognito User Pool",
+    "API Gateway (REST)",
+    "Workflow Orchestrator Lambda",
+    "Step Functions Workflows",
+    "Kendra Index"
+   ],
+   "description": "`selfSignUpEnabled: true` with no email-domain restriction or admin approval lets any internet user register an account and obtain a valid JWT accepted by the Cognito authorizer. Once authenticated, the attacker can request presigned URLs, upload many large documents, and trigger expensive Textract/Comprehend/Step Functions executions repeatedly, driving a denial-of-wallet attack and potentially viewing/searching other tenants' cases if authorization is not enforced per-user.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "IDOR on case/document data via Workflow Orchestrator and Case Management table",
+   "components": [
+    "Workflow Orchestrator Lambda",
+    "DynamoDB Case Management Table",
+    "API Gateway (REST)"
+   ],
+   "description": "The `POST /cases` endpoint only checks that the caller is *a* valid Cognito user, not that they own the `caseId`/`documentId` they reference; the orchestrator Lambda code (not shown but implied) likely trusts caller-supplied identifiers when reading/writing `EduCaseManagement`. Any authenticated user can enumerate or guess caseId/documentId pairs to read, modify, or delete other users' case records and associated document metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted presigned-upload Lambda permits arbitrary object write/overwrite",
+   "components": [
+    "Generate Presigned URL Lambda",
+    "S3 Raw Documents Bucket"
+   ],
+   "description": "`rawDocsBucket.grantPut(presignLambda)` grants PutObject over the entire bucket with no `content-length-range`, content-type, or key-prefix conditions baked into the presigned policy. An authenticated attacker can request a presigned URL and then upload an oversized file (cost/DoS), a non-document payload that breaks downstream Textract/Comprehend parsing, or overwrite another case's object key if keys are predictable/not validated server-side.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge custom-bus event spoofing/injection",
+   "components": [
+    "EventBridge (Custom Bus)",
+    "Workflow Orchestrator Lambda",
+    "Step Functions Workflows"
+   ],
+   "description": "The custom EventBridge bus has rules matching on `source`/`detail-type` (e.g., `edu.workflow.orchestrator` / `StartDocumentProcessing`) and on Step Functions status events, with PutEvents granted to the orchestrator's execution role. If that Lambda's role or any other principal with `events:PutEvents` on the bus is compromised, an attacker can forge `StartDocumentProcessing` events to kick off arbitrary Step Functions executions, or forge `SUCCEEDED`/`FAILED` completion events to make the orchestrator update case status to false states without any workflow actually running.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared overly-broad IAM execution role across unrelated Lambdas",
+   "components": [
+    "Workflow Orchestrator Lambda",
+    "Generate Presigned URL Lambda",
+    "LambdaExecutionRole"
+   ],
+   "description": "`lambdaExecutionRole` is reused by both the presign-URL Lambda and the Workflow Orchestrator Lambda, and is granted `grantReadData` on the config table and `grantReadWriteData` on the case table even though the presign function never needs DynamoDB access. If the lower-trust presign Lambda (directly exposed to any authenticated user's input) is compromised via a dependency or injection bug, the attacker inherits full read/write on the case-management table and read on workflow config.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Malicious document payloads processed by Task Lambdas/Textract/Comprehend",
+   "components": [
+    "S3 Raw Documents Bucket",
+    "Task Lambdas",
+    "Step Functions Workflows"
+   ],
+   "description": "Any file an authenticated user uploads to S3 triggers the full processing pipeline (Textract extraction, Comprehend, redaction) with no file-type/magic-byte validation or malware scanning before processing. A crafted file (zip bomb disguised as PDF, decompression bomb, or format that exploits a parsing library bug in the task Lambdas) can cause Lambda timeouts/OOM (DoS) or, in a worse case, remote code execution in the processing Lambda's runtime.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Kendra index lacks user-context access control, enabling cross-tenant search leakage",
+   "components": [
+    "Kendra Index",
+    "Search Lambda",
+    "Workflow Orchestrator Lambda"
+   ],
+   "description": "The CfnIndex is created without `userContextPolicy` or ACLs/access-control-list configuration on indexed documents, and the search Lambda queries Kendra using only the caller's Cognito auth to reach the API, not scoped per-document ACLs. Any authenticated user calling `POST /search` can retrieve text/snippets from documents belonging to other users' cases, since Kendra returns results without per-user document filtering.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unredacted PII/PHI indexed into Kendra before redaction verification",
+   "components": [
+    "Workflow Orchestrator Lambda",
+    "Kendra Index",
+    "Task Lambdas"
+   ],
+   "description": "The orchestrator writes metadata/content to Kendra (`BatchPutDocument`) as an optional step after workflow completion, but there's no gating that confirms the redaction task actually succeeded or that sensitive entities were removed before indexing. A failed or skipped redaction step still allows Comprehend-detected PII (SSNs, names, medical terms) to land in the searchable Kendra index, where it's then exposed via the cross-tenant search issue above.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Permissive CORS combined with Authorization header forwarding",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway (REST)"
+   ],
+   "description": "API Gateway's CORS config uses `Cors.ALL_ORIGINS` and CloudFront forwards the `Authorization`, `Origin`, and `Referer` headers to the API origin with zero caching. A malicious web page can trick a logged-in user's browser into making cross-origin XHR requests that succeed due to permissive CORS, potentially exfiltrating API responses or enabling CSRF-like state-changing calls (e.g., creating cases) if the token is stored in a way accessible to script.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No WAF on CloudFront/API Gateway",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway (REST)"
+   ],
+   "description": "Neither the CloudFront distribution nor the API Gateway stage has AWS WAF attached, so there is no protection against common injection payloads, credential-stuffing bursts against the Cognito-authenticated endpoints, or volumetric application-layer DoS targeting `/upload-url`, `/cases`, or `/search`. This increases the blast radius of the other issues (e.g., amplifying the denial-of-wallet or NoSQL-injection threats).",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No concurrency/throttling limits causing cost-based denial of service",
+   "components": [
+    "Workflow Orchestrator Lambda",
+    "Step Functions Workflows",
+    "Task Lambdas",
+    "S3 Raw Documents Bucket"
+   ],
+   "description": "S3 `OBJECT_CREATED_PUT` directly invokes the orchestrator Lambda with no reserved concurrency, and nothing limits how many Step Functions executions/Task Lambda invocations (Textract/Comprehend, which are billed per page/unit) a single tenant can trigger. A malicious or compromised user can script rapid small-file uploads to spawn massive numbers of paid AWS service calls, inflating the account's bill and potentially starving legitimate users of Lambda concurrency.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unsanitized input into DynamoDB via case-creation endpoint",
+   "components": [
+    "API Gateway (REST)",
+    "Workflow Orchestrator Lambda",
+    "DynamoDB Case Management Table"
+   ],
+   "description": "The `POST /cases` request body is passed to the orchestrator Lambda and presumably mapped into a DynamoDB `PutItem`/`UpdateItem` call without a defined/enforced schema (no model validation configured on the API Gateway method). An attacker can inject extra attributes (e.g., overriding `status`, `ownerId`, or other fields) to manipulate case records in ways the application logic doesn't expect, leading to privilege or data integrity issues.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly permissive Kendra service role",
+   "components": [
+    "Kendra Index"
+   ],
+   "description": "The Kendra execution role is attached the AWS-managed `CloudWatchLogsFullAccess` policy, which grants far more than the `logs:CreateLogGroup`/`PutLogEvents` actions Kendra actually needs, including the ability to read/delete log groups across the entire account. If the Kendra service role is ever assumable or its trust policy misconfigured, this grants broad CloudWatch Logs access well beyond least privilege.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudFront logs capture cookies and are retained long-term",
+   "components": [
+    "CloudFront Distribution",
+    "CloudFront Logs Bucket"
+   ],
+   "description": "The distribution's logging config sets `includeCookies: true`, writing session/auth cookies from every request into an S3 logs bucket with a 90-day retention. If Cognito or app session cookies are used and this logs bucket's access policy or IAM permissions are ever too broad, an attacker with read access to the logs bucket gains a trove of session tokens enabling account takeover.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Task Lambdas have unscoped read access to entire raw-docs bucket",
+   "components": [
+    "Task Lambdas",
+    "S3 Raw Documents Bucket"
+   ],
+   "description": "`rawDocsBucket.grantRead(taskLambdaCommonRole)` grants the generic task Lambda role read access to every object in the bucket, not just the object being processed in the current Step Functions execution. A compromised or buggy task Lambda (invoked with attacker-influenced Step Functions input) could read other users' uploaded documents directly from S3 by guessing/enumerating keys, independent of any case-ownership check in the application layer.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Missing/weak auditability of data-plane actions (Repudiation)",
+   "components": [
+    "DynamoDB Case Management Table",
+    "DynamoDB Workflow Config Table",
+    "Workflow Orchestrator Lambda"
+   ],
+   "description": "No CloudTrail data-events, DynamoDB Streams, or application-level audit logging is configured for the case-management and config tables, and Lambda logs only emit whatever the (unseen) handler code chooses. This makes it difficult to prove who created, modified, or deleted a given case record or workflow configuration after the fact, hampering incident response and enabling a malicious insider or compromised credential to act without attribution.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "S3 bucket policy does not enforce TLS-only access",
+   "components": [
+    "S3 Raw Documents Bucket",
+    "UI Assets Bucket"
+   ],
+   "description": "Neither bucket definition sets `enforceSSL: true` or an explicit bucket policy denying non-HTTPS requests (`aws:SecureTransport: false`), relying only on default S3-managed encryption and public-access block. A network-level attacker positioned to intercept traffic to the bucket endpoint (e.g., via DNS/BGP manipulation or a misconfigured client using HTTP) could potentially access or tamper with objects in transit.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Default AWS-managed KMS keys instead of CMKs limit encryption control",
+   "components": [
+    "S3 Raw Documents Bucket",
+    "DynamoDB Case Management Table",
+    "DynamoDB Workflow Config Table"
+   ],
+   "description": "Sensitive case documents and metadata are encrypted with S3-managed (SSE-S3) and default DynamoDB encryption rather than customer-managed KMS keys with scoped key policies and CloudTrail key-usage logging. This removes the ability to independently revoke/rotate keys or detect anomalous decrypt access patterns, weakening defense-in-depth if IAM permissions on these resources are ever over-granted (as seen elsewhere in this stack).",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"API Gateway origin exposed outside CloudFront\", \"components\": [\"CloudFront Distribution\", \"API Gateway (REST)\"], \"description\": \"The CDK configures CloudFront's API behavior with a custom origin pointing at the raw `execute-api` domain, but there is no API Gateway resource policy, custom header secret, or Origin Access Control restricting invocation to CloudFront only. An attacker can call `https://{api-id}.execute-api.{region}.amazonaws.com/{stage}/...` directly, bypassing any CloudFront-level protections (WAF, caching, geo-restriction) and hitting Lambdas/Cognito authorizer directly.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}, {\"name\": \"Open self-signup Cognito pool enables denial-of-wallet and tenant access\", \"components\": [\"Cognito User Pool\", \"API Gateway (REST)\", \"Workflow Orchestrator Lambda\", \"Step Functions Workflows\", \"Kendra Index\"], \"description\": \"`selfSignUpEnabled: true` with no email-domain restriction or admin approval lets any internet user register an account and obtain a valid JWT accepted by the Cognito authorizer. Once authenticated, the attacker can request presigned URLs, upload many large documents, and trigger expensive Textract/Comprehend/Step Functions executions repeatedly, driving a denial-of-wallet attack and potentially viewing/searching other tenants' cases if authorization is not enforced per-user.\", \"stride\": [\"Spoofing\", \"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"IDOR on case/document data via Workflow Orchestrator and Case Management table\", \"components\": [\"Workflow Orchestrator Lambda\", \"DynamoDB Case Management Table\", \"API Gateway (REST)\"], \"description\": \"The `POST /cases` endpoint only checks that the caller is *a* valid Cognito user, not that they own the `caseId`/`documentId` they reference; the orchestrator Lambda code (not shown but implied) likely trusts caller-supplied identifiers when reading/writing `EduCaseManagement`. Any authenticated user can enumerate or guess caseId/documentId pairs to read, modify, or delete other users' case records and associated document metadata.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted presigned-upload Lambda permits arbitrary object write/overwrite\", \"components\": [\"Generate Presigned URL Lambda\", \"S3 Raw Documents Bucket\"], \"description\": \"`rawDocsBucket.grantPut(presignLambda)` grants PutObject over the entire bucket with no `content-length-range`, content-type, or key-prefix conditions baked into the presigned policy. An authenticated attacker can request a presigned URL and then upload an oversized file (cost/DoS), a non-document payload that breaks downstream Textract/Comprehend parsing, or overwrite another case's object key if keys are predictable/not validated server-side.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"EventBridge custom-bus event spoofing/injection\", \"components\": [\"EventBridge (Custom Bus)\", \"Workflow Orchestrator Lambda\", \"Step Functions Workflows\"], \"description\": \"The custom EventBridge bus has rules matching on `source`/`detail-type` (e.g., `edu.workflow.orchestrator` / `StartDocumentProcessing`) and on Step Functions status events, with PutEvents granted to the orchestrator's execution role. If that Lambda's role or any other principal with `events:PutEvents` on the bus is compromised, an attacker can forge `StartDocumentProcessing` events to kick off arbitrary Step Functions executions, or forge `SUCCEEDED`/`FAILED` completion events to make the orchestrator update case status to false states without any workflow actually running.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Shared overly-broad IAM execution role across unrelated Lambdas\", \"components\": [\"Workflow Orchestrator Lambda\", \"Generate Presigned URL Lambda\", \"LambdaExecutionRole\"], \"description\": \"`lambdaExecutionRole` is reused by both the presign-URL Lambda and the Workflow Orchestrator Lambda, and is granted `grantReadData` on the config table and `grantReadWriteData` on the case table even though the presign function never needs DynamoDB access. If the lower-trust presign Lambda (directly exposed to any authenticated user's input) is compromised via a dependency or injection bug, the attacker inherits full read/write on the case-management table and read on workflow config.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Malicious document payloads processed by Task Lambdas/Textract/Comprehend\", \"components\": [\"S3 Raw Documents Bucket\", \"Task Lambdas\", \"Step Functions Workflows\"], \"description\": \"Any file an authenticated user uploads to S3 triggers the full processing pipeline (Textract extraction, Comprehend, redaction) with no file-type/magic-byte validation or malware scanning before processing. A crafted file (zip bomb disguised as PDF, decompression bomb, or format that exploits a parsing library bug in the task Lambdas) can cause Lambda timeouts/OOM (DoS) or, in a worse case, remote code execution in the processing Lambda's runtime.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Kendra index lacks user-context access control, enabling cross-tenant search leakage\", \"components\": [\"Kendra Index\", \"Search Lambda\", \"Workflow Orchestrator Lambda\"], \"description\": \"The CfnIndex is created without `userContextPolicy` or ACLs/access-control-list configuration on indexed documents, and the search Lambda queries Kendra using only the caller's Cognito auth to reach the API, not scoped per-document ACLs. Any authenticated user calling `POST /search` can retrieve text/snippets from documents belonging to other users' cases, since Kendra returns results without per-user document filtering.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unredacted PII/PHI indexed into Kendra before redaction verification\", \"components\": [\"Workflow Orchestrator Lambda\", \"Kendra Index\", \"Task Lambdas\"], \"description\": \"The orchestrator writes metadata/content to Kendra (`BatchPutDocument`) as an optional step after workflow completion, but there's no gating that confirms the redaction task actually succeeded or that sensitive entities were removed before indexing. A failed or skipped redaction step still allows Comprehend-detected PII (SSNs, names, medical terms) to land in the searchable Kendra index, where it's then exposed via the cross-tenant search issue above.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Permissive CORS combined with Authorization header forwarding\", \"components\": [\"CloudFront Distribution\", \"API Gateway (REST)\"], \"description\": \"API Gateway's CORS config uses `Cors.ALL_ORIGINS` and CloudFront forwards the `Authorization`, `Origin`, and `Referer` headers to the API origin with zero caching. A malicious web page can trick a logged-in user's browser into making cross-origin XHR requests that succeed due to permissive CORS, potentially exfiltrating API responses or enabling CSRF-like state-changing calls (e.g., creating cases) if the token is stored in a way accessible to script.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"No WAF on CloudFront/API Gateway\", \"components\": [\"CloudFront Distribution\", \"API Gateway (REST)\"], \"description\": \"Neither the CloudFront distribution nor the API Gateway stage has AWS WAF attached, so there is no protection against common injection payloads, credential-stuffing bursts against the Cognito-authenticated endpoints, or volumetric application-layer DoS targeting `/upload-url`, `/cases`, or `/search`. This increases the blast radius of the other issues (e.g., amplifying the denial-of-wallet or NoSQL-injection threats).\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"No concurrency/throttling limits causing cost-based denial of service\", \"components\": [\"Workflow Orchestrator Lambda\", \"Step Functions Workflows\", \"Task Lambdas\", \"S3 Raw Documents Bucket\"], \"description\": \"S3 `OBJECT_CREATED_PUT` directly invokes the orchestrator Lambda with no reserved concurrency, and nothing limits how many Step Functions executions/Task Lambda invocations (Textract/Comprehend, which are billed per page/unit) a single tenant can trigger. A malicious or compromised user can script rapid small-file uploads to spawn massive numbers of paid AWS service calls, inflating the account's bill and potentially starving legitimate users of Lambda concurrency.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Unsanitized input into DynamoDB via case-creation endpoint\", \"components\": [\"API Gateway (REST)\", \"Workflow Orchestrator Lambda\", \"DynamoDB Case Management Table\"], \"description\": \"The `POST /cases` request body is passed to the orchestrator Lambda and presumably mapped into a DynamoDB `PutItem`/`UpdateItem` call without a defined/enforced schema (no model validation configured on the API Gateway method). An attacker can inject extra attributes (e.g., overriding `status`, `ownerId`, or other fields) to manipulate case records in ways the application logic doesn't expect, leading to privilege or data integrity issues.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Overly permissive Kendra service role\", \"components\": [\"Kendra Index\"], \"description\": \"The Kendra execution role is attached the AWS-managed `CloudWatchLogsFullAccess` policy, which grants far more than the `logs:CreateLogGroup`/`PutLogEvents` actions Kendra actually needs, including the ability to read/delete log groups across the entire account. If the Kendra service role is ever assumable or its trust policy misconfigured, this grants broad CloudWatch Logs access well beyond least privilege.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"CloudFront logs capture cookies and are retained long-term\", \"components\": [\"CloudFront Distribution\", \"CloudFront Logs Bucket\"], \"description\": \"The distribution's logging config sets `includeCookies: true`, writing session/auth cookies from every request into an S3 logs bucket with a 90-day retention. If Cognito or app session cookies are used and this logs bucket's access policy or IAM permissions are ever too broad, an attacker with read access to the logs bucket gains a trove of session tokens enabling account takeover.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Task Lambdas have unscoped read access to entire raw-docs bucket\", \"components\": [\"Task Lambdas\", \"S3 Raw Documents Bucket\"], \"description\": \"`rawDocsBucket.grantRead(taskLambdaCommonRole)` grants the generic task Lambda role read access to every object in the bucket, not just the object being processed in the current Step Functions execution. A compromised or buggy task Lambda (invoked with attacker-influenced Step Functions input) could read other users' uploaded documents directly from S3 by guessing/enumerating keys, independent of any case-ownership check in the application layer.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Missing/weak auditability of data-plane actions (Repudiation)\", \"components\": [\"DynamoDB Case Management Table\", \"DynamoDB Workflow Config Table\", \"Workflow Orchestrator Lambda\"], \"description\": \"No CloudTrail data-events, DynamoDB Streams, or application-level audit logging is configured for the case-management and config tables, and Lambda logs only emit whatever the (unseen) handler code chooses. This makes it difficult to prove who created, modified, or deleted a given case record or workflow configuration after the fact, hampering incident response and enabling a malicious insider or compromised credential to act without attribution.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"S3 bucket policy does not enforce TLS-only access\", \"components\": [\"S3 Raw Documents Bucket\", \"UI Assets Bucket\"], \"description\": \"Neither bucket definition sets `enforceSSL: true` or an explicit bucket policy denying non-HTTPS requests (`aws:SecureTransport: false`), relying only on default S3-managed encryption and public-access block. A network-level attacker positioned to intercept traffic to the bucket endpoint (e.g., via DNS/BGP manipulation or a misconfigured client using HTTP) could potentially access or tamper with objects in transit.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Default AWS-managed KMS keys instead of CMKs limit encryption control\", \"components\": [\"S3 Raw Documents Bucket\", \"DynamoDB Case Management Table\", \"DynamoDB Workflow Config Table\"], \"description\": \"Sensitive case documents and metadata are encrypted with S3-managed (SSE-S3) and default DynamoDB encryption rather than customer-managed KMS keys with scoped key policies and CloudTrail key-usage logging. This removes the ability to independently revoke/rotate keys or detect anomalous decrypt access patterns, weakening defense-in-depth if IAM permissions on these resources are ever over-granted (as seen elsewhere in this stack).\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13805,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7737,
+    "output_tokens_details": {
+     "thinking_tokens": 3017
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13805,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7737,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13805,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13805
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

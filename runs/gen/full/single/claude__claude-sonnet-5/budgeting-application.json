@@ -1,0 +1,316 @@
+{
+ "system": "budgeting-application",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Public ingress on 'internal' ALB security group exposes application tier directly",
+   "components": [
+    "AlbSg (ec2.SecurityGroup)",
+    "ALB (InternalAlb)",
+    "ECS Transaction Processor",
+    "VPC public subnet"
+   ],
+   "description": "The albSg security group allows 0.0.0.0/0 on ports 80 and 443 even though the ALB is meant to be internal and reached only via API Gateway's VPC Link. If the ALB or its ENIs end up in a routable subnet (or the SG is reused), an attacker can hit the Transaction Processor/Budget Analyzer directly over plain HTTP, completely bypassing CloudFront, Shield, WAF, and the Cognito authorizer on API Gateway.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "API Gateway execute-api endpoint reachable without going through CloudFront/WAF",
+   "components": [
+    "API Gateway (BudgetingApi)",
+    "CloudFront distribution",
+    "WAFv2 WebACL"
+   ],
+   "description": "No resource policy is attached to the RestApi restricting invocation to the CloudFront distribution (e.g. via the X-Amz-Cf-Id/custom header check), so an attacker can call the default *.execute-api.amazonaws.com URL directly. This bypasses WAF's AWSManagedRulesCommonRuleSet, Shield DDoS protections, and CloudFront-level caching/rate controls entirely.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad shared IAM roles across ECS services (confused deputy / lateral movement)",
+   "components": [
+    "ecsTaskRole",
+    "Transaction Processor (ECS)",
+    "Budget Analyzer (ECS)",
+    "UsersTable, TransactionsTable, BudgetsTable (DynamoDB)",
+    "ReceiptsStorageBucket (S3)"
+   ],
+   "description": "A single ecsTaskRole is granted read/write on Users, Transactions and Budgets tables, full S3 bucket access, and RDS connect, then attached to both the Transaction Processor and (implicitly similar pattern on) Budget Analyzer. Compromising one container (e.g. via a vulnerable dependency in the placeholder 'amazon/amazon-ecs-sample' image) gives the attacker read/write access to all users' financial data and receipts, not just the data that service needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shared Lambda execution role grants cross-function data access",
+   "components": [
+    "lambdaExecutionRole",
+    "Category Classifier Lambda",
+    "Notification Service Lambda",
+    "TransactionsTable",
+    "SNS NotificationTopic"
+   ],
+   "description": "Both the Category Classifier and Notification Service Lambdas assume the same lambdaExecutionRole, which has read/write on the Transactions table and SNS publish rights. A code injection or dependency compromise in the low-privilege Notification Service (which should only need SNS publish) grants an attacker full read/write to all users' transaction records.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "WAF default-allow posture with minimal rule coverage",
+   "components": [
+    "WAFv2 WebACL",
+    "CloudFront distribution",
+    "API Gateway"
+   ],
+   "description": "The WebACL's defaultAction is 'allow' and only the AWSManagedRulesCommonRuleSet is attached \u2014 there are no rate-based rules, no SQLi/account-takeover rule groups, and no IP reputation lists. An attacker can run credential-stuffing against the Cognito-protected endpoints or brute-force the /transactions API without triggering any throttling.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EMR cluster set to visibleToAllUsers with broad EC2 instance profile policy",
+   "components": [
+    "AnalyticsEMRCluster (EMR)",
+    "emrInstanceProfileRole",
+    "AmazonElasticMapReduceforEC2Role managed policy",
+    "TransactionsTable/BudgetsTable DynamoDB streams"
+   ],
+   "description": "visibleToAllUsers: true means any IAM principal in the account (not just the EMR service role) can view and interact with job details, logs, and potentially SSH into the cluster. Combined with the historically very broad AWS-managed AmazonElasticMapReduceforEC2Role policy and grantStreamRead on Transactions/Budgets DynamoDB streams, a compromised low-privileged IAM user or core-node instance could pivot to read all users' financial transaction history.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Plaintext HTTP between API Gateway/VPC Link and the internal ALB",
+   "components": [
+    "API Gateway Integration (HTTP_PROXY)",
+    "VpcLink",
+    "Internal ALB",
+    "Transaction Processor ECS"
+   ],
+   "description": "The Integration uri is hardcoded as http://${internalAlb.loadBalancerDnsName}/transactions, meaning all traffic from API Gateway to the application tier \u2014 including the forwarded Authorization header carrying the Cognito JWT \u2014 travels unencrypted inside the VPC. An attacker with VPC-level visibility (compromised ENI, flow log misconfig, or a pivot from another workload in the same subnets) can sniff tokens and replay them.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "S3 receipts bucket shared as log sink for EMR/Redshift and app receipts",
+   "components": [
+    "ReceiptsStorageBucket (S3)",
+    "AnalyticsEMRCluster logUri",
+    "RedshiftDataWarehouse logUri",
+    "emrInstanceProfileRole"
+   ],
+   "description": "The same bucket holding users' uploaded receipt images (PII/financial documents) is also used as the logUri destination for the EMR and 'Redshift' clusters, and EMR's instance role is granted readwrite on it. This conflates two very different trust/sensitivity domains in one bucket, so a misconfigured bucket policy or an over-permissioned analytics job can exfiltrate or tamper with customer receipts.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cognito weak account-recovery and no enforced MFA enables account takeover",
+   "components": [
+    "Cognito User Pool (auth)",
+    "userPoolClient",
+    "API Gateway CognitoAuthorizer"
+   ],
+   "description": "The UserPool is configured with self-signup, email-only account recovery, and no MFA configuration, so an attacker who compromises or spoofs a victim's email can reset the password and fully take over the budgeting account, gaining the same JWT-based access as the legitimate user to transactions, budgets and receipts.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "API Gateway full request/response tracing logs sensitive data to CloudWatch",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled: true causes API Gateway to log complete request and response bodies, including Authorization headers (Cognito JWTs) and financial transaction payloads, into CloudWatch Logs. Any principal with logs:GetLogEvents on that log group (broader than the app team, e.g. via a misconfigured IAM policy) can harvest tokens and PII at rest.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CORS wildcard on API Gateway enables credentialed cross-origin requests",
+   "components": [
+    "API Gateway defaultCorsPreflightOptions (ALL_ORIGINS)",
+    "Cognito-authenticated endpoints"
+   ],
+   "description": "allowOrigins is set to Cors.ALL_ORIGINS for every method, meaning any attacker-controlled website can issue XHR/fetch calls to the budgeting API. Combined with a user's cached Cognito token/cookie in the browser, this enables CSRF-style data theft or unauthorized transaction/budget mutation via a malicious web page.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Supply-chain risk from placeholder public container images in ECS",
+   "components": [
+    "Transaction Processor ECS task (amazon/amazon-ecs-sample)",
+    "Budget Analyzer ECS task"
+   ],
+   "description": "Both Fargate services pull 'amazon/amazon-ecs-sample' directly from a public registry with no image scanning, signing, or pinned digest. An attacker who compromises the public image or performs a registry-level MITM can get arbitrary code executed inside the task, inheriting the over-privileged ecsTaskRole described above.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "DynamoDB stream exposure to EMR broadens blast radius of transaction data",
+   "components": [
+    "TransactionsTable stream (NEW_AND_OLD_IMAGES)",
+    "BudgetsTable stream",
+    "emrInstanceProfileRole"
+   ],
+   "description": "Full before/after images of every transaction and budget change are exposed via DynamoDB Streams to the EMR core-node IAM role. Because EMR nodes run user-supplied Spark/Hadoop jobs (visibleToAllUsers: true), any analyst or attacker who can submit a job to the cluster can read complete historical financial records for all users.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS topic without an explicit access/resource policy enables subscription spoofing",
+   "components": [
+    "NotificationSnsTopic (SNS)",
+    "Notification Service Lambda"
+   ],
+   "description": "No topic policy restricts who may Subscribe to notificationSnsTopic. An attacker who enumerates or guesses the topic ARN could subscribe an external endpoint (email/HTTP) to receive all push/budget-alert notifications intended for legitimate users, leaking spending behavior and budget-threshold alerts.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Missing authorization on non-documented API methods/resources",
+   "components": [
+    "API Gateway BudgetingApi",
+    "CognitoUserPoolsAuthorizer"
+   ],
+   "description": "Only the POST /transactions method is explicitly wired with the Cognito authorizer in the shown IaC; the comment 'Add other methods... as needed' suggests GET/PUT/DELETE routes and other resources may be added later without the authorizer attached. Any such omission lets unauthenticated callers read or modify other users' transactions and budgets directly through the ALB-backed services.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "RDS Analytics DB single point of credential compromise via broad grantConnect",
+   "components": [
+    "rdsAnalyticsDb (RDS Postgres)",
+    "ecsTaskRole",
+    "Secrets Manager generated secret"
+   ],
+   "description": "grantConnect is issued to the shared ecsTaskRole for both Transaction Processor and (by extension) any other service assuming that role, rather than to a dedicated least-privilege role per service. A compromised container can establish a direct Postgres session (via IAM auth) to the Analytics DB and pull aggregated financial analytics beyond its functional need, or tamper with downstream Redshift ETL inputs.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No encryption-in-transit enforcement on SQS/API Gateway shown in queue policies",
+   "components": [
+    "TransactionQueue (SQS)",
+    "NotificationQueue (SQS)",
+    "categoryClassifierLambda",
+    "budgetAnalyzerService"
+   ],
+   "description": "While KMS_MANAGED encryption-at-rest is enabled, no aws:SecureTransport condition is enforced in queue policies for TransactionQueue/NotificationQueue. A misconfigured client or an attacker with network access inside the VPC could send/receive queue messages (containing transaction/budget payloads) over unencrypted HTTP endpoints if ever called that way.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Redshift modeled via EMR CfnCluster \u2014 misapplied resource exposes placeholder service roles with excessive trust",
+   "components": [
+    "RedshiftDataWarehouse (emr.CfnCluster placeholder)",
+    "RedshiftJobFlowRole",
+    "RedshiftServiceRole"
+   ],
+   "description": "The 'Redshift' cluster is actually instantiated as an EMR CfnCluster with visibleToAllUsers: true and bare redshift.amazonaws.com-trusted IAM roles with no attached policies restricting scope \u2014 in production this misconfiguration could deploy an actual EMR cluster instead of Redshift, running with default broad trust and no data-warehouse-specific network isolation, silently expanding the attack surface for the aggregated analytics data.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudWatch log group over-retention and broad read access to operational telemetry",
+   "components": [
+    "Cloudwatch (monitoring)",
+    "transaction_processor, budget_analyzer, notification_service logs"
+   ],
+   "description": "Application logs from the Transaction Processor, Budget Analyzer, and Notification Service flow into CloudWatch without described log-group resource policies restricting cross-account or cross-role access. An attacker who obtains logs:* permissions via privilege escalation elsewhere in the account can mine these logs for transaction IDs, user IDs, and internal error traces useful for further attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis cluster shares a single security group with RDS and lacks auth/TLS",
+   "components": [
+    "RedisCacheCluster (ElastiCache)",
+    "dbSg",
+    "transactions_db, budgets_db, users_db cache layer"
+   ],
+   "description": "The Redis cluster is created without transitEncryptionEnabled or authToken, and shares dbSg with the RDS Postgres instance. Any ECS task or Lambda with network reachability to dbSg (ecsSg/lambdaSg allowed on 6379) can read cached user, transaction, and budget records in plaintext without authentication, enabling broad data disclosure from a single compromised low-trust component.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Public ingress on 'internal' ALB security group exposes application tier directly\",\"components\":[\"AlbSg (ec2.SecurityGroup)\",\"ALB (InternalAlb)\",\"ECS Transaction Processor\",\"VPC public subnet\"],\"description\":\"The albSg security group allows 0.0.0.0/0 on ports 80 and 443 even though the ALB is meant to be internal and reached only via API Gateway's VPC Link. If the ALB or its ENIs end up in a routable subnet (or the SG is reused), an attacker can hit the Transaction Processor/Budget Analyzer directly over plain HTTP, completely bypassing CloudFront, Shield, WAF, and the Cognito authorizer on API Gateway.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Denial of Service\"]}, {\"name\":\"API Gateway execute-api endpoint reachable without going through CloudFront/WAF\",\"components\":[\"API Gateway (BudgetingApi)\",\"CloudFront distribution\",\"WAFv2 WebACL\"],\"description\":\"No resource policy is attached to the RestApi restricting invocation to the CloudFront distribution (e.g. via the X-Amz-Cf-Id/custom header check), so an attacker can call the default *.execute-api.amazonaws.com URL directly. This bypasses WAF's AWSManagedRulesCommonRuleSet, Shield DDoS protections, and CloudFront-level caching/rate controls entirely.\",\"stride\":[\"Spoofing\",\"Denial of Service\",\"Information Disclosure\"]}, {\"name\":\"Overly broad shared IAM roles across ECS services (confused deputy / lateral movement)\",\"components\":[\"ecsTaskRole\",\"Transaction Processor (ECS)\",\"Budget Analyzer (ECS)\",\"UsersTable, TransactionsTable, BudgetsTable (DynamoDB)\",\"ReceiptsStorageBucket (S3)\"],\"description\":\"A single ecsTaskRole is granted read/write on Users, Transactions and Budgets tables, full S3 bucket access, and RDS connect, then attached to both the Transaction Processor and (implicitly similar pattern on) Budget Analyzer. Compromising one container (e.g. via a vulnerable dependency in the placeholder 'amazon/amazon-ecs-sample' image) gives the attacker read/write access to all users' financial data and receipts, not just the data that service needs.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]}, {\"name\":\"Shared Lambda execution role grants cross-function data access\",\"components\":[\"lambdaExecutionRole\",\"Category Classifier Lambda\",\"Notification Service Lambda\",\"TransactionsTable\",\"SNS NotificationTopic\"],\"description\":\"Both the Category Classifier and Notification Service Lambdas assume the same lambdaExecutionRole, which has read/write on the Transactions table and SNS publish rights. A code injection or dependency compromise in the low-privilege Notification Service (which should only need SNS publish) grants an attacker full read/write to all users' transaction records.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]}, {\"name\":\"WAF default-allow posture with minimal rule coverage\",\"components\":[\"WAFv2 WebACL\",\"CloudFront distribution\",\"API Gateway\"],\"description\":\"The WebACL's defaultAction is 'allow' and only the AWSManagedRulesCommonRuleSet is attached \u2014 there are no rate-based rules, no SQLi/account-takeover rule groups, and no IP reputation lists. An attacker can run credential-stuffing against the Cognito-protected endpoints or brute-force the /transactions API without triggering any throttling.\",\"stride\":[\"Denial of Service\",\"Spoofing\",\"Elevation of Privilege\"]}, {\"name\":\"EMR cluster set to visibleToAllUsers with broad EC2 instance profile policy\",\"components\":[\"AnalyticsEMRCluster (EMR)\",\"emrInstanceProfileRole\",\"AmazonElasticMapReduceforEC2Role managed policy\",\"TransactionsTable/BudgetsTable DynamoDB streams\"],\"description\":\"visibleToAllUsers: true means any IAM principal in the account (not just the EMR service role) can view and interact with job details, logs, and potentially SSH into the cluster. Combined with the historically very broad AWS-managed AmazonElasticMapReduceforEC2Role policy and grantStreamRead on Transactions/Budgets DynamoDB streams, a compromised low-privileged IAM user or core-node instance could pivot to read all users' financial transaction history.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]}, {\"name\":\"Plaintext HTTP between API Gateway/VPC Link and the internal ALB\",\"components\":[\"API Gateway Integration (HTTP_PROXY)\",\"VpcLink\",\"Internal ALB\",\"Transaction Processor ECS\"],\"description\":\"The Integration uri is hardcoded as http://${internalAlb.loadBalancerDnsName}/transactions, meaning all traffic from API Gateway to the application tier \u2014 including the forwarded Authorization header carrying the Cognito JWT \u2014 travels unencrypted inside the VPC. An attacker with VPC-level visibility (compromised ENI, flow log misconfig, or a pivot from another workload in the same subnets) can sniff tokens and replay them.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]}, {\"name\":\"S3 receipts bucket shared as log sink for EMR/Redshift and app receipts\",\"components\":[\"ReceiptsStorageBucket (S3)\",\"AnalyticsEMRCluster logUri\",\"RedshiftDataWarehouse logUri\",\"emrInstanceProfileRole\"],\"description\":\"The same bucket holding users' uploaded receipt images (PII/financial documents) is also used as the logUri destination for the EMR and 'Redshift' clusters, and EMR's instance role is granted readwrite on it. This conflates two very different trust/sensitivity domains in one bucket, so a misconfigured bucket policy or an over-permissioned analytics job can exfiltrate or tamper with customer receipts.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]}, {\"name\":\"Cognito weak account-recovery and no enforced MFA enables account takeover\",\"components\":[\"Cognito User Pool (auth)\",\"userPoolClient\",\"API Gateway CognitoAuthorizer\"],\"description\":\"The UserPool is configured with self-signup, email-only account recovery, and no MFA configuration, so an attacker who compromises or spoofs a victim's email can reset the password and fully take over the budgeting account, gaining the same JWT-based access as the legitimate user to transactions, budgets and receipts.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]}, {\n\"name\":\"API Gateway full request/response tracing logs sensitive data to CloudWatch\",\"components\":[\"API Gateway deployOptions (dataTraceEnabled)\",\"CloudWatch Logs\"],\"description\":\"dataTraceEnabled: true causes API Gateway to log complete request and response bodies, including Authorization headers (Cognito JWTs) and financial transaction payloads, into CloudWatch Logs. Any principal with logs:GetLogEvents on that log group (broader than the app team, e.g. via a misconfigured IAM policy) can harvest tokens and PII at rest.\",\"stride\":[\"Information Disclosure\"]}, {\"name\":\"CORS wildcard on API Gateway enables credentialed cross-origin requests\",\"components\":[\"API Gateway defaultCorsPreflightOptions (ALL_ORIGINS)\",\"Cognito-authenticated endpoints\"],\"description\":\"allowOrigins is set to Cors.ALL_ORIGINS for every method, meaning any attacker-controlled website can issue XHR/fetch calls to the budgeting API. Combined with a user's cached Cognito token/cookie in the browser, this enables CSRF-style data theft or unauthorized transaction/budget mutation via a malicious web page.\",\"stride\":[\"Spoofing\",\"Tampering\",\"Information Disclosure\"]}, {\"name\":\"Supply-chain risk from placeholder public container images in ECS\",\"components\":[\"Transaction Processor ECS task (amazon/amazon-ecs-sample)\",\"Budget Analyzer ECS task\"],\"description\":\"Both Fargate services pull 'amazon/amazon-ecs-sample' directly from a public registry with no image scanning, signing, or pinned digest. An attacker who compromises the public image or performs a registry-level MITM can get arbitrary code executed inside the task, inheriting the over-privileged ecsTaskRole described above.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]}, {\"name\":\"DynamoDB stream exposure to EMR broadens blast radius of transaction data\",\"components\":[\"TransactionsTable stream (NEW_AND_OLD_IMAGES)\",\"BudgetsTable stream\",\"emrInstanceProfileRole\"],\"description\":\"Full before/after images of every transaction and budget change are exposed via DynamoDB Streams to the EMR core-node IAM role. Because EMR nodes run user-supplied Spark/Hadoop jobs (visibleToAllUsers: true), any analyst or attacker who can submit a job to the cluster can read complete historical financial records for all users.\",\"stride\":[\"Information Disclosure\"]}, {\"name\":\"SNS topic without an explicit access/resource policy enables subscription spoofing\",\"components\":[\"NotificationSnsTopic (SNS)\",\"Notification Service Lambda\"],\"description\":\"No topic policy restricts who may Subscribe to notificationSnsTopic. An attacker who enumerates or guesses the topic ARN could subscribe an external endpoint (email/HTTP) to receive all push/budget-alert notifications intended for legitimate users, leaking spending behavior and budget-threshold alerts.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]}, {\"name\":\"Missing authorization on non-documented API methods/resources\",\"components\":[\"API Gateway BudgetingApi\",\"CognitoUserPoolsAuthorizer\"],\"description\":\"Only the POST /transactions method is explicitly wired with the Cognito authorizer in the shown IaC; the comment 'Add other methods... as needed' suggests GET/PUT/DELETE routes and other resources may be added later without the authorizer attached. Any such omission lets unauthenticated callers read or modify other users' transactions and budgets directly through the ALB-backed services.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Information Disclosure\"]}, {\"name\":\"RDS Analytics DB single point of credential compromise via broad grantConnect\",\"components\":[\"rdsAnalyticsDb (RDS Postgres)\",\"ecsTaskRole\",\"Secrets Manager generated secret\"],\"description\":\"grantConnect is issued to the shared ecsTaskRole for both Transaction Processor and (by extension) any other service assuming that role, rather than to a dedicated least-privilege role per service. A compromised container can establish a direct Postgres session (via IAM auth) to the Analytics DB and pull aggregated financial analytics beyond its functional need, or tamper with downstream Redshift ETL inputs.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]}, {\"name\":\"No encryption-in-transit enforcement on SQS/API Gateway shown in queue policies\",\"components\":[\"TransactionQueue (SQS)\",\"NotificationQueue (SQS)\",\"categoryClassifierLambda\",\"budgetAnalyzerService\"],\"description\":\"While KMS_MANAGED encryption-at-rest is enabled, no aws:SecureTransport condition is enforced in queue policies for TransactionQueue/NotificationQueue. A misconfigured client or an attacker with network access inside the VPC could send/receive queue messages (containing transaction/budget payloads) over unencrypted HTTP endpoints if ever called that way.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]}, {\"name\":\"Redshift modeled via EMR CfnCluster \u2014 misapplied resource exposes placeholder service roles with excessive trust\",\"components\":[\"RedshiftDataWarehouse (emr.CfnCluster placeholder)\",\"RedshiftJobFlowRole\",\"RedshiftServiceRole\"],\"description\":\"The 'Redshift' cluster is actually instantiated as an EMR CfnCluster with visibleToAllUsers: true and bare redshift.amazonaws.com-trusted IAM roles with no attached policies restricting scope \u2014 in production this misconfiguration could deploy an actual EMR cluster instead of Redshift, running with default broad trust and no data-warehouse-specific network isolation, silently expanding the attack surface for the aggregated analytics data.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]}, {\"name\":\"CloudWatch log group over-retention and broad read access to operational telemetry\",\"components\":[\"Cloudwatch (monitoring)\",\"transaction_processor, budget_analyzer, notification_service logs\"],\"description\":\"Application logs from the Transaction Processor, Budget Analyzer, and Notification Service flow into CloudWatch without described log-group resource policies restricting cross-account or cross-role access. An attacker who obtains logs:* permissions via privilege escalation elsewhere in the account can mine these logs for transaction IDs, user IDs, and internal error traces useful for further attacks.\",\"stride\":[\"Information Disclosure\"]}, {\"name\":\"ElastiCache Redis cluster shares a single security group with RDS and lacks auth/TLS\",\"components\":[\"RedisCacheCluster (ElastiCache)\",\"dbSg\",\"transactions_db, budgets_db, users_db cache layer\"],\"description\":\"The Redis cluster is created without transitEncryptionEnabled or authToken, and shares dbSg with the RDS Postgres instance. Any ECS task or Lambda with network reachability to dbSg (ecsSg/lambdaSg allowed on 6379) can read cached user, transaction, and budget records in plaintext without authentication, enabling broad data disclosure from a single compromised low-trust component.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 15515,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6508,
+    "output_tokens_details": {
+     "thinking_tokens": 1709
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 15515,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6508,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 15515,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 15515
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

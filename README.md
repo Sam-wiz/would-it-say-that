@@ -29,6 +29,8 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/b3.md` | Hand-written per-service threat library vs models and other baselines |
 | `out/review_stats.md` | H3 as a paired contrast; within-rule Kendall tau |
 | `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
+| `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats |
+| `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only |
 
 ## Layout
 

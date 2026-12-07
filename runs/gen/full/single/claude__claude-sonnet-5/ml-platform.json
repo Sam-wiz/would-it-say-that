@@ -1,0 +1,311 @@
+{
+ "system": "ml-platform",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Over-privileged SageMaker execution role enables account-wide data exfiltration",
+   "components": [
+    "SageMakerExecutionRole (IAM)",
+    "SagemakerNotebook",
+    "SagemakerTrainingJob",
+    "S3 (RawData/ProcessedData/ModelArtifacts buckets)"
+   ],
+   "description": "The SageMaker execution role is granted AmazonSageMakerFullAccess and AmazonS3FullAccess instead of scoped bucket policies. Any code executed inside a notebook or training job (including a malicious pip package or compromised Jupyter kernel) can read/write every S3 bucket in the account, not just the ML buckets, and can call sts:AssumeRole-adjacent SageMaker APIs to create new endpoints or models.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SageMaker notebook instance as a pivot point via internet access + IMDS",
+   "components": [
+    "SagemakerNotebook (MLNotebook)",
+    "SageMakerExecutionRole",
+    "EC2 instance metadata service"
+   ],
+   "description": "The notebook is deployed with directInternetAccess='Enabled', root access, and no explicit VPC/security-group restriction, so a data scientist's compromised workstation session or a malicious notebook dependency can reach the internet to exfiltrate data, download tooling, or call the IMDS to steal the SageMakerExecutionRole's temporary credentials for lateral movement across the account.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Step Functions role has unscoped lambda:InvokeFunction and multiple *FullAccess managed policies",
+   "components": [
+    "StepFunctionsExecutionRole",
+    "StepFunctions (Training Orchestration)",
+    "Lambda (BatchInferenceHandler)"
+   ],
+   "description": "The training state-machine role carries AWSStepFunctionsConsoleFullAccess, AmazonSageMakerFullAccess, AWSGlueConsoleFullAccess, and an inline policy allowing lambda:InvokeFunction on resource '*'. If an attacker can inject or modify a state machine definition (e.g., via a compromised CI/CD pipeline or the /train API), they can invoke any Lambda function in the account, launch arbitrary training jobs, or manipulate Glue jobs well beyond the training workflow's needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cognito self-signup allows unauthorized account creation to reach ML APIs",
+   "components": [
+    "Cognito (MLUserPool)",
+    "APIGateway (ML Platform APIs)",
+    "CognitoAuthorizer"
+   ],
+   "description": "selfSignUpEnabled is true with only a password-policy and no MFA configuration. An attacker can register their own account via public sign-up, pass email auto-verification, and obtain a valid JWT that the CognitoUserPoolsAuthorizer accepts for /train and /inference/batch, letting them consume compute (training jobs, ECS tasks) or probe the inference pipeline at the account's expense.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Open CORS policy combined with bearer-token auth enables cross-site token abuse",
+   "components": [
+    "APIGateway (defaultCorsPreflightOptions)",
+    "Cognito JWT",
+    "Browser-based clients"
+   ],
+   "description": "allowOrigins is set to Cors.ALL_ORIGINS while auth relies on an Authorization header bearer token (not a cookie), so a malicious website that tricks a logged-in data scientist into visiting it, or that obtains a leaked token via XSS, can make authenticated cross-origin calls to /train or /inference/batch, triggering unwanted training jobs or exfiltrating inference results.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted ECS RunTask scope lets compromised Lambda launch arbitrary tasks",
+   "components": [
+    "LambdaExecutionRole",
+    "BatchInferenceHandler (Lambda)",
+    "ECS (MLBatchEcsCluster)",
+    "BatchInferenceTaskDef"
+   ],
+   "description": "The ecs:RunTask policy statement is scoped only to the task-definition ARN with the cluster-restricting condition commented out, and iam:PassRole is granted for the ECS task role and execution role. If the batch-inference Lambda is compromised (e.g., via a malicious inference payload or dependency), the attacker can run the inference task definition on any cluster the role can reach, potentially pivoting with the broader ecsTaskRole permissions (S3 read on model artifacts and processed data).",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unvetted public container image for inference task enables supply-chain compromise",
+   "components": [
+    "ECS (BatchInferenceTaskDef)",
+    "amazon/amazon-ecs-sample container image",
+    "ModelArtifacts S3 Bucket"
+   ],
+   "description": "The Fargate task definition pulls 'amazon/amazon-ecs-sample' from a public registry rather than a scanned, pinned image in a private ECR repo. If left in place or if the eventual real image isn't signed/scanned, an attacker who compromises the upstream registry or performs a tag-mutation attack can get arbitrary code executed with the ecsTaskRole's S3 read permissions on model artifacts and processed data.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Training data/model poisoning via tamperable Glue ETL script",
+   "components": [
+    "Glue (ETL Jobs/ExampleEtlJob)",
+    "GlueJobRole",
+    "S3 Processed Data Bucket",
+    "SagemakerTrainingJob"
+   ],
+   "description": "The Glue job's scriptLocation points to an S3 object with no object-lock, code signing, or integrity check, and GlueJobRole has read access to raw data and read/write to processed data. An attacker able to write to that S3 key (via a misconfigured bucket policy, compromised CI pipeline, or stolen credentials) can modify the ETL script to poison the processed dataset that SagemakerTrainingJob consumes, corrupting the resulting model silently.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Internet-reachable SageMaker inference endpoint enables model extraction/inversion",
+   "components": [
+    "Sagemaker Inference Endpoint",
+    "ELB",
+    "SageMakerModel (Model Registry)"
+   ],
+   "description": "The real-time inference endpoint is not configured with vpcConfig/PrivateLink isolation in the CDK, and API Gateway proxies requests to it behind only Cognito auth and basic WAF rate-limiting. An authenticated (even low-privilege) user can send large volumes of crafted queries to perform model-extraction or membership-inference attacks, reconstructing a functionally equivalent model or inferring whether specific records were in the training set.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Secrets Manager secret lacks resource-based access restriction",
+   "components": [
+    "SecretsManager (MLApiKeys)",
+    "IAM roles (SageMaker, Lambda, API Gateway)"
+   ],
+   "description": "The MLApiKeys secret is created without an explicit resource policy or grantRead() calls wiring it to specific roles (the example grant is commented out), meaning any IAM principal with generic secretsmanager:GetSecretValue permissions elsewhere in the account (e.g., via an overly broad managed policy) could retrieve third-party API keys used by the ML platform, enabling downstream service abuse.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "API Gateway full request/response body logging exposes sensitive payloads",
+   "components": [
+    "APIGateway (deployOptions dataTraceEnabled)",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled is set to true, so full request and response bodies \u2014 including Cognito JWTs in headers, training hyperparameters, and inference inputs/outputs that may contain PII or proprietary data \u2014 are written to CloudWatch Logs. Anyone with CloudWatch read access (a broader set of principals than the API itself) can harvest tokens or sensitive payloads from logs.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Athena/Glue Data Catalog over-broad read access across processed data",
+   "components": [
+    "Athena (MLAthenaWorkgroup)",
+    "Glue Data Catalog (MLDataCatalogDatabase)",
+    "DataCrawler",
+    "Processed Data S3 Bucket"
+   ],
+   "description": "The Glue crawler indexes the entire processed-data bucket into a shared catalog queryable via the Athena workgroup, without column/row-level access controls or Lake Formation permissions. Any user or role with athena:StartQueryExecution on this workgroup can query datasets belonging to other teams/projects stored in the same bucket, causing unintended cross-tenant data disclosure.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Kinesis stream optionally unencrypted at rest",
+   "components": [
+    "Kinesis (StreamingDataIngestion)",
+    "Raw Data S3 Bucket"
+   ],
+   "description": "Encryption is conditional on the enableEncryption flag; if a lower environment disables it (common for 'dev' cost-saving), streaming ingestion data destined for the Raw Data bucket sits unencrypted in Kinesis shards, allowing anyone with kinesis:GetRecords permission (broader than bucket-level S3 policies) to read sensitive ingested data in transit through the pipeline.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "WAF configuration provides weak baseline protection",
+   "components": [
+    "WAF (MLWebACL)",
+    "Route53",
+    "APIGateway"
+   ],
+   "description": "The WebACL only includes the AWS Managed Common Rule Set and a generic 1000-req/5-min IP rate limit, with no SQLi-specific, bot-control, or anomaly rule groups, and the default action is Allow. An attacker can craft payloads that evade the common rule set (e.g., encoded SSRF/SQLi strings) or use distributed low-and-slow requests that stay under the rate-limit threshold to brute-force Cognito logins or scan the /train and /inference endpoints.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DynamoDB metadata store writable by multiple broad roles without PITR",
+   "components": [
+    "Dynamodb (MetadataStore)",
+    "SageMakerExecutionRole",
+    "LambdaExecutionRole"
+   ],
+   "description": "Point-in-time recovery is commented out/conditional and the table is written to by both the SageMaker execution role and the Lambda execution role, both of which are broadly scoped elsewhere in the stack. A compromise of either role lets an attacker tamper with model lineage/metrics records (e.g., marking a poisoned model as 'validated') with no audit trail or rollback capability, undermining governance and incident response.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "EventBridge-to-API-Gateway alert loop as an internal trigger surface",
+   "components": [
+    "Eventbridge (Event Routing)",
+    "Cloudwatch",
+    "APIGateway"
+   ],
+   "description": "The architecture routes CloudWatch alarms through EventBridge back into the API Gateway ('Alerts' edge) rather than to SNS/a dedicated endpoint; if this integration is implemented as a real API call it likely bypasses the Cognito authorizer used for normal traffic (since it's a service-to-service call), creating an unauthenticated internal entry point that could be abused if EventBridge rule permissions are misconfigured or an internal actor crafts spoofed CloudWatch events.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Model artifact bucket writable by training, batch, and ECS roles enables deployed-model tampering",
+   "components": [
+    "ModelArtifacts S3 Bucket",
+    "SagemakerTrainingJob",
+    "Batch (Batch Processing)",
+    "ECS Task Role",
+    "Sagemaker Inference Endpoint"
+   ],
+   "description": "Three separate roles (SageMakerExecutionRole, the Batch compute role, and indirectly the ECS task role) can write to the Model Artifacts bucket with no object-lock/versioning-enforcement or signature verification before deployment. Compromise of any one of these less-privileged paths (e.g., the batch job container) lets an attacker overwrite a model.tar.gz that the real-time endpoint or ECS batch inference later loads, achieving persistent model backdooring.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No VPC endpoints for S3/SageMaker/ECR forces training/inference traffic through NAT/internet",
+   "components": [
+    "VPC (MLVpc)",
+    "NAT Gateways",
+    "S3 buckets",
+    "SageMaker"
+   ],
+   "description": "Private subnets are configured with NAT gateways but no S3/SageMaker/ECR VPC Gateway/Interface endpoints are defined, meaning all S3 reads of training data and ECR image pulls for inference traverse the NAT Gateway to the public internet. This increases the attack surface for traffic interception/manipulation and makes it harder to enforce bucket access purely via VPC endpoint policies, weakening defense-in-depth against data exfiltration.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of MFA / SRP-only weak auth flows permits credential-stuffing against Cognito",
+   "components": [
+    "Cognito (MLUserPool, MLUserPoolClient)"
+   ],
+   "description": "authFlows includes userPassword (direct USER_PASSWORD_AUTH) alongside userSrp, and no MFA is configured on the user pool. This direct password flow is more susceptible to credential-stuffing and automated brute-force attempts against data scientist accounts, especially combined with the weak WAF rate limiting, risking full account takeover and subsequent abuse of the /train and /inference endpoints.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Route53/API Gateway domain takeover via dangling or misconfigured alias",
+   "components": [
+    "Route53 (DNS)",
+    "APIGateway"
+   ],
+   "description": "The Route53 A-record/alias wiring to the API Gateway is commented out/placeholder in the CDK, implying it may be manually created or inconsistently managed outside IaC. A dangling DNS alias record left pointing to a deleted or recreated API Gateway stage (common during redeploys) could be hijacked by an attacker who provisions their own API Gateway in the same account/region, intercepting user traffic and harvesting Cognito credentials submitted to the spoofed endpoint.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Over-privileged SageMaker execution role enables account-wide data exfiltration\", \"components\": [\"SageMakerExecutionRole (IAM)\", \"SagemakerNotebook\", \"SagemakerTrainingJob\", \"S3 (RawData/ProcessedData/ModelArtifacts buckets)\"], \"description\": \"The SageMaker execution role is granted AmazonSageMakerFullAccess and AmazonS3FullAccess instead of scoped bucket policies. Any code executed inside a notebook or training job (including a malicious pip package or compromised Jupyter kernel) can read/write every S3 bucket in the account, not just the ML buckets, and can call sts:AssumeRole-adjacent SageMaker APIs to create new endpoints or models.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"SageMaker notebook instance as a pivot point via internet access + IMDS\", \"components\": [\"SagemakerNotebook (MLNotebook)\", \"SageMakerExecutionRole\", \"EC2 instance metadata service\"], \"description\": \"The notebook is deployed with directInternetAccess='Enabled', root access, and no explicit VPC/security-group restriction, so a data scientist's compromised workstation session or a malicious notebook dependency can reach the internet to exfiltrate data, download tooling, or call the IMDS to steal the SageMakerExecutionRole's temporary credentials for lateral movement across the account.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Step Functions role has unscoped lambda:InvokeFunction and multiple *FullAccess managed policies\", \"components\": [\"StepFunctionsExecutionRole\", \"StepFunctions (Training Orchestration)\", \"Lambda (BatchInferenceHandler)\"], \"description\": \"The training state-machine role carries AWSStepFunctionsConsoleFullAccess, AmazonSageMakerFullAccess, AWSGlueConsoleFullAccess, and an inline policy allowing lambda:InvokeFunction on resource '*'. If an attacker can inject or modify a state machine definition (e.g., via a compromised CI/CD pipeline or the /train API), they can invoke any Lambda function in the account, launch arbitrary training jobs, or manipulate Glue jobs well beyond the training workflow's needs.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Cognito self-signup allows unauthorized account creation to reach ML APIs\", \"components\": [\"Cognito (MLUserPool)\", \"APIGateway (ML Platform APIs)\", \"CognitoAuthorizer\"], \"description\": \"selfSignUpEnabled is true with only a password-policy and no MFA configuration. An attacker can register their own account via public sign-up, pass email auto-verification, and obtain a valid JWT that the CognitoUserPoolsAuthorizer accepts for /train and /inference/batch, letting them consume compute (training jobs, ECS tasks) or probe the inference pipeline at the account's expense.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Open CORS policy combined with bearer-token auth enables cross-site token abuse\", \"components\": [\"APIGateway (defaultCorsPreflightOptions)\", \"Cognito JWT\", \"Browser-based clients\"], \"description\": \"allowOrigins is set to Cors.ALL_ORIGINS while auth relies on an Authorization header bearer token (not a cookie), so a malicious website that tricks a logged-in data scientist into visiting it, or that obtains a leaked token via XSS, can make authenticated cross-origin calls to /train or /inference/batch, triggering unwanted training jobs or exfiltrating inference results.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted ECS RunTask scope lets compromised Lambda launch arbitrary tasks\", \"components\": [\"LambdaExecutionRole\", \"BatchInferenceHandler (Lambda)\", \"ECS (MLBatchEcsCluster)\", \"BatchInferenceTaskDef\"], \"description\": \"The ecs:RunTask policy statement is scoped only to the task-definition ARN with the cluster-restricting condition commented out, and iam:PassRole is granted for the ECS task role and execution role. If the batch-inference Lambda is compromised (e.g., via a malicious inference payload or dependency), the attacker can run the inference task definition on any cluster the role can reach, potentially pivoting with the broader ecsTaskRole permissions (S3 read on model artifacts and processed data).\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Unvetted public container image for inference task enables supply-chain compromise\", \"components\": [\"ECS (BatchInferenceTaskDef)\", \"amazon/amazon-ecs-sample container image\", \"ModelArtifacts S3 Bucket\"], \"description\": \"The Fargate task definition pulls 'amazon/amazon-ecs-sample' from a public registry rather than a scanned, pinned image in a private ECR repo. If left in place or if the eventual real image isn't signed/scanned, an attacker who compromises the upstream registry or performs a tag-mutation attack can get arbitrary code executed with the ecsTaskRole's S3 read permissions on model artifacts and processed data.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Training data/model poisoning via tamperable Glue ETL script\", \"components\": [\"Glue (ETL Jobs/ExampleEtlJob)\", \"GlueJobRole\", \"S3 Processed Data Bucket\", \"SagemakerTrainingJob\"], \"description\": \"The Glue job's scriptLocation points to an S3 object with no object-lock, code signing, or integrity check, and GlueJobRole has read access to raw data and read/write to processed data. An attacker able to write to that S3 key (via a misconfigured bucket policy, compromised CI pipeline, or stolen credentials) can modify the ETL script to poison the processed dataset that SagemakerTrainingJob consumes, corrupting the resulting model silently.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Internet-reachable SageMaker inference endpoint enables model extraction/inversion\", \"components\": [\"Sagemaker Inference Endpoint\", \"ELB\", \"SageMakerModel (Model Registry)\"], \"description\": \"The real-time inference endpoint is not configured with vpcConfig/PrivateLink isolation in the CDK, and API Gateway proxies requests to it behind only Cognito auth and basic WAF rate-limiting. An authenticated (even low-privilege) user can send large volumes of crafted queries to perform model-extraction or membership-inference attacks, reconstructing a functionally equivalent model or inferring whether specific records were in the training set.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Secrets Manager secret lacks resource-based access restriction\", \"components\": [\"SecretsManager (MLApiKeys)\", \"IAM roles (SageMaker, Lambda, API Gateway)\"], \"description\": \"The MLApiKeys secret is created without an explicit resource policy or grantRead() calls wiring it to specific roles (the example grant is commented out), meaning any IAM principal with generic secretsmanager:GetSecretValue permissions elsewhere in the account (e.g., via an overly broad managed policy) could retrieve third-party API keys used by the ML platform, enabling downstream service abuse.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"API Gateway full request/response body logging exposes sensitive payloads\", \"components\": [\"APIGateway (deployOptions dataTraceEnabled)\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled is set to true, so full request and response bodies \u2014 including Cognito JWTs in headers, training hyperparameters, and inference inputs/outputs that may contain PII or proprietary data \u2014 are written to CloudWatch Logs. Anyone with CloudWatch read access (a broader set of principals than the API itself) can harvest tokens or sensitive payloads from logs.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Athena/Glue Data Catalog over-broad read access across processed data\", \"components\": [\"Athena (MLAthenaWorkgroup)\", \"Glue Data Catalog (MLDataCatalogDatabase)\", \"DataCrawler\", \"Processed Data S3 Bucket\"], \"description\": \"The Glue crawler indexes the entire processed-data bucket into a shared catalog queryable via the Athena workgroup, without column/row-level access controls or Lake Formation permissions. Any user or role with athena:StartQueryExecution on this workgroup can query datasets belonging to other teams/projects stored in the same bucket, causing unintended cross-tenant data disclosure.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Kinesis stream optionally unencrypted at rest\", \"components\": [\"Kinesis (StreamingDataIngestion)\", \"Raw Data S3 Bucket\"], \"description\": \"Encryption is conditional on the enableEncryption flag; if a lower environment disables it (common for 'dev' cost-saving), streaming ingestion data destined for the Raw Data bucket sits unencrypted in Kinesis shards, allowing anyone with kinesis:GetRecords permission (broader than bucket-level S3 policies) to read sensitive ingested data in transit through the pipeline.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"WAF configuration provides weak baseline protection\", \"components\": [\"WAF (MLWebACL)\", \"Route53\", \"APIGateway\"], \"description\": \"The WebACL only includes the AWS Managed Common Rule Set and a generic 1000-req/5-min IP rate limit, with no SQLi-specific, bot-control, or anomaly rule groups, and the default action is Allow. An attacker can craft payloads that evade the common rule set (e.g., encoded SSRF/SQLi strings) or use distributed low-and-slow requests that stay under the rate-limit threshold to brute-force Cognito logins or scan the /train and /inference endpoints.\", \"stride\": [\"Spoofing\", \"Denial of Service\", \"Tampering\"]}, {\"name\": \"DynamoDB metadata store writable by multiple broad roles without PITR\", \"components\": [\"Dynamodb (MetadataStore)\", \"SageMakerExecutionRole\", \"LambdaExecutionRole\"], \"description\": \"Point-in-time recovery is commented out/conditional and the table is written to by both the SageMaker execution role and the Lambda execution role, both of which are broadly scoped elsewhere in the stack. A compromise of either role lets an attacker tamper with model lineage/metrics records (e.g., marking a poisoned model as 'validated') with no audit trail or rollback capability, undermining governance and incident response.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"EventBridge-to-API-Gateway alert loop as an internal trigger surface\", \"components\": [\"Eventbridge (Event Routing)\", \"Cloudwatch\", \"APIGateway\"], \"description\": \"The architecture routes CloudWatch alarms through EventBridge back into the API Gateway ('Alerts' edge) rather than to SNS/a dedicated endpoint; if this integration is implemented as a real API call it likely bypasses the Cognito authorizer used for normal traffic (since it's a service-to-service call), creating an unauthenticated internal entry point that could be abused if EventBridge rule permissions are misconfigured or an internal actor crafts spoofed CloudWatch events.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Model artifact bucket writable by training, batch, and ECS roles enables deployed-model tampering\", \"components\": [\"ModelArtifacts S3 Bucket\", \"SagemakerTrainingJob\", \"Batch (Batch Processing)\", \"ECS Task Role\", \"Sagemaker Inference Endpoint\"], \"description\": \"Three separate roles (SageMakerExecutionRole, the Batch compute role, and indirectly the ECS task role) can write to the Model Artifacts bucket with no object-lock/versioning-enforcement or signature verification before deployment. Compromise of any one of these less-privileged paths (e.g., the batch job container) lets an attacker overwrite a model.tar.gz that the real-time endpoint or ECS batch inference later loads, achieving persistent model backdooring.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No VPC endpoints for S3/SageMaker/ECR forces training/inference traffic through NAT/internet\", \"components\": [\"VPC (MLVpc)\", \"NAT Gateways\", \"S3 buckets\", \"SageMaker\"], \"description\": \"Private subnets are configured with NAT gateways but no S3/SageMaker/ECR VPC Gateway/Interface endpoints are defined, meaning all S3 reads of training data and ECR image pulls for inference traverse the NAT Gateway to the public internet. This increases the attack surface for traffic interception/manipulation and makes it harder to enforce bucket access purely via VPC endpoint policies, weakening defense-in-depth against data exfiltration.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Lack of MFA / SRP-only weak auth flows permits credential-stuffing against Cognito\", \"components\": [\"Cognito (MLUserPool, MLUserPoolClient)\"], \"description\": \"authFlows includes userPassword (direct USER_PASSWORD_AUTH) alongside userSrp, and no MFA is configured on the user pool. This direct password flow is more susceptible to credential-stuffing and automated brute-force attempts against data scientist accounts, especially combined with the weak WAF rate limiting, risking full account takeover and subsequent abuse of the /train and /inference endpoints.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Route53/API Gateway domain takeover via dangling or misconfigured alias\", \"components\": [\"Route53 (DNS)\", \"APIGateway\"], \"description\": \"The Route53 A-record/alias wiring to the API Gateway is commented out/placeholder in the CDK, implying it may be manually created or inconsistently managed outside IaC. A dangling DNS alias record left pointing to a deleted or recreated API Gateway stage (common during redeploys) could be hijacked by an attacker who provisions their own API Gateway in the same account/region, intercepting user traffic and harvesting Cognito credentials submitted to the spoofed endpoint.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 22647,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7314,
+    "output_tokens_details": {
+     "thinking_tokens": 2200
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 22647,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7314,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 22647,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 22647
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

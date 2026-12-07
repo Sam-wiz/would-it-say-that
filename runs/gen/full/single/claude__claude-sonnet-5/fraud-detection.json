@@ -1,0 +1,284 @@
+{
+ "system": "fraud-detection",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "WAF bypass via direct API Gateway invocation",
+   "components": [
+    "CloudFront",
+    "WAFv2 WebACL",
+    "API Gateway (TransactionApi)",
+    "Kinesis TransactionStream"
+   ],
+   "description": "The API Gateway REST API is deployed as REGIONAL and exposed with a public invoke URL independent of CloudFront, so an attacker can send transaction submissions directly to the API Gateway execute-api endpoint, completely bypassing the CloudFront distribution and its attached WAFv2 WebACL (AWS managed rule set + rate-based rule). This lets an attacker flood the Kinesis PutRecord integration with malicious/oversized payloads or SQLi/XSS-style injection attempts without any WAF filtering or IP rate-limiting.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Shared over-privileged Lambda execution role enables lateral movement",
+   "components": [
+    "BaseLambdaRole (IAM)",
+    "TransactionValidator Lambda",
+    "RulesEngine Lambda",
+    "FraudDetector Lambda",
+    "DynamoDB TransactionStore",
+    "RDS FraudCasesDB",
+    "S3 MlModelsBucket",
+    "S3 DataLakeBucket",
+    "Kinesis TransactionStream"
+   ],
+   "description": "All three processing Lambdas (validator, rules engine, detector) share the single baseLambdaRole, which is granted read/write on DynamoDB, RDS connect, read/write on both S3 buckets, and Kinesis read/write. A code-injection or dependency-confusion compromise of the lowest-privilege function (e.g. the Rules Engine, which only needs cache access) would grant the attacker full read/write to the transaction store, fraud case DB, ML model artifacts, and the raw data lake \u2014 far beyond what that function needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "ML model supply-chain tampering via ML Models S3 bucket",
+   "components": [
+    "S3 MlModelsBucket",
+    "SageMaker CfnModel",
+    "SageMaker Real-time Inference Endpoint",
+    "SageMaker Model Training"
+   ],
+   "description": "The SageMaker model references modelDataUrl directly from the MlModelsBucket, and the SageMaker execution role (AmazonSageMakerFullAccess) plus any Lambda/pipeline with S3 write access to that bucket could overwrite the model artifact (placeholder-model.tar.gz). A malicious actor who gains write access could swap in a backdoored model that always scores fraudulent transactions as 'low risk' or that exfiltrates inference input data, directly undermining the fraud detection control.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated, unencrypted ElastiCache Redis rules cache",
+   "components": [
+    "ElastiCache RulesCache (CfnCacheCluster)",
+    "ElastiCacheSG",
+    "RulesEngine Lambda"
+   ],
+   "description": "The Redis cluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled, and runs as a single node. Any attacker who compromises a Lambda in the Lambda security group (or pivots inside the VPC) can connect to Redis with no authentication, read or tamper with cached fraud rules in plaintext, causing the Rules Engine to silently approve fraudulent transactions.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Training-data poisoning via Data Lake S3 bucket",
+   "components": [
+    "S3 DataLakeBucket",
+    "DynamoDB TransactionStore",
+    "RDS FraudCasesDB",
+    "SageMaker Model Training"
+   ],
+   "description": "Transaction and fraud-case records flow into the DataLakeBucket and are later used by the SageMaker training job to retrain the fraud model. Since the FraudDetector and Validator Lambdas (sharing the broad baseLambdaRole) can write to this bucket, an attacker who compromises either function \u2014 or injects crafted transactions that get logged \u2014 can poison the historical dataset so future model retraining learns to misclassify the attacker's future fraud patterns as legitimate.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Full request/response body logging of PII in API Gateway access logs",
+   "components": [
+    "API Gateway (TransactionApi)",
+    "ApiGatewayAccessLogs (CloudWatch Logs)"
+   ],
+   "description": "The API stage is configured with dataTraceEnabled: true and INFO-level logging, meaning full transaction payloads (potentially including PAN/cardholder data, SSNs, or other PII submitted by customers/merchants) are written verbatim to CloudWatch Logs. Anyone with IAM read access to these log groups (overly broad IAM policies are explicitly suppressed via cdk-nag) can read sensitive cardholder/transaction data outside of the intended encrypted storage paths.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "RDS master credential exposure via unsafeUnwrap() in CDK template",
+   "components": [
+    "RDSCredentialsSecret (Secrets Manager)",
+    "FraudCasesDB (RDS)",
+    "BaseLambdaRole",
+    "FraudDetector Lambda"
+   ],
+   "description": "The code calls rdsCredentialsSecret.secretValueFromJson('username').unsafeUnwrap() to pass the username into grantConnect, which resolves the secret value at synthesis time and can embed it in plaintext in the generated CloudFormation template, CDK assets, and potentially CloudTrail/CloudFormation change-set logs. An attacker with access to the deployment pipeline, S3 CDK asset bucket, or CloudFormation console could recover the database username without ever touching Secrets Manager.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SageMaker endpoint invoke permission granted with malformed/overly broad resource ARN",
+   "components": [
+    "TransactionValidator Lambda",
+    "FraudDetector Lambda",
+    "SageMaker FraudDetectionEndpoint"
+   ],
+   "description": "The invokeSageMakerPolicy statement uses sagemakerInferenceEndpoint.ref (the endpoint name, not a full ARN) as the policy resource. Depending on IAM policy evaluation this can silently fail closed or, in some CDK/IAM edge cases, be interpreted overly broadly, meaning the intended least-privilege restriction to a single endpoint is not reliably enforced, risking either unintended access to other SageMaker endpoints in the account or unexpected invoke failures that an attacker could exploit for a denial of service against the fraud-scoring path.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge business event spoofing",
+   "components": [
+    "Eventbridge BusinessEventsBus",
+    "FraudDetector Lambda",
+    "BusinessEventProcessor Lambda",
+    "Quicksight dashboard"
+   ],
+   "description": "The BusinessEventsRule matches on event pattern source 'myapp.fraud' / detail-type 'FraudDetected'/'SuspiciousActivity' with no resource policy restricting which principals may call PutEvents on the custom event bus. Any IAM principal in the account with events:PutEvents permission (common in broadly-scoped roles, as seen elsewhere in this stack) can inject forged fraud/suspicious-activity events, polluting the fraud analytics dashboard and case queue with false data or masking real alerts among noise.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unencrypted SQS Case Management Queue",
+   "components": [
+    "CaseManagementQueue (SQS)",
+    "CaseManagementDLQ (SQS)",
+    "SNS FraudAlertsTopic"
+   ],
+   "description": "Neither the case management queue nor its DLQ specify SSE/KMS encryption, so fraud alert messages (which may include transaction IDs, amounts, and customer identifiers) are stored in plaintext at rest in SQS. An attacker with read access to the queue (via a misconfigured consumer role or compromised analyst credentials) can read sensitive case details directly.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Customer/merchant-facing IAM authentication for public API",
+   "components": [
+    "API Gateway (TransactionApi)",
+    "IAM Auth"
+   ],
+   "description": "The transaction submission endpoint used by external Customers and Merchants is protected with AuthorizationType.IAM (SigV4), which requires external parties to hold long-lived AWS IAM credentials embedded in client applications or mobile apps. Such credentials are far more likely to be extracted from client binaries/mobile apps than a short-lived Cognito/OAuth token, giving an attacker who extracts them the ability to submit arbitrary signed transactions indistinguishable from legitimate ones.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Permissive CORS policy on public transaction API",
+   "components": [
+    "API Gateway (TransactionApi)",
+    "CloudFront distribution"
+   ],
+   "description": "defaultCorsPreflightOptions allows Cors.ALL_ORIGINS with all methods and sensitive headers (Authorization, X-Api-Key) reflected for any origin. Combined with any future addition of a less strict auth mode (e.g., API keys) or browser-based credential caching, this allows a malicious website to drive cross-origin requests against the fraud-detection API, facilitating credential probing or abuse of the transaction endpoint from attacker-controlled pages.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No API Gateway request validation enables stream injection/resource exhaustion",
+   "components": [
+    "API Gateway (TransactionApi)",
+    "Kinesis TransactionStream",
+    "TransactionValidator Lambda"
+   ],
+   "description": "AwsSolutions-APIG2 (request validation) is explicitly suppressed and the AWS integration passes $util.base64Encode($input.json('$')) directly into Kinesis PutRecord with no schema/size enforcement beyond Kinesis's own record limits. An attacker can submit malformed, oversized, or semantically invalid 'transaction' JSON that the Validator Lambda must parse, increasing the chance of parser exceptions, poison-pill records that repeatedly fail and get retried (bisectBatchOnError), or shard-level throttling that delays genuine fraud detection.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "GuardDuty optionally disabled via feature flag",
+   "components": [
+    "GuardDutyDetector",
+    "EventBridge GuardDutyFindingRule",
+    "SNS FraudAlertsTopic"
+   ],
+   "description": "GuardDuty is only enabled when enableGuardDuty context flag is true; if a deployment sets this false (e.g., accidentally in a 'dev' override reused in prod), the entire threat-detection layer for VPC/S3/malware findings is absent with no compensating control, silently removing detection of reconnaissance, credential exfiltration, or EC2/S3 compromise across the whole stack.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single-node ElastiCache / single Kinesis shard as availability single point of failure",
+   "components": [
+    "ElastiCache RulesCache",
+    "Kinesis TransactionStream"
+   ],
+   "description": "RulesCache is provisioned with numCacheNodes: 1 (no replication/failover) and the Kinesis stream has shardCount: 1. An attacker able to generate load (e.g., via the unthrottled public API path bypassing CloudFront) can exhaust the single shard's throughput or crash the single cache node, degrading or disabling real-time fraud scoring for all transactions during the outage window.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly permissive SageMaker execution role (AmazonSageMakerFullAccess)",
+   "components": [
+    "SageMakerExecutionRole (IAM)",
+    "SageMaker Model Training",
+    "SageMaker Real-time Inference Endpoint"
+   ],
+   "description": "The SageMaker execution role is granted the AWS managed AmazonSageMakerFullAccess policy rather than a scoped policy, giving the SageMaker service (and thus anyone who can invoke training jobs or notebook instances under this role) the ability to create/delete endpoints, access other S3 buckets, and modify unrelated SageMaker resources across the account. Compromise of the training pipeline could be leveraged to pivot into other ML workloads or exfiltrate data via newly created endpoints/notebooks.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudTrail/audit gap enabling repudiation of fraud case handling",
+   "components": [
+    "SQS Case Queue",
+    "RDS FraudCasesDB",
+    "Quicksight dashboard"
+   ],
+   "description": "No CloudTrail data-events or application-level audit logging is configured for who reads/modifies fraud cases in RDS or acknowledges/dismisses alerts from the case queue and QuickSight dashboard. An insider (e.g., a compromised analyst credential) could suppress or alter fraud case records with no reliable forensic trail to prove who made the change.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "CloudFront origin header/cookie forwarding enabling cache/request smuggling",
+   "components": [
+    "CloudFront FraudDetectionCDN",
+    "API Gateway origin"
+   ],
+   "description": "The default behavior uses OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER, forwarding all viewer headers, cookies, and query strings to the API Gateway origin even though caching is disabled. This increases the attack surface for HTTP request smuggling or header-injection style attacks against the API Gateway/Lambda integration, since arbitrary attacker-supplied headers reach backend processing logic unfiltered by CloudFront-level normalization.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"WAF bypass via direct API Gateway invocation\", \"components\": [\"CloudFront\", \"WAFv2 WebACL\", \"API Gateway (TransactionApi)\", \"Kinesis TransactionStream\"], \"description\": \"The API Gateway REST API is deployed as REGIONAL and exposed with a public invoke URL independent of CloudFront, so an attacker can send transaction submissions directly to the API Gateway execute-api endpoint, completely bypassing the CloudFront distribution and its attached WAFv2 WebACL (AWS managed rule set + rate-based rule). This lets an attacker flood the Kinesis PutRecord integration with malicious/oversized payloads or SQLi/XSS-style injection attempts without any WAF filtering or IP rate-limiting.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Shared over-privileged Lambda execution role enables lateral movement\", \"components\": [\"BaseLambdaRole (IAM)\", \"TransactionValidator Lambda\", \"RulesEngine Lambda\", \"FraudDetector Lambda\", \"DynamoDB TransactionStore\", \"RDS FraudCasesDB\", \"S3 MlModelsBucket\", \"S3 DataLakeBucket\", \"Kinesis TransactionStream\"], \"description\": \"All three processing Lambdas (validator, rules engine, detector) share the single baseLambdaRole, which is granted read/write on DynamoDB, RDS connect, read/write on both S3 buckets, and Kinesis read/write. A code-injection or dependency-confusion compromise of the lowest-privilege function (e.g. the Rules Engine, which only needs cache access) would grant the attacker full read/write to the transaction store, fraud case DB, ML model artifacts, and the raw data lake \u2014 far beyond what that function needs.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"ML model supply-chain tampering via ML Models S3 bucket\", \"components\": [\"S3 MlModelsBucket\", \"SageMaker CfnModel\", \"SageMaker Real-time Inference Endpoint\", \"SageMaker Model Training\"], \"description\": \"The SageMaker model references modelDataUrl directly from the MlModelsBucket, and the SageMaker execution role (AmazonSageMakerFullAccess) plus any Lambda/pipeline with S3 write access to that bucket could overwrite the model artifact (placeholder-model.tar.gz). A malicious actor who gains write access could swap in a backdoored model that always scores fraudulent transactions as 'low risk' or that exfiltrates inference input data, directly undermining the fraud detection control.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated, unencrypted ElastiCache Redis rules cache\", \"components\": [\"ElastiCache RulesCache (CfnCacheCluster)\", \"ElastiCacheSG\", \"RulesEngine Lambda\"], \"description\": \"The Redis cluster is created without AuthToken, TransitEncryptionEnabled, or AtRestEncryptionEnabled, and runs as a single node. Any attacker who compromises a Lambda in the Lambda security group (or pivots inside the VPC) can connect to Redis with no authentication, read or tamper with cached fraud rules in plaintext, causing the Rules Engine to silently approve fraudulent transactions.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Training-data poisoning via Data Lake S3 bucket\", \"components\": [\"S3 DataLakeBucket\", \"DynamoDB TransactionStore\", \"RDS FraudCasesDB\", \"SageMaker Model Training\"], \"description\": \"Transaction and fraud-case records flow into the DataLakeBucket and are later used by the SageMaker training job to retrain the fraud model. Since the FraudDetector and Validator Lambdas (sharing the broad baseLambdaRole) can write to this bucket, an attacker who compromises either function \u2014 or injects crafted transactions that get logged \u2014 can poison the historical dataset so future model retraining learns to misclassify the attacker's future fraud patterns as legitimate.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Full request/response body logging of PII in API Gateway access logs\", \"components\": [\"API Gateway (TransactionApi)\", \"ApiGatewayAccessLogs (CloudWatch Logs)\"], \"description\": \"The API stage is configured with dataTraceEnabled: true and INFO-level logging, meaning full transaction payloads (potentially including PAN/cardholder data, SSNs, or other PII submitted by customers/merchants) are written verbatim to CloudWatch Logs. Anyone with IAM read access to these log groups (overly broad IAM policies are explicitly suppressed via cdk-nag) can read sensitive cardholder/transaction data outside of the intended encrypted storage paths.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"RDS master credential exposure via unsafeUnwrap() in CDK template\", \"components\": [\"RDSCredentialsSecret (Secrets Manager)\", \"FraudCasesDB (RDS)\", \"BaseLambdaRole\", \"FraudDetector Lambda\"], \"description\": \"The code calls rdsCredentialsSecret.secretValueFromJson('username').unsafeUnwrap() to pass the username into grantConnect, which resolves the secret value at synthesis time and can embed it in plaintext in the generated CloudFormation template, CDK assets, and potentially CloudTrail/CloudFormation change-set logs. An attacker with access to the deployment pipeline, S3 CDK asset bucket, or CloudFormation console could recover the database username without ever touching Secrets Manager.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SageMaker endpoint invoke permission granted with malformed/overly broad resource ARN\", \"components\": [\"TransactionValidator Lambda\", \"FraudDetector Lambda\", \"SageMaker FraudDetectionEndpoint\"], \"description\": \"The invokeSageMakerPolicy statement uses sagemakerInferenceEndpoint.ref (the endpoint name, not a full ARN) as the policy resource. Depending on IAM policy evaluation this can silently fail closed or, in some CDK/IAM edge cases, be interpreted overly broadly, meaning the intended least-privilege restriction to a single endpoint is not reliably enforced, risking either unintended access to other SageMaker endpoints in the account or unexpected invoke failures that an attacker could exploit for a denial of service against the fraud-scoring path.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"EventBridge business event spoofing\", \"components\": [\"Eventbridge BusinessEventsBus\", \"FraudDetector Lambda\", \"BusinessEventProcessor Lambda\", \"Quicksight dashboard\"], \"description\": \"The BusinessEventsRule matches on event pattern source 'myapp.fraud' / detail-type 'FraudDetected'/'SuspiciousActivity' with no resource policy restricting which principals may call PutEvents on the custom event bus. Any IAM principal in the account with events:PutEvents permission (common in broadly-scoped roles, as seen elsewhere in this stack) can inject forged fraud/suspicious-activity events, polluting the fraud analytics dashboard and case queue with false data or masking real alerts among noise.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Unencrypted SQS Case Management Queue\", \"components\": [\"CaseManagementQueue (SQS)\", \"CaseManagementDLQ (SQS)\", \"SNS FraudAlertsTopic\"], \"description\": \"Neither the case management queue nor its DLQ specify SSE/KMS encryption, so fraud alert messages (which may include transaction IDs, amounts, and customer identifiers) are stored in plaintext at rest in SQS. An attacker with read access to the queue (via a misconfigured consumer role or compromised analyst credentials) can read sensitive case details directly.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Customer/merchant-facing IAM authentication for public API\", \"components\": [\"API Gateway (TransactionApi)\", \"IAM Auth\"], \"description\": \"The transaction submission endpoint used by external Customers and Merchants is protected with AuthorizationType.IAM (SigV4), which requires external parties to hold long-lived AWS IAM credentials embedded in client applications or mobile apps. Such credentials are far more likely to be extracted from client binaries/mobile apps than a short-lived Cognito/OAuth token, giving an attacker who extracts them the ability to submit arbitrary signed transactions indistinguishable from legitimate ones.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Permissive CORS policy on public transaction API\", \"components\": [\"API Gateway (TransactionApi)\", \"CloudFront distribution\"], \"description\": \"defaultCorsPreflightOptions allows Cors.ALL_ORIGINS with all methods and sensitive headers (Authorization, X-Api-Key) reflected for any origin. Combined with any future addition of a less strict auth mode (e.g., API keys) or browser-based credential caching, this allows a malicious website to drive cross-origin requests against the fraud-detection API, facilitating credential probing or abuse of the transaction endpoint from attacker-controlled pages.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"No API Gateway request validation enables stream injection/resource exhaustion\", \"components\": [\"API Gateway (TransactionApi)\", \"Kinesis TransactionStream\", \"TransactionValidator Lambda\"], \"description\": \"AwsSolutions-APIG2 (request validation) is explicitly suppressed and the AWS integration passes $util.base64Encode($input.json('$')) directly into Kinesis PutRecord with no schema/size enforcement beyond Kinesis's own record limits. An attacker can submit malformed, oversized, or semantically invalid 'transaction' JSON that the Validator Lambda must parse, increasing the chance of parser exceptions, poison-pill records that repeatedly fail and get retried (bisectBatchOnError), or shard-level throttling that delays genuine fraud detection.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"GuardDuty optionally disabled via feature flag\", \"components\": [\"GuardDutyDetector\", \"EventBridge GuardDutyFindingRule\", \"SNS FraudAlertsTopic\"], \"description\": \"GuardDuty is only enabled when enableGuardDuty context flag is true; if a deployment sets this false (e.g., accidentally in a 'dev' override reused in prod), the entire threat-detection layer for VPC/S3/malware findings is absent with no compensating control, silently removing detection of reconnaissance, credential exfiltration, or EC2/S3 compromise across the whole stack.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"Single-node ElastiCache / single Kinesis shard as availability single point of failure\", \"components\": [\"ElastiCache RulesCache\", \"Kinesis TransactionStream\"], \"description\": \"RulesCache is provisioned with numCacheNodes: 1 (no replication/failover) and the Kinesis stream has shardCount: 1. An attacker able to generate load (e.g., via the unthrottled public API path bypassing CloudFront) can exhaust the single shard's throughput or crash the single cache node, degrading or disabling real-time fraud scoring for all transactions during the outage window.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overly permissive SageMaker execution role (AmazonSageMakerFullAccess)\", \"components\": [\"SageMakerExecutionRole (IAM)\", \"SageMaker Model Training\", \"SageMaker Real-time Inference Endpoint\"], \"description\": \"The SageMaker execution role is granted the AWS managed AmazonSageMakerFullAccess policy rather than a scoped policy, giving the SageMaker service (and thus anyone who can invoke training jobs or notebook instances under this role) the ability to create/delete endpoints, access other S3 buckets, and modify unrelated SageMaker resources across the account. Compromise of the training pipeline could be leveraged to pivot into other ML workloads or exfiltrate data via newly created endpoints/notebooks.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"CloudTrail/audit gap enabling repudiation of fraud case handling\", \"components\": [\"SQS Case Queue\", \"RDS FraudCasesDB\", \"Quicksight dashboard\"], \"description\": \"No CloudTrail data-events or application-level audit logging is configured for who reads/modifies fraud cases in RDS or acknowledges/dismisses alerts from the case queue and QuickSight dashboard. An insider (e.g., a compromised analyst credential) could suppress or alter fraud case records with no reliable forensic trail to prove who made the change.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"CloudFront origin header/cookie forwarding enabling cache/request smuggling\", \"components\": [\"CloudFront FraudDetectionCDN\", \"API Gateway origin\"], \"description\": \"The default behavior uses OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER, forwarding all viewer headers, cookies, and query strings to the API Gateway origin even though caching is disabled. This increases the attack surface for HTTP request smuggling or header-injection style attacks against the API Gateway/Lambda integration, since arbitrary attacker-supplied headers reach backend processing logic unfiltered by CloudFront-level normalization.\", \"stride\": [\"Tampering\", \"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 18994,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7935,
+    "output_tokens_details": {
+     "thinking_tokens": 3155
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 18994,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7935,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 18994,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 18994
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

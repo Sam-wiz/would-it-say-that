@@ -1,0 +1,278 @@
+{
+ "system": "aws-ai-chat-bot",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Indirect prompt injection via poisoned knowledge-base documents",
+   "components": [
+    "S3 (knowledge base bucket)",
+    "Lambda (data processor)",
+    "Amazon Bedrock Titan Embedding",
+    "OpenSearch Serverless",
+    "Bedrock Claude model"
+   ],
+   "description": "An attacker who can place a document in the KB S3 bucket (compromised admin creds, misconfigured upload path, or a malicious insider) embeds hidden instructions in the text. When that chunk is later retrieved via RAG and fed to Claude as context, the model can be manipulated into leaking other users' data, ignoring guardrails, or performing unintended actions, since the pipeline has zero content sanitization (lambda_function.py has no parsing/validation logic at all).",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No per-user authorization on knowledge base content",
+   "components": [
+    "Cognito",
+    "OpenSearch Serverless (Vector DB)",
+    "Next.js web app",
+    "Lambda Web Adapter"
+   ],
+   "description": "The OpenSearch data access policy grants the same retrieval scope to every authenticated chatbot user, and there is no document-level ACL tying OpenSearch results to Cognito identity/claims. Any signed-up user can therefore query and retrieve sensitive internal documents that should be restricted to specific roles or departments.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted Cognito self-signup enables unauthorized access",
+   "components": [
+    "Amazon Cognito User Pool"
+   ],
+   "description": "`selfSignUpEnabled: true` with only email verification means anyone with an email address can register and obtain a valid session, gaining full access to the internal-data chatbot and the RAG knowledge base without any organizational vetting or domain restriction (no allow-list, no admin approval, no MFA requirement).",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cleartext HTTP on public ALB listener",
+   "components": [
+    "Application Load Balancer",
+    "AWS WAF",
+    "Cognito OAuth flow"
+   ],
+   "description": "The Fargate service is configured with `listenerPort: 80` and no HTTPS listener/ACM certificate, so the OAuth authorization code/session cookies between Chatbot Users and the ALB traverse the public internet unencrypted. An on-path attacker (rogue Wi-Fi, ISP, corporate proxy) can intercept Cognito tokens and hijack authenticated sessions.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Bedrock Guardrail not actually enforced (placeholder ARN)",
+   "components": [
+    "Bedrock Guardrail",
+    "ECS Task Role",
+    "Claude model"
+   ],
+   "description": "The IAM policy references a hardcoded placeholder `arn:aws:bedrock:...:guardrail/your-guardrail-id` rather than a real deployed Guardrail resource, and the diagram shows Guardrail inline in the request path without a corresponding working configuration. If the guardrail isn't actually created/attached, PII redaction and responsible-AI filtering silently no-op, letting sensitive internal data or harmful content flow straight to Claude and back to users.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad IAM permissions on Lambda and ECS task roles",
+   "components": [
+    "AWS Lambda (data processor) IAM Role",
+    "ECS Task Role",
+    "OpenSearch Serverless collection"
+   ],
+   "description": "Both the data-processing Lambda and the ECS Fargate task role are granted `aoss:APIAccessAll` on the entire OpenSearch Serverless collection instead of scoped index-level read/write permissions. If either component is compromised (e.g. a vulnerable npm dependency in the Next.js app or a Lambda RCE), the attacker inherits full administrative control over the vector database, including deleting or exfiltrating all embedded knowledge-base content.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No Cognito enforcement at the ALB/listener layer",
+   "components": [
+    "Application Load Balancer",
+    "Amazon Cognito",
+    "Next.js web app"
+   ],
+   "description": "The CDK does not configure an ALB listener authenticate-cognito action; authentication is implied to be handled entirely inside the Next.js application. If the app has any route that fails to check session validity (a common Next.js middleware misconfiguration), an attacker can hit the ALB DNS name directly and reach protected API routes without ever passing through Cognito.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SSRF/RCE in Next.js app pivots to internal AWS services via task role",
+   "components": [
+    "ECS Fargate (Next.js web app)",
+    "Lambda Web Adapter",
+    "VPC Service Endpoints (Bedrock, OpenSearch, DynamoDB)",
+    "ECS Task Role"
+   ],
+   "description": "The Next.js container has network access to Bedrock, OpenSearch, and DynamoDB VPC endpoints and holds the ecsTaskRole credentials via the instance metadata/container credentials endpoint. A server-side request forgery or remote code execution vulnerability in the web app (common in Node/Next.js apps handling user input for RAG queries) lets an attacker request the task's temporary IAM credentials and then directly call Bedrock/OpenSearch/DynamoDB with the task's broad permissions, bypassing all application logic.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Denial-of-wallet via unmetered Bedrock invocations",
+   "components": [
+    "AWS WAF",
+    "Application Load Balancer",
+    "Bedrock Claude model",
+    "Bedrock Titan Embedding"
+   ],
+   "description": "The WAF Web ACL only includes AWSManagedRulesCommonRuleSet and AmazonIpReputationList with default action `allow`, with no rate-based rule or per-user quota. An authenticated (or self-registered, per threat #3) attacker can script rapid-fire queries to drive up Bedrock per-token invocation costs massively, a low-effort high-impact economic DoS against the account.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Cross-tenant DynamoDB chat history exposure",
+   "components": [
+    "Amazon DynamoDB (Chat History)",
+    "ECS Task Role",
+    "DynamoDB VPC Gateway Endpoint"
+   ],
+   "description": "`chatHistoryTable.grantReadWriteData(ecsTaskRole)` gives the single shared task role full table-wide read/write access with no IAM condition scoping by `userId` partition key. If the web app is compromised (see SSRF/RCE threat) or contains an IDOR bug, an attacker can read or tamper with any other user's chat history, which may contain queried internal data and PII.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Knowledge-base tampering/deletion by compromised admin credentials",
+   "components": [
+    "S3 (knowledge base bucket)",
+    "Cloud Admins identity"
+   ],
+   "description": "The bucket has versioning but no Object Lock/MFA-delete, and Cloud Admins upload directly with standard IAM credentials. A phished or leaked admin credential lets an attacker silently replace, corrupt, or delete source documents, poisoning future embeddings or destroying the knowledge base with no immutable backup to recover from and no alerting configured.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Misconfigured OpenSearch Serverless network security policy",
+   "components": [
+    "OpenSearch Serverless Network Security Policy",
+    "VPC"
+   ],
+   "description": "The CfnNetworkSecurityPolicy sets `SourceVPCEs: [vpc.vpcId]`, but this field requires actual VPC Endpoint IDs, not a VPC ID \u2014 meaning the intended network restriction is syntactically/functionally invalid. Depending on how OpenSearch Serverless evaluates this malformed policy, the collection could end up either completely unreachable (service outage) or fail in a way that leaves access broader than intended.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ECS tasks assigned public IPs alongside ALB/WAF front-door",
+   "components": [
+    "ECS Fargate service",
+    "ECS Security Group",
+    "ALB Security Group"
+   ],
+   "description": "`assignPublicIp: true` gives each Fargate task a routable public IP even though the architecture intends all traffic to flow through the ALB+WAF. While the security group currently scopes ingress to the ALB's security group, any future rule change, SG attachment drift, or a wrong peer reference would expose the Next.js container directly to the internet, completely bypassing WAF managed rules and Cognito.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient WAF rule coverage for application-layer attacks",
+   "components": [
+    "AWS WAF (Managed firewall rules)",
+    "Application Load Balancer"
+   ],
+   "description": "Only two AWS managed rule groups (Common + IP Reputation) are attached, with no SQLi-specific, custom rate-based, or bot-control rules, and the default action is `allow`. This leaves the RAG chat endpoint under-protected against prompt-injection-style payloads delivered over HTTP, scraping of the knowledge base through repeated queries, and credential-stuffing against Cognito-fronted login pages.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of centralized audit logging for Bedrock/admin actions",
+   "components": [
+    "Bedrock Guardrail",
+    "Bedrock Claude model",
+    "Cloud Admins",
+    "S3 bucket"
+   ],
+   "description": "No CloudTrail data-events, Bedrock model invocation logging, or S3 access logging is configured in the CDK. If sensitive internal data is leaked via the chatbot or an admin tampers with the knowledge base, there is no forensic trail to attribute the action to a specific identity or reconstruct the sequence of events.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Unvalidated/unsanitized ingestion in data-processing Lambda",
+   "components": [
+    "AWS Lambda (data processor)",
+    "Amazon S3"
+   ],
+   "description": "The lambda_function.py handler parses whatever object lands in S3 with no file-type validation, size limits, or malware/content scanning before sending it to Bedrock Titan for embedding. An attacker who can write to the bucket (via a misconfigured bucket policy, compromised admin session, or supply-chain upload tool) can embed arbitrary adversarial content or oversized payloads that degrade or corrupt the vector index.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive configuration exposed via plaintext container environment variables",
+   "components": [
+    "ECS Fargate task definition",
+    "Cognito User Pool Client",
+    "Bedrock model ARNs"
+   ],
+   "description": "Cognito User Pool ID/Client ID, OpenSearch endpoint, and model ARNs are injected as plain environment variables rather than via AWS Secrets Manager/Parameter Store with encryption and access auditing. Anyone who can read the ECS task definition (via overly broad `ecs:Describe*` IAM permissions elsewhere in the account) or exec into the container gains reconnaissance data to target Cognito and Bedrock directly.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unvalidated OAuth callback/logout URL placeholders",
+   "components": [
+    "Cognito User Pool Client",
+    "Application Load Balancer"
+   ],
+   "description": "The CDK ships literal placeholder values (`https://your-app-domain/oauth2/idpresponse`) for callback/logout URLs. If deployed as-is or updated carelessly to an overly permissive wildcard, an attacker can register a lookalike redirect target to intercept the OAuth authorization code and hijack a victim's Cognito session.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Indirect prompt injection via poisoned knowledge-base documents\", \"components\": [\"S3 (knowledge base bucket)\", \"Lambda (data processor)\", \"Amazon Bedrock Titan Embedding\", \"OpenSearch Serverless\", \"Bedrock Claude model\"], \"description\": \"An attacker who can place a document in the KB S3 bucket (compromised admin creds, misconfigured upload path, or a malicious insider) embeds hidden instructions in the text. When that chunk is later retrieved via RAG and fed to Claude as context, the model can be manipulated into leaking other users' data, ignoring guardrails, or performing unintended actions, since the pipeline has zero content sanitization (lambda_function.py has no parsing/validation logic at all).\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No per-user authorization on knowledge base content\", \"components\": [\"Cognito\", \"OpenSearch Serverless (Vector DB)\", \"Next.js web app\", \"Lambda Web Adapter\"], \"description\": \"The OpenSearch data access policy grants the same retrieval scope to every authenticated chatbot user, and there is no document-level ACL tying OpenSearch results to Cognito identity/claims. Any signed-up user can therefore query and retrieve sensitive internal documents that should be restricted to specific roles or departments.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unrestricted Cognito self-signup enables unauthorized access\", \"components\": [\"Amazon Cognito User Pool\"], \"description\": \"`selfSignUpEnabled: true` with only email verification means anyone with an email address can register and obtain a valid session, gaining full access to the internal-data chatbot and the RAG knowledge base without any organizational vetting or domain restriction (no allow-list, no admin approval, no MFA requirement).\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Cleartext HTTP on public ALB listener\", \"components\": [\"Application Load Balancer\", \"AWS WAF\", \"Cognito OAuth flow\"], \"description\": \"The Fargate service is configured with `listenerPort: 80` and no HTTPS listener/ACM certificate, so the OAuth authorization code/session cookies between Chatbot Users and the ALB traverse the public internet unencrypted. An on-path attacker (rogue Wi-Fi, ISP, corporate proxy) can intercept Cognito tokens and hijack authenticated sessions.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Bedrock Guardrail not actually enforced (placeholder ARN)\", \"components\": [\"Bedrock Guardrail\", \"ECS Task Role\", \"Claude model\"], \"description\": \"The IAM policy references a hardcoded placeholder `arn:aws:bedrock:...:guardrail/your-guardrail-id` rather than a real deployed Guardrail resource, and the diagram shows Guardrail inline in the request path without a corresponding working configuration. If the guardrail isn't actually created/attached, PII redaction and responsible-AI filtering silently no-op, letting sensitive internal data or harmful content flow straight to Claude and back to users.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly broad IAM permissions on Lambda and ECS task roles\", \"components\": [\"AWS Lambda (data processor) IAM Role\", \"ECS Task Role\", \"OpenSearch Serverless collection\"], \"description\": \"Both the data-processing Lambda and the ECS Fargate task role are granted `aoss:APIAccessAll` on the entire OpenSearch Serverless collection instead of scoped index-level read/write permissions. If either component is compromised (e.g. a vulnerable npm dependency in the Next.js app or a Lambda RCE), the attacker inherits full administrative control over the vector database, including deleting or exfiltrating all embedded knowledge-base content.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"No Cognito enforcement at the ALB/listener layer\", \"components\": [\"Application Load Balancer\", \"Amazon Cognito\", \"Next.js web app\"], \"description\": \"The CDK does not configure an ALB listener authenticate-cognito action; authentication is implied to be handled entirely inside the Next.js application. If the app has any route that fails to check session validity (a common Next.js middleware misconfiguration), an attacker can hit the ALB DNS name directly and reach protected API routes without ever passing through Cognito.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"SSRF/RCE in Next.js app pivots to internal AWS services via task role\", \"components\": [\"ECS Fargate (Next.js web app)\", \"Lambda Web Adapter\", \"VPC Service Endpoints (Bedrock, OpenSearch, DynamoDB)\", \"ECS Task Role\"], \"description\": \"The Next.js container has network access to Bedrock, OpenSearch, and DynamoDB VPC endpoints and holds the ecsTaskRole credentials via the instance metadata/container credentials endpoint. A server-side request forgery or remote code execution vulnerability in the web app (common in Node/Next.js apps handling user input for RAG queries) lets an attacker request the task's temporary IAM credentials and then directly call Bedrock/OpenSearch/DynamoDB with the task's broad permissions, bypassing all application logic.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Denial-of-wallet via unmetered Bedrock invocations\", \"components\": [\"AWS WAF\", \"Application Load Balancer\", \"Bedrock Claude model\", \"Bedrock Titan Embedding\"], \"description\": \"The WAF Web ACL only includes AWSManagedRulesCommonRuleSet and AmazonIpReputationList with default action `allow`, with no rate-based rule or per-user quota. An authenticated (or self-registered, per threat #3) attacker can script rapid-fire queries to drive up Bedrock per-token invocation costs massively, a low-effort high-impact economic DoS against the account.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Cross-tenant DynamoDB chat history exposure\", \"components\": [\"Amazon DynamoDB (Chat History)\", \"ECS Task Role\", \"DynamoDB VPC Gateway Endpoint\"], \"description\": \"`chatHistoryTable.grantReadWriteData(ecsTaskRole)` gives the single shared task role full table-wide read/write access with no IAM condition scoping by `userId` partition key. If the web app is compromised (see SSRF/RCE threat) or contains an IDOR bug, an attacker can read or tamper with any other user's chat history, which may contain queried internal data and PII.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Knowledge-base tampering/deletion by compromised admin credentials\", \"components\": [\"S3 (knowledge base bucket)\", \"Cloud Admins identity\"], \"description\": \"The bucket has versioning but no Object Lock/MFA-delete, and Cloud Admins upload directly with standard IAM credentials. A phished or leaked admin credential lets an attacker silently replace, corrupt, or delete source documents, poisoning future embeddings or destroying the knowledge base with no immutable backup to recover from and no alerting configured.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Misconfigured OpenSearch Serverless network security policy\", \"components\": [\"OpenSearch Serverless Network Security Policy\", \"VPC\"], \"description\": \"The CfnNetworkSecurityPolicy sets `SourceVPCEs: [vpc.vpcId]`, but this field requires actual VPC Endpoint IDs, not a VPC ID \u2014 meaning the intended network restriction is syntactically/functionally invalid. Depending on how OpenSearch Serverless evaluates this malformed policy, the collection could end up either completely unreachable (service outage) or fail in a way that leaves access broader than intended.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"ECS tasks assigned public IPs alongside ALB/WAF front-door\", \"components\": [\"ECS Fargate service\", \"ECS Security Group\", \"ALB Security Group\"], \"description\": \"`assignPublicIp: true` gives each Fargate task a routable public IP even though the architecture intends all traffic to flow through the ALB+WAF. While the security group currently scopes ingress to the ALB's security group, any future rule change, SG attachment drift, or a wrong peer reference would expose the Next.js container directly to the internet, completely bypassing WAF managed rules and Cognito.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Insufficient WAF rule coverage for application-layer attacks\", \"components\": [\"AWS WAF (Managed firewall rules)\", \"Application Load Balancer\"], \"description\": \"Only two AWS managed rule groups (Common + IP Reputation) are attached, with no SQLi-specific, custom rate-based, or bot-control rules, and the default action is `allow`. This leaves the RAG chat endpoint under-protected against prompt-injection-style payloads delivered over HTTP, scraping of the knowledge base through repeated queries, and credential-stuffing against Cognito-fronted login pages.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Lack of centralized audit logging for Bedrock/admin actions\", \"components\": [\"Bedrock Guardrail\", \"Bedrock Claude model\", \"Cloud Admins\", \"S3 bucket\"], \"description\": \"No CloudTrail data-events, Bedrock model invocation logging, or S3 access logging is configured in the CDK. If sensitive internal data is leaked via the chatbot or an admin tampers with the knowledge base, there is no forensic trail to attribute the action to a specific identity or reconstruct the sequence of events.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Unvalidated/unsanitized ingestion in data-processing Lambda\", \"components\": [\"AWS Lambda (data processor)\", \"Amazon S3\"], \"description\": \"The lambda_function.py handler parses whatever object lands in S3 with no file-type validation, size limits, or malware/content scanning before sending it to Bedrock Titan for embedding. An attacker who can write to the bucket (via a misconfigured bucket policy, compromised admin session, or supply-chain upload tool) can embed arbitrary adversarial content or oversized payloads that degrade or corrupt the vector index.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Sensitive configuration exposed via plaintext container environment variables\", \"components\": [\"ECS Fargate task definition\", \"Cognito User Pool Client\", \"Bedrock model ARNs\"], \"description\": \"Cognito User Pool ID/Client ID, OpenSearch endpoint, and model ARNs are injected as plain environment variables rather than via AWS Secrets Manager/Parameter Store with encryption and access auditing. Anyone who can read the ECS task definition (via overly broad `ecs:Describe*` IAM permissions elsewhere in the account) or exec into the container gains reconnaissance data to target Cognito and Bedrock directly.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unvalidated OAuth callback/logout URL placeholders\", \"components\": [\"Cognito User Pool Client\", \"Application Load Balancer\"], \"description\": \"The CDK ships literal placeholder values (`https://your-app-domain/oauth2/idpresponse`) for callback/logout URLs. If deployed as-is or updated carelessly to an overly permissive wildcard, an attacker can register a lookalike redirect target to intercept the OAuth authorization code and hijack a victim's Cognito session.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 16546,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7918,
+    "output_tokens_details": {
+     "thinking_tokens": 3797
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 16546,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7918,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 16546,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 16546
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

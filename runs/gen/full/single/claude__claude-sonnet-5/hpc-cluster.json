@@ -1,0 +1,270 @@
+{
+ "system": "hpc-cluster",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Over-privileged shared IAM role across all HyperPod nodes",
+   "components": [
+    "hyperPodInstanceRole",
+    "EC2 HyperPod Node 1-3",
+    "S3 TrainingDataBucket",
+    "KMS dataKmsKey",
+    "EFS fileSystem"
+   ],
+   "description": "All HyperPod EC2 nodes assume the single `hyperPodInstanceRole`, which has read access to the entire S3 training bucket, KMS decrypt/encrypt, and EFS read/write. Compromising any one node (e.g. via a malicious training job or dependency) yields credentials that can read all training data, decrypt all protected objects, and tamper with shared checkpoints across the whole cluster.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IMDS credential theft via SSRF",
+   "components": [
+    "EC2 HyperPod Node 1-3",
+    "hyperPodInstanceRole"
+   ],
+   "description": "The CDK does not enforce IMDSv2 (`httpTokens: required`) on the HyperPod EC2 instances. If any ML framework, data loader, or dependency on a node is tricked into making an SSRF request (common in ML pipelines pulling URLs from datasets), an attacker can hit 169.254.169.254 and steal the instance role's temporary credentials.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "SSM Session Manager as remote-access pivot",
+   "components": [
+    "hyperPodInstanceRole",
+    "AmazonSSMManagedInstanceCore",
+    "EC2 HyperPod Nodes"
+   ],
+   "description": "All nodes have `AmazonSSMManagedInstanceCore` attached, enabling SSM Session Manager shell access. Any IAM principal in the account with `ssm:StartSession` permission (or stolen instance credentials from threat #2) can get an interactive root shell on any HyperPod node, bypassing the VPC/security-group boundary entirely.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unterminated TLS on internet-facing ALB",
+   "components": [
+    "ALB (HpcClusterALB)",
+    "lbSg",
+    "HttpsListener"
+   ],
+   "description": "The ALB's HTTPS listener has no ACM certificate configured (commented out) and returns a fixed 200 response, meaning there is no real TLS termination or authentication in front of the HyperPod cluster yet. The security group allows `0.0.0.0/0` on 443, so once a target group is wired up (per the commented code), any internet user could reach HyperPod Node 1 without any auth mechanism.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Model checkpoint tampering via shared EFS",
+   "components": [
+    "EFS fileSystem",
+    "efsSg",
+    "EC2 HyperPod Node 1-3"
+   ],
+   "description": "All nodes mount the same EFS filesystem with read/write access and no per-node path restrictions. A single compromised node can overwrite or backdoor the shared model checkpoints, which are then loaded by every other node via the 'Load Checkpoints' flow, silently poisoning the entire distributed training job.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Training data poisoning via S3 bucket",
+   "components": [
+    "S3 TrainingDataBucket",
+    "Data Scientists (Users)",
+    "HyperPod Node 1"
+   ],
+   "description": "Training data uploaded by Data Scientists into the S3 bucket is consumed directly by HyperPod Node 1 and distributed to Nodes 2/3 with no integrity validation (checksum/signature) shown in the pipeline. An attacker with write access to the bucket (compromised data-scientist credentials, or overly broad bucket policy) can inject poisoned samples that get propagated cluster-wide via the 'Data Distribution' edges.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing centralized audit logging",
+   "components": [
+    "VPC",
+    "S3 TrainingDataBucket",
+    "EFS fileSystem",
+    "hyperPodInstanceRole"
+   ],
+   "description": "The CDK stack does not provision VPC Flow Logs, S3 server access/CloudTrail data events, or EFS access logging. An attacker who exfiltrates data via the shared role or NAT Gateway, or tampers with checkpoints, leaves little to no forensic trail, enabling repudiation of malicious actions.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Latent open-SSH security group misconfiguration",
+   "components": [
+    "hyperPodSg"
+   ],
+   "description": "The code contains a commented-out rule `hyperPodSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22), ...)`. If re-enabled during a future change (common copy-paste/debug mistake), all HyperPod nodes would accept SSH from anywhere on the internet, directly exposing the training cluster.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unrestricted egress enabling data exfiltration",
+   "components": [
+    "hyperPodSg",
+    "NAT Gateway",
+    "EC2 HyperPod Nodes"
+   ],
+   "description": "`hyperPodSg` is created with `allowAllOutbound: true` and the only NAT Gateway routes all private-subnet traffic to the internet. A compromised node (via SSRF, supply-chain package, or malicious training script) can exfiltrate training data, model weights, or stolen credentials to an attacker-controlled endpoint with no egress filtering.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability single point of failure",
+   "components": [
+    "NAT Gateway",
+    "VPC PrivateSubnetMl"
+   ],
+   "description": "`natGateways: 1` means all private-subnet egress (S3/KMS/SSM API calls, OS updates) for every HyperPod node funnels through one NAT Gateway. An attacker (or even a traffic spike from training jobs) can saturate this single NAT, stalling checkpoint syncs and SSM/KMS calls across the whole cluster \u2014 a cheap, architecture-level DoS vector.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly permissive default KMS key policy",
+   "components": [
+    "KMS dataKmsKey",
+    "S3 TrainingDataBucket",
+    "EFS fileSystem"
+   ],
+   "description": "The KMS key is created without an explicit, scoped key policy, so CDK applies the default policy granting full key usage to the account root (and by extension any sufficiently privileged IAM principal in the account). This broadens the set of identities able to decrypt encrypted training data and checkpoints well beyond just `hyperPodInstanceRole`.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No WAF or rate limiting on public ALB",
+   "components": [
+    "ALB (HpcClusterALB)",
+    "lbSg"
+   ],
+   "description": "The internet-facing ALB has no AWS WAF WebACL or request throttling attached. An attacker can flood the public endpoint with HTTP requests (L7 DDoS) or attempt credential-stuffing/enumeration against whatever service eventually sits behind it, degrading availability for legitimate Data Scientists.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Bucket-wide read grant enables cross-tenant data disclosure",
+   "components": [
+    "S3 TrainingDataBucket",
+    "hyperPodInstanceRole"
+   ],
+   "description": "`trainingDataBucket.grantRead(hyperPodInstanceRole)` grants the role read access to the entire bucket rather than scoped prefixes. If the bucket is later shared across multiple teams/projects (a common pattern for a shared training-data bucket), any HyperPod node can read other teams' sensitive datasets, not just its own.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unenforced encryption-in-transit for EFS/NFS traffic",
+   "components": [
+    "EFS fileSystem",
+    "efsSg",
+    "EC2 HyperPod Nodes"
+   ],
+   "description": "While `encrypted: enableEncryption` protects data at rest, the mount configuration does not enforce TLS for the NFS client connections (no `--tls` mount option enforced via policy). A compromised instance or attacker with VPC-level network access (e.g. via a peered VPC or misconfigured route) could sniff unencrypted NFS traffic carrying model checkpoints.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unpinned AMI supply-chain risk",
+   "components": [
+    "EC2 HyperPod Node 1-3",
+    "machineImage"
+   ],
+   "description": "Instances use `ec2.MachineImage.latestAmazonLinux2023()`, which resolves to whatever the latest AMI is at deploy time via SSM parameter, with no digest/hash pinning. A compromised or maliciously republished AMI in the account/region (or an AWS-side AMI supply-chain issue) would be silently deployed to all HyperPod nodes on next redeploy.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Backup/restore abuse enabling ransomware-style destruction",
+   "components": [
+    "EFS fileSystem (AWS Backup)",
+    "S3 TrainingDataBucket"
+   ],
+   "description": "AWS Backup is enabled for EFS with no mention of a locked backup vault or restricted `backup:*`/`efs:*` delete permissions. An attacker with the shared instance role or broader IAM access could encrypt/corrupt checkpoints and then delete recovery points, preventing recovery of training state.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Predictable S3 bucket naming aids reconnaissance",
+   "components": [
+    "S3 TrainingDataBucket"
+   ],
+   "description": "The bucket name is deterministically derived as `${projectName}-training-data-${account}-${region}`. Combined with account ID disclosure elsewhere (e.g. CloudTrail logs, error messages), this makes the bucket easy to target for policy-misconfiguration scanning tools even though BlockPublicAccess currently mitigates direct exposure.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "HyperPod Node 1 as single cascading-compromise hotspot",
+   "components": [
+    "EC2 HyperPod Node 1",
+    "ALB",
+    "S3 TrainingDataBucket"
+   ],
+   "description": "Node 1 is the sole ingress point for both ALB traffic and S3 training-data ingestion, and the origin of the 'Data Distribution' and 'Model Sync' chains to Nodes 2 and 3. Compromising this one instance gives an attacker control of data/model propagation to the entire cluster, making it a disproportionately high-value target relative to the other nodes.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\n  \"threats\": [\n    {\n      \"name\": \"Over-privileged shared IAM role across all HyperPod nodes\",\n      \"components\": [\"hyperPodInstanceRole\", \"EC2 HyperPod Node 1-3\", \"S3 TrainingDataBucket\", \"KMS dataKmsKey\", \"EFS fileSystem\"],\n      \"description\": \"All HyperPod EC2 nodes assume the single `hyperPodInstanceRole`, which has read access to the entire S3 training bucket, KMS decrypt/encrypt, and EFS read/write. Compromising any one node (e.g. via a malicious training job or dependency) yields credentials that can read all training data, decrypt all protected objects, and tamper with shared checkpoints across the whole cluster.\",\n      \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]\n    },\n    {\n      \"name\": \"IMDS credential theft via SSRF\",\n      \"components\": [\"EC2 HyperPod Node 1-3\", \"hyperPodInstanceRole\"],\n      \"description\": \"The CDK does not enforce IMDSv2 (`httpTokens: required`) on the HyperPod EC2 instances. If any ML framework, data loader, or dependency on a node is tricked into making an SSRF request (common in ML pipelines pulling URLs from datasets), an attacker can hit 169.254.169.254 and steal the instance role's temporary credentials.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"SSM Session Manager as remote-access pivot\",\n      \"components\": [\"hyperPodInstanceRole\", \"AmazonSSMManagedInstanceCore\", \"EC2 HyperPod Nodes\"],\n      \"description\": \"All nodes have `AmazonSSMManagedInstanceCore` attached, enabling SSM Session Manager shell access. Any IAM principal in the account with `ssm:StartSession` permission (or stolen instance credentials from threat #2) can get an interactive root shell on any HyperPod node, bypassing the VPC/security-group boundary entirely.\",\n      \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]\n    },\n    {\n      \"name\": \"Unauthenticated/unterminated TLS on internet-facing ALB\",\n      \"components\": [\"ALB (HpcClusterALB)\", \"lbSg\", \"HttpsListener\"],\n      \"description\": \"The ALB's HTTPS listener has no ACM certificate configured (commented out) and returns a fixed 200 response, meaning there is no real TLS termination or authentication in front of the HyperPod cluster yet. The security group allows `0.0.0.0/0` on 443, so once a target group is wired up (per the commented code), any internet user could reach HyperPod Node 1 without any auth mechanism.\",\n      \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Model checkpoint tampering via shared EFS\",\n      \"components\": [\"EFS fileSystem\", \"efsSg\", \"EC2 HyperPod Node 1-3\"],\n      \"description\": \"All nodes mount the same EFS filesystem with read/write access and no per-node path restrictions. A single compromised node can overwrite or backdoor the shared model checkpoints, which are then loaded by every other node via the 'Load Checkpoints' flow, silently poisoning the entire distributed training job.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Training data poisoning via S3 bucket\",\n      \"components\": [\"S3 TrainingDataBucket\", \"Data Scientists (Users)\", \"HyperPod Node 1\"],\n      \"description\": \"Training data uploaded by Data Scientists into the S3 bucket is consumed directly by HyperPod Node 1 and distributed to Nodes 2/3 with no integrity validation (checksum/signature) shown in the pipeline. An attacker with write access to the bucket (compromised data-scientist credentials, or overly broad bucket policy) can inject poisoned samples that get propagated cluster-wide via the 'Data Distribution' edges.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Missing centralized audit logging\",\n      \"components\": [\"VPC\", \"S3 TrainingDataBucket\", \"EFS fileSystem\", \"hyperPodInstanceRole\"],\n      \"description\": \"The CDK stack does not provision VPC Flow Logs, S3 server access/CloudTrail data events, or EFS access logging. An attacker who exfiltrates data via the shared role or NAT Gateway, or tampers with checkpoints, leaves little to no forensic trail, enabling repudiation of malicious actions.\",\n      \"stride\": [\"Repudiation\"]\n    },\n    {\n      \"name\": \"Latent open-SSH security group misconfiguration\",\n      \"components\": [\"hyperPodSg\"],\n      \"description\": \"The code contains a commented-out rule `hyperPodSg.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(22), ...)`. If re-enabled during a future change (common copy-paste/debug mistake), all HyperPod nodes would accept SSH from anywhere on the internet, directly exposing the training cluster.\",\n      \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"Unrestricted egress enabling data exfiltration\",\n      \"components\": [\"hyperPodSg\", \"NAT Gateway\", \"EC2 HyperPod Nodes\"],\n      \"description\": \"`hyperPodSg` is created with `allowAllOutbound: true` and the only NAT Gateway routes all private-subnet traffic to the internet. A compromised node (via SSRF, supply-chain package, or malicious training script) can exfiltrate training data, model weights, or stolen credentials to an attacker-controlled endpoint with no egress filtering.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Single NAT Gateway as availability single point of failure\",\n      \"components\": [\"NAT Gateway\", \"VPC PrivateSubnetMl\"],\n      \"description\": \"`natGateways: 1` means all private-subnet egress (S3/KMS/SSM API calls, OS updates) for every HyperPod node funnels through one NAT Gateway. An attacker (or even a traffic spike from training jobs) can saturate this single NAT, stalling checkpoint syncs and SSM/KMS calls across the whole cluster \u2014 a cheap, architecture-level DoS vector.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Overly permissive default KMS key policy\",\n      \"components\": [\"KMS dataKmsKey\", \"S3 TrainingDataBucket\", \"EFS fileSystem\"],\n      \"description\": \"The KMS key is created without an explicit, scoped key policy, so CDK applies the default policy granting full key usage to the account root (and by extension any sufficiently privileged IAM principal in the account). This broadens the set of identities able to decrypt encrypted training data and checkpoints well beyond just `hyperPodInstanceRole`.\",\n      \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]\n    },\n    {\n      \"name\": \"No WAF or rate limiting on public ALB\",\n      \"components\": [\"ALB (HpcClusterALB)\", \"lbSg\"],\n      \"description\": \"The internet-facing ALB has no AWS WAF WebACL or request throttling attached. An attacker can flood the public endpoint with HTTP requests (L7 DDoS) or attempt credential-stuffing/enumeration against whatever service eventually sits behind it, degrading availability for legitimate Data Scientists.\",\n      \"stride\": [\"Denial of Service\"]\n    },\n    {\n      \"name\": \"Bucket-wide read grant enables cross-tenant data disclosure\",\n      \"components\": [\"S3 TrainingDataBucket\", \"hyperPodInstanceRole\"],\n      \"description\": \"`trainingDataBucket.grantRead(hyperPodInstanceRole)` grants the role read access to the entire bucket rather than scoped prefixes. If the bucket is later shared across multiple teams/projects (a common pattern for a shared training-data bucket), any HyperPod node can read other teams' sensitive datasets, not just its own.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Unenforced encryption-in-transit for EFS/NFS traffic\",\n      \"components\": [\"EFS fileSystem\", \"efsSg\", \"EC2 HyperPod Nodes\"],\n      \"description\": \"While `encrypted: enableEncryption` protects data at rest, the mount configuration does not enforce TLS for the NFS client connections (no `--tls` mount option enforced via policy). A compromised instance or attacker with VPC-level network access (e.g. via a peered VPC or misconfigured route) could sniff unencrypted NFS traffic carrying model checkpoints.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"Unpinned AMI supply-chain risk\",\n      \"components\": [\"EC2 HyperPod Node 1-3\", \"machineImage\"],\n      \"description\": \"Instances use `ec2.MachineImage.latestAmazonLinux2023()`, which resolves to whatever the latest AMI is at deploy time via SSM parameter, with no digest/hash pinning. A compromised or maliciously republished AMI in the account/region (or an AWS-side AMI supply-chain issue) would be silently deployed to all HyperPod nodes on next redeploy.\",\n      \"stride\": [\"Tampering\"]\n    },\n    {\n      \"name\": \"Backup/restore abuse enabling ransomware-style destruction\",\n      \"components\": [\"EFS fileSystem (AWS Backup)\", \"S3 TrainingDataBucket\"],\n      \"description\": \"AWS Backup is enabled for EFS with no mention of a locked backup vault or restricted `backup:*`/`efs:*` delete permissions. An attacker with the shared instance role or broader IAM access could encrypt/corrupt checkpoints and then delete recovery points, preventing recovery of training state.\",\n      \"stride\": [\"Tampering\", \"Denial of Service\"]\n    },\n    {\n      \"name\": \"Predictable S3 bucket naming aids reconnaissance\",\n      \"components\": [\"S3 TrainingDataBucket\"],\n      \"description\": \"The bucket name is deterministically derived as `${projectName}-training-data-${account}-${region}`. Combined with account ID disclosure elsewhere (e.g. CloudTrail logs, error messages), this makes the bucket easy to target for policy-misconfiguration scanning tools even though BlockPublicAccess currently mitigates direct exposure.\",\n      \"stride\": [\"Information Disclosure\"]\n    },\n    {\n      \"name\": \"HyperPod Node 1 as single cascading-compromise hotspot\",\n      \"components\": [\"EC2 HyperPod Node 1\", \"ALB\", \"S3 TrainingDataBucket\"],\n      \"description\": \"Node 1 is the sole ingress point for both ALB traffic and S3 training-data ingestion, and the origin of the 'Data Distribution' and 'Model Sync' chains to Nodes 2 and 3. Compromising this one instance gives an attacker control of data/model propagation to the entire cluster, making it a disproportionately high-value target relative to the other nodes.\",\n      \"stride\": [\"Tampering\", \"Elevation of Privilege\"]\n    }\n  ]\n}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 7757,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8083,
+    "output_tokens_details": {
+     "thinking_tokens": 4144
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 7757,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8083,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 7757,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 7757
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

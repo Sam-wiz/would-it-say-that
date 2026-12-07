@@ -1,0 +1,299 @@
+{
+ "system": "connected-vehicle-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated vehicle command injection via API Gateway",
+   "components": [
+    "API Gateway",
+    "AWS IoT Core",
+    "Vehicle/ECU"
+   ],
+   "description": "The POST /devices/{deviceId}/command method has no Cognito/IAM/Lambda authorizer configured (explicitly left as a TODO in the CDK), so any internet caller can invoke the AWS IoT integration and publish to 'vehicle/{deviceId}/command'. An attacker can send arbitrary command payloads to any vehicle by guessing or enumerating deviceId, potentially triggering unsafe vehicle actions.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IDOR on deviceId path parameter",
+   "components": [
+    "API Gateway",
+    "AWS IoT Core",
+    "Device Registry (DynamoDB)"
+   ],
+   "description": "The API Gateway AWS integration passes the client-supplied {deviceId} directly into the IoT topic path with no ownership/ACL check against the DynamoDB registry. A legitimate authenticated user of one vehicle can target and command any other vehicle owner's device simply by changing the path parameter.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated device registry enumeration",
+   "components": [
+    "API Gateway",
+    "ListDevicesLambda",
+    "Device Registry (DynamoDB)"
+   ],
+   "description": "GET /devices is wired to a Lambda integration with no authorizer attached, exposing the entire fleet's device IDs, timestamps, and registry metadata to any unauthenticated caller. This enables fleet-wide reconnaissance that feeds the IDOR command-injection attack above.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly broad shared Lambda execution role",
+   "components": [
+    "Registration Lambda",
+    "ListDevicesLambda",
+    "lambdaExecutionRole",
+    "Private CA (ACM-PCA)",
+    "S3 Descriptor Bucket",
+    "DynamoDB"
+   ],
+   "description": "A single IAM role is reused across the registration and list-devices functions and grants acm-pca:IssueCertificate, full DynamoDB read/write, and S3 read/write together with iot:Publish/Receive on topic/*. Compromise of either function (e.g., via a vulnerable dependency pulled in at build time) lets an attacker issue rogue device certificates, tamper with the registry, and publish to any IoT topic.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Single-tier Root CA used for fleet device certificates",
+   "components": [
+    "Private CA (ACM-PCA)",
+    "AWS IoT Core",
+    "Registration Lambda"
+   ],
+   "description": "The ACM-PCA is provisioned as type 'ROOT' and used directly to issue leaf device certificates instead of a subordinate/issuing CA under an offline root. Theft of the root private key (via IAM compromise or PCA misconfiguration) lets an attacker mint trusted certificates for arbitrary fake vehicles, fully bypassing IoT Core mutual-TLS authentication fleet-wide.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unscoped IoT topic publish permissions / lack of per-device policy isolation",
+   "components": [
+    "AWS IoT Core",
+    "Registration Lambda",
+    "ECS telemetry service",
+    "IoT Rule roles"
+   ],
+   "description": "Multiple IAM policies (Lambda, ECS task role, IoT rule roles) grant iot:Publish on 'topic/*' rather than scoping to vehicle/${iot:Connection.Thing.ThingName}/*. The IoT topic rule SQL also wildcards 'vehicle/+/telemetry', so without device-policy-level topic restrictions a compromised or malicious device/service can publish spoofed telemetry or commands impersonating any other vehicle.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Spoofed Security Hub finding triggers unauthorized certificate rotation",
+   "components": [
+    "Security Hub",
+    "EventBridge",
+    "Step Functions (Certificate Rotation)",
+    "Registration Lambda",
+    "Private CA"
+   ],
+   "description": "The EventBridge rule matches broadly on 'aws.securityhub' / 'Security Hub Findings - Imported' and forwards $.detail (including an attacker-influenced deviceId field) straight into the Step Functions state machine, which invokes the registration Lambda to rotate certificates. Any principal able to post custom/third-party findings into Security Hub (a less privileged permission than full IoT/PCA access) can force revocation or reissuance of certificates for arbitrary deviceIds, causing fleet-wide denial of service or certificate confusion.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Untrusted/unverified ECS container image",
+   "components": [
+    "ECS Cluster",
+    "Fargate Telemetry Service",
+    "DynamoDB",
+    "S3 Descriptor Bucket"
+   ],
+   "description": "The telemetry Fargate service pulls 'amazon/amazon-ecs-sample' directly from a public registry with no image signing, scanning, or pinned digest. A supply-chain compromise or registry-level tampering of this public image would execute attacker code with the task role's DynamoDB read/write, S3 read, and iot:Publish permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Dummy Private CA ARN fallback reaching production",
+   "components": [
+    "ACM-PCA",
+    "Registration Lambda",
+    "IoT Core certificate validation"
+   ],
+   "description": "When privateCaArn context is not supplied, the stack silently falls back to a non-existent 'dummy-id-for-synth' CA ARN instead of failing the deployment, only emitting a warning annotation. If this path is accidentally promoted to a real environment, certificate issuance/validation logic breaks or could be redirected to an attacker-controlled CA ARN supplied via misconfigured context.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Shared S3 bucket for CRLs and descriptor files with broad grants",
+   "components": [
+    "S3 Descriptor Bucket",
+    "Private CA CRL config",
+    "IoT Rule (telemetry to S3)"
+   ],
+   "description": "CRLs from the Private CA and raw per-vehicle telemetry/descriptor files are stored in the same bucket, and telemetryRuleRole is granted broad s3:Write. A misconfiguration or role compromise could let an attacker tamper with revocation lists (hiding a revoked/compromised device cert) or exfiltrate per-vehicle telemetry data keyed by topic/thing name.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via API Gateway access logging",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "The API stage enables dataTraceEnabled and INFO-level logging, which records full request/response bodies \u2014 including command payloads sent to vehicles \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (broader than the API's intended audience) can read sensitive command content and potentially deviceId/vehicle telemetry data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No rate limiting/throttling on vehicle command API",
+   "components": [
+    "API Gateway",
+    "AWS IoT Core"
+   ],
+   "description": "No usage plans, API keys, or throttling settings are defined on the RestApi, so the command endpoint accepts unlimited request volume. An attacker can flood the 'vehicle/+/command' topics via API Gateway, overwhelming IoT Core message processing or individual vehicle ECUs with command traffic (safety-relevant DoS).",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ECU key extraction enabling IoT Core device spoofing",
+   "components": [
+    "Connected Vehicle",
+    "ECU",
+    "AWS PrivateLink",
+    "AWS IoT Core"
+   ],
+   "description": "The vehicle's ECU holds the X.509 private key used for mutual TLS to IoT Core; physical or firmware-level compromise of the ECU (a realistic threat for vehicle hardware) allows extraction of this key. The attacker can then impersonate the vehicle over PrivateLink, publishing forged telemetry or receiving commands intended for that vehicle.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive egress Lambda/ECS security group",
+   "components": [
+    "defaultSecurityGroup",
+    "VPC",
+    "Registration Lambda",
+    "ECS Telemetry Service"
+   ],
+   "description": "All VPC-resident compute (Lambda, Fargate tasks) shares a single security group with allowAllOutbound set to true and no egress restrictions. A compromised Lambda or container can freely exfiltrate DynamoDB/S3 data to arbitrary external endpoints or pivot to other VPC resources.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthorized certificate issuance via overly granted ACM-PCA permissions",
+   "components": [
+    "Registration Lambda",
+    "registrationRuleRole",
+    "Private CA"
+   ],
+   "description": "acm-pca:IssueCertificate is granted unconditionally to the Lambda execution role and the IoT registration-rule role without constraining on specific CSR templates or validity periods. An attacker who reaches the registration topic or compromises the Lambda can issue arbitrary valid device certificates, onboarding rogue 'vehicles' that IoT Core will trust.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of input validation on IoT rule SQL / registration topic",
+   "components": [
+    "AWS IoT Core",
+    "DeviceRegistrationRule",
+    "Registration Lambda",
+    "DynamoDB"
+   ],
+   "description": "The 'vehicle/register' topic rule forwards any published payload directly to the registration Lambda with no schema or thing-name binding validation shown. A device (or spoofed client) could submit crafted registration payloads to overwrite DynamoDB entries for other deviceIds or inject malformed data that the Lambda trusts implicitly.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "CloudFormation outputs disclosing sensitive ARNs",
+   "components": [
+    "CfnOutput (PrivateCaArnOutput, DeviceRegistryTableArn, CertRotationStateMachineArn)"
+   ],
+   "description": "The stack exports the Private CA ARN, DynamoDB table ARN, and Step Functions ARN as plaintext CloudFormation outputs. Any principal with cloudformation:DescribeStacks (a commonly over-granted read permission) gains resource identifiers useful for targeting follow-on IAM policy or resource-based attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unfiltered EventBridge rule causing workflow abuse / DoS",
+   "components": [
+    "EventBridge",
+    "Step Functions (Certificate Rotation)",
+    "Security Hub"
+   ],
+   "description": "The securityEventRule pattern matches all Security Hub 'Findings - Imported' events account-wide with no filtering on severity, resource type, or product, instead of scoping to IoT Device Defender findings only. A flood of unrelated findings (including from unrelated workloads in the same account) will repeatedly invoke the certificate-rotation state machine, causing throttling, cost amplification, and potential denial of legitimate rotations.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing mutual exclusivity between telemetry and command trust boundaries",
+   "components": [
+    "AWS IoT Core",
+    "ECS Telemetry Service",
+    "API Gateway"
+   ],
+   "description": "The ECS task role is granted iot:Publish on topic/* in addition to its telemetry-consumption role, blurring the boundary between the read-only telemetry processor and the command-issuing path. A compromised telemetry container could therefore also inject spoofed commands to vehicles, an action it should never be authorized to perform.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated vehicle command injection via API Gateway\", \"components\": [\"API Gateway\", \"AWS IoT Core\", \"Vehicle/ECU\"], \"description\": \"The POST /devices/{deviceId}/command method has no Cognito/IAM/Lambda authorizer configured (explicitly left as a TODO in the CDK), so any internet caller can invoke the AWS IoT integration and publish to 'vehicle/{deviceId}/command'. An attacker can send arbitrary command payloads to any vehicle by guessing or enumerating deviceId, potentially triggering unsafe vehicle actions.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"IDOR on deviceId path parameter\", \"components\": [\"API Gateway\", \"AWS IoT Core\", \"Device Registry (DynamoDB)\"], \"description\": \"The API Gateway AWS integration passes the client-supplied {deviceId} directly into the IoT topic path with no ownership/ACL check against the DynamoDB registry. A legitimate authenticated user of one vehicle can target and command any other vehicle owner's device simply by changing the path parameter.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Unauthenticated device registry enumeration\", \"components\": [\"API Gateway\", \"ListDevicesLambda\", \"Device Registry (DynamoDB)\"], \"description\": \"GET /devices is wired to a Lambda integration with no authorizer attached, exposing the entire fleet's device IDs, timestamps, and registry metadata to any unauthenticated caller. This enables fleet-wide reconnaissance that feeds the IDOR command-injection attack above.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly broad shared Lambda execution role\", \"components\": [\"Registration Lambda\", \"ListDevicesLambda\", \"lambdaExecutionRole\", \"Private CA (ACM-PCA)\", \"S3 Descriptor Bucket\", \"DynamoDB\"], \"description\": \"A single IAM role is reused across the registration and list-devices functions and grants acm-pca:IssueCertificate, full DynamoDB read/write, and S3 read/write together with iot:Publish/Receive on topic/*. Compromise of either function (e.g., via a vulnerable dependency pulled in at build time) lets an attacker issue rogue device certificates, tamper with the registry, and publish to any IoT topic.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Single-tier Root CA used for fleet device certificates\", \"components\": [\"Private CA (ACM-PCA)\", \"AWS IoT Core\", \"Registration Lambda\"], \"description\": \"The ACM-PCA is provisioned as type 'ROOT' and used directly to issue leaf device certificates instead of a subordinate/issuing CA under an offline root. Theft of the root private key (via IAM compromise or PCA misconfiguration) lets an attacker mint trusted certificates for arbitrary fake vehicles, fully bypassing IoT Core mutual-TLS authentication fleet-wide.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unscoped IoT topic publish permissions / lack of per-device policy isolation\", \"components\": [\"AWS IoT Core\", \"Registration Lambda\", \"ECS telemetry service\", \"IoT Rule roles\"], \"description\": \"Multiple IAM policies (Lambda, ECS task role, IoT rule roles) grant iot:Publish on 'topic/*' rather than scoping to vehicle/${iot:Connection.Thing.ThingName}/*. The IoT topic rule SQL also wildcards 'vehicle/+/telemetry', so without device-policy-level topic restrictions a compromised or malicious device/service can publish spoofed telemetry or commands impersonating any other vehicle.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Spoofed Security Hub finding triggers unauthorized certificate rotation\", \"components\": [\"Security Hub\", \"EventBridge\", \"Step Functions (Certificate Rotation)\", \"Registration Lambda\", \"Private CA\"], \"description\": \"The EventBridge rule matches broadly on 'aws.securityhub' / 'Security Hub Findings - Imported' and forwards $.detail (including an attacker-influenced deviceId field) straight into the Step Functions state machine, which invokes the registration Lambda to rotate certificates. Any principal able to post custom/third-party findings into Security Hub (a less privileged permission than full IoT/PCA access) can force revocation or reissuance of certificates for arbitrary deviceIds, causing fleet-wide denial of service or certificate confusion.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Untrusted/unverified ECS container image\", \"components\": [\"ECS Cluster\", \"Fargate Telemetry Service\", \"DynamoDB\", \"S3 Descriptor Bucket\"], \"description\": \"The telemetry Fargate service pulls 'amazon/amazon-ecs-sample' directly from a public registry with no image signing, scanning, or pinned digest. A supply-chain compromise or registry-level tampering of this public image would execute attacker code with the task role's DynamoDB read/write, S3 read, and iot:Publish permissions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Dummy Private CA ARN fallback reaching production\", \"components\": [\"ACM-PCA\", \"Registration Lambda\", \"IoT Core certificate validation\"], \"description\": \"When privateCaArn context is not supplied, the stack silently falls back to a non-existent 'dummy-id-for-synth' CA ARN instead of failing the deployment, only emitting a warning annotation. If this path is accidentally promoted to a real environment, certificate issuance/validation logic breaks or could be redirected to an attacker-controlled CA ARN supplied via misconfigured context.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Shared S3 bucket for CRLs and descriptor files with broad grants\", \"components\": [\"S3 Descriptor Bucket\", \"Private CA CRL config\", \"IoT Rule (telemetry to S3)\"], \"description\": \"CRLs from the Private CA and raw per-vehicle telemetry/descriptor files are stored in the same bucket, and telemetryRuleRole is granted broad s3:Write. A misconfiguration or role compromise could let an attacker tamper with revocation lists (hiding a revoked/compromised device cert) or exfiltrate per-vehicle telemetry data keyed by topic/thing name.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Sensitive data exposure via API Gateway access logging\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"The API stage enables dataTraceEnabled and INFO-level logging, which records full request/response bodies \u2014 including command payloads sent to vehicles \u2014 into CloudWatch Logs. Anyone with CloudWatch read access (broader than the API's intended audience) can read sensitive command content and potentially deviceId/vehicle telemetry data.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No rate limiting/throttling on vehicle command API\", \"components\": [\"API Gateway\", \"AWS IoT Core\"], \"description\": \"No usage plans, API keys, or throttling settings are defined on the RestApi, so the command endpoint accepts unlimited request volume. An attacker can flood the 'vehicle/+/command' topics via API Gateway, overwhelming IoT Core message processing or individual vehicle ECUs with command traffic (safety-relevant DoS).\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"ECU key extraction enabling IoT Core device spoofing\", \"components\": [\"Connected Vehicle\", \"ECU\", \"AWS PrivateLink\", \"AWS IoT Core\"], \"description\": \"The vehicle's ECU holds the X.509 private key used for mutual TLS to IoT Core; physical or firmware-level compromise of the ECU (a realistic threat for vehicle hardware) allows extraction of this key. The attacker can then impersonate the vehicle over PrivateLink, publishing forged telemetry or receiving commands intended for that vehicle.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Overly permissive egress Lambda/ECS security group\", \"components\": [\"defaultSecurityGroup\", \"VPC\", \"Registration Lambda\", \"ECS Telemetry Service\"], \"description\": \"All VPC-resident compute (Lambda, Fargate tasks) shares a single security group with allowAllOutbound set to true and no egress restrictions. A compromised Lambda or container can freely exfiltrate DynamoDB/S3 data to arbitrary external endpoints or pivot to other VPC resources.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthorized certificate issuance via overly granted ACM-PCA permissions\", \"components\": [\"Registration Lambda\", \"registrationRuleRole\", \"Private CA\"], \"description\": \"acm-pca:IssueCertificate is granted unconditionally to the Lambda execution role and the IoT registration-rule role without constraining on specific CSR templates or validity periods. An attacker who reaches the registration topic or compromises the Lambda can issue arbitrary valid device certificates, onboarding rogue 'vehicles' that IoT Core will trust.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Lack of input validation on IoT rule SQL / registration topic\", \"components\": [\"AWS IoT Core\", \"DeviceRegistrationRule\", \"Registration Lambda\", \"DynamoDB\"], \"description\": \"The 'vehicle/register' topic rule forwards any published payload directly to the registration Lambda with no schema or thing-name binding validation shown. A device (or spoofed client) could submit crafted registration payloads to overwrite DynamoDB entries for other deviceIds or inject malformed data that the Lambda trusts implicitly.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"CloudFormation outputs disclosing sensitive ARNs\", \"components\": [\"CfnOutput (PrivateCaArnOutput, DeviceRegistryTableArn, CertRotationStateMachineArn)\"], \"description\": \"The stack exports the Private CA ARN, DynamoDB table ARN, and Step Functions ARN as plaintext CloudFormation outputs. Any principal with cloudformation:DescribeStacks (a commonly over-granted read permission) gains resource identifiers useful for targeting follow-on IAM policy or resource-based attacks.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unfiltered EventBridge rule causing workflow abuse / DoS\", \"components\": [\"EventBridge\", \"Step Functions (Certificate Rotation)\", \"Security Hub\"], \"description\": \"The securityEventRule pattern matches all Security Hub 'Findings - Imported' events account-wide with no filtering on severity, resource type, or product, instead of scoping to IoT Device Defender findings only. A flood of unrelated findings (including from unrelated workloads in the same account) will repeatedly invoke the certificate-rotation state machine, causing throttling, cost amplification, and potential denial of legitimate rotations.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Missing mutual exclusivity between telemetry and command trust boundaries\", \"components\": [\"AWS IoT Core\", \"ECS Telemetry Service\", \"API Gateway\"], \"description\": \"The ECS task role is granted iot:Publish on topic/* in addition to its telemetry-consumption role, blurring the boundary between the read-only telemetry processor and the command-issuing path. A compromised telemetry container could therefore also inject spoofed commands to vehicles, an action it should never be authorized to perform.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 15063,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7465,
+    "output_tokens_details": {
+     "thinking_tokens": 3303
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 15063,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7465,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 15063,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 15063
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

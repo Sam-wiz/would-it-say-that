@@ -1,0 +1,266 @@
+{
+ "system": "serverless-etl-pipeline",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Untrusted/unauthenticated data ingestion via S3 'uploads/' prefix",
+   "components": [
+    "Mobile Device",
+    "Tablet/Laptop",
+    "S3 Source Data bucket",
+    "Lambda ProcessingFunction",
+    "Glue ETL Job"
+   ],
+   "description": "The diagram shows mobile/tablet clients uploading directly to the source S3 bucket, but the CDK contains no presigned-URL scoping, WAF, or client authentication for the upload path. An attacker who can write to the 'uploads/' prefix (e.g., leaked/overly-broad credentials or a public upload endpoint) can inject malicious payloads that are automatically crawled, ETL-processed, and distributed to the processed bucket and downstream consumers.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Glue ETL script tampering in shared source bucket",
+   "components": [
+    "S3 Source Data bucket",
+    "Glue ETL Job (EtlJob)",
+    "GlueServiceRole",
+    "BucketDeployment"
+   ],
+   "description": "etl_script.py is stored at s3://<sourceDataBucket>/glue-scripts/etl_script.py in the same bucket that receives untrusted uploads and that glueRole has full read/write on. If an attacker obtains write access to that prefix (compromised CI/CD, overly permissive bucket policy, or IAM misconfiguration), they can replace the script and achieve code execution under glueRole, which has read/write to both the source and processed buckets.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly broad Step Functions task-token IAM permissions on Lambda role",
+   "components": [
+    "ProcessingLambdaRole",
+    "Lambda ProcessingFunction",
+    "Step Functions WorkflowOrchestration"
+   ],
+   "description": "lambdaRole is granted states:SendTaskSuccess/Failure/Heartbeat on resources: ['*'], not scoped to the pipeline's state machine. If the Lambda is compromised (e.g., via a malicious npm dependency or injected event payload), an attacker could send fake success/failure signals to any state machine execution in the account, disrupting unrelated workflows.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overprivileged GlueServiceRole enabling cross-bucket data exfiltration",
+   "components": [
+    "GlueServiceRole",
+    "Glue ETL Job",
+    "Glue Crawler",
+    "S3 Source Data bucket",
+    "S3 Processed Data bucket"
+   ],
+   "description": "glueRole is granted grantReadWrite on both the source and processed buckets rather than job-specific least-privilege access. A compromised or maliciously modified Glue job/script can read all source data and processed output and exfiltrate it to an external location, or corrupt/delete processed data used by downstream consumers.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unrestricted SNS topic allowing spoofed/forged alerts",
+   "components": [
+    "SNS NotificationTopic",
+    "EventBridge rules",
+    "CloudWatch Alarms"
+   ],
+   "description": "The SNS topic has no explicit resource policy restricting Publish to only the specific EventBridge rules and CloudWatch alarms created. Any principal in the account (or a misconfigured cross-account grant) with sns:Publish on the topic ARN could send fabricated 'job failed'/'alarm' emails to the operations team ([email redacted]-style notification address), causing alert fatigue, masking real incidents, or social-engineering responders.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via verbose Step Functions / CloudWatch logging",
+   "components": [
+    "Step Functions SfExecutionLogs",
+    "CloudWatch Logs",
+    "Step Functions WorkflowOrchestration"
+   ],
+   "description": "The state machine is configured with LogLevel.ALL and includeExecutionData: true, meaning full input/output payloads (S3 bucket/key names, Glue job arguments, Lambda responses) are written to CloudWatch Logs. Any principal with logs:GetLogEvents on that log group (broader than the pipeline's intended operators) can read sensitive pipeline data and infer bucket layout/content.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CI/CD / BucketDeployment supply-chain compromise",
+   "components": [
+    "BucketDeployment (DeployGlueScript)",
+    "S3 Source Data bucket",
+    "Glue ETL Job"
+   ],
+   "description": "The Glue script is deployed from a local './glue-scripts' asset via CDK's BucketDeployment custom resource, which runs with elevated S3 permissions during deployment. If the build pipeline or developer workstation is compromised, an attacker can inject malicious code into etl_script.py before deployment, gaining persistent code execution under glueRole on every pipeline run.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unsanitized S3 object key passed through Lambda into Step Functions and Glue job paths",
+   "components": [
+    "Lambda ProcessingFunction (index.js)",
+    "Step Functions WorkflowOrchestration",
+    "Glue ETL Job"
+   ],
+   "description": "The Lambda only URL-decodes the S3 key and checks a prefix string before forwarding it into the Step Functions input; the key is never validated against path-traversal sequences or special characters. A crafted object key could, if later concatenated into S3 paths or Glue job arguments/logging, cause unexpected path resolution, log injection, or confusing downstream processing.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Resource exhaustion via oversized/malicious uploaded files",
+   "components": [
+    "S3 Source Data bucket",
+    "Glue Crawler",
+    "Glue ETL Job",
+    "Lambda ProcessingFunction"
+   ],
+   "description": "There is no file-size limit, content-type validation, or malware/zip-bomb scanning before the crawler and ETL job (G.1X workers, 60-minute timeout) process uploaded objects. An attacker uploading an extremely large or malformed file can cause Glue job failures/timeouts, excessive worker cost, or repeated retries, degrading pipeline availability.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing enforcement of encryption-in-transit (no explicit TLS-only bucket policy)",
+   "components": [
+    "S3 Source Data bucket",
+    "S3 Processed Data bucket"
+   ],
+   "description": "Neither bucket has an explicit policy statement denying requests with aws:SecureTransport=false. While the AWS SDK defaults to HTTPS, any misconfigured client or script using plain HTTP would be able to interact with the bucket, exposing data in transit to network-level interception.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of CloudTrail data-event logging for S3 object access",
+   "components": [
+    "S3 Source Data bucket",
+    "S3 Processed Data bucket"
+   ],
+   "description": "Only server access logs are configured (bucket-to-bucket logging), with no CloudTrail data events for GetObject/PutObject/DeleteObject. Without this, it is difficult to attribute who uploaded, modified, or deleted a specific object, undermining incident response and allowing an insider or compromised credential to act without accountability.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Non-production auto-delete and short-lived object lifecycle enabling data loss",
+   "components": [
+    "S3 Source Data bucket",
+    "S3 Processed Data bucket",
+    "RemovalPolicy/autoDeleteObjects"
+   ],
+   "description": "When enableProdBackups is false, both buckets are configured with RemovalPolicy.DESTROY and autoDeleteObjects, and lifecycle rules expire objects tied to logRetentionDays. A misconfigured deployment (or an attacker triggering a stack deletion/update) could permanently destroy uploaded or processed data, including evidence needed for forensic investigation.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Monitoring blind spot: only failure/timeout states trigger alerts",
+   "components": [
+    "EventBridge GlueJobStateChangeRule",
+    "EventBridge StepFunctionStatusRule",
+    "CloudWatch",
+    "SNS"
+   ],
+   "description": "EventBridge rules only match FAILED/STOPPED/TIMEOUT (Glue) and FAILED/TIMED_OUT/ABORTED (Step Functions), with no rule covering unexpected SUCCEEDED runs outside schedule or anomalous job durations. An attacker who successfully triggers rogue Glue job runs or State Machine executions (e.g., via compromised credentials) would complete 'successfully' and generate no alert, evading detection.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No integrity verification on processed data consumed downstream",
+   "components": [
+    "S3 Processed Data bucket",
+    "Glue ETL Job",
+    "Lambda ProcessingFunction"
+   ],
+   "description": "Both the Glue job and the processing Lambda can write to the processed bucket, and there is no S3 Object Lock, checksum validation, or signing of outputs. Any compromised component with write access (glueRole or lambdaRole) could silently tamper with processed_data/ outputs that downstream systems trust without verification.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Use of AWS-managed (SSE-S3) keys instead of customer-managed KMS keys",
+   "components": [
+    "S3 Source Data bucket",
+    "S3 Processed Data bucket"
+   ],
+   "description": "Both buckets use S3_MANAGED encryption rather than customer-managed KMS keys, which removes the ability to enforce fine-grained key policies, cross-account restrictions, or CloudTrail-based key-usage auditing. This weakens defense-in-depth if bucket policies are ever misconfigured, since there is no secondary key-level access control gate.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Outdated/vulnerable Lambda runtime dependencies (AWS SDK v2)",
+   "components": [
+    "Lambda ProcessingFunction (index.js)"
+   ],
+   "description": "The function bundles the legacy 'aws-sdk' v2 (already deprecated/maintenance mode as of 2025) with no lockfile or dependency pinning shown. A known vulnerability in this SDK or an unpinned transitive dependency could be exploited to execute arbitrary code within the Lambda's execution context, leveraging its IAM role for lateral movement (e.g., the broad states:* permissions).",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of idempotency/deduplication on Step Functions execution from S3 events",
+   "components": [
+    "Lambda ProcessingFunction",
+    "Step Functions WorkflowOrchestration",
+    "S3 Source Data bucket"
+   ],
+   "description": "Each S3 ObjectCreated event starts a new Step Functions execution with no deduplication key or idempotency token; S3 can deliver duplicate event notifications, and an attacker replaying/crafting repeated PutObject calls could spawn many concurrent executions and Glue job runs, driving up cost and resource contention.",
+   "stride": [
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Untrusted/unauthenticated data ingestion via S3 'uploads/' prefix\", \"components\": [\"Mobile Device\", \"Tablet/Laptop\", \"S3 Source Data bucket\", \"Lambda ProcessingFunction\", \"Glue ETL Job\"], \"description\": \"The diagram shows mobile/tablet clients uploading directly to the source S3 bucket, but the CDK contains no presigned-URL scoping, WAF, or client authentication for the upload path. An attacker who can write to the 'uploads/' prefix (e.g., leaked/overly-broad credentials or a public upload endpoint) can inject malicious payloads that are automatically crawled, ETL-processed, and distributed to the processed bucket and downstream consumers.\", \"stride\": [\"Spoofing\", \"Tampering\"]},\n{\"name\": \"Glue ETL script tampering in shared source bucket\", \"components\": [\"S3 Source Data bucket\", \"Glue ETL Job (EtlJob)\", \"GlueServiceRole\", \"BucketDeployment\"], \"description\": \"etl_script.py is stored at s3://<sourceDataBucket>/glue-scripts/etl_script.py in the same bucket that receives untrusted uploads and that glueRole has full read/write on. If an attacker obtains write access to that prefix (compromised CI/CD, overly permissive bucket policy, or IAM misconfiguration), they can replace the script and achieve code execution under glueRole, which has read/write to both the source and processed buckets.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Overly broad Step Functions task-token IAM permissions on Lambda role\", \"components\": [\"ProcessingLambdaRole\", \"Lambda ProcessingFunction\", \"Step Functions WorkflowOrchestration\"], \"description\": \"lambdaRole is granted states:SendTaskSuccess/Failure/Heartbeat on resources: ['*'], not scoped to the pipeline's state machine. If the Lambda is compromised (e.g., via a malicious npm dependency or injected event payload), an attacker could send fake success/failure signals to any state machine execution in the account, disrupting unrelated workflows.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\", \"Tampering\"]},\n{\"name\": \"Overprivileged GlueServiceRole enabling cross-bucket data exfiltration\", \"components\": [\"GlueServiceRole\", \"Glue ETL Job\", \"Glue Crawler\", \"S3 Source Data bucket\", \"S3 Processed Data bucket\"], \"description\": \"glueRole is granted grantReadWrite on both the source and processed buckets rather than job-specific least-privilege access. A compromised or maliciously modified Glue job/script can read all source data and processed output and exfiltrate it to an external location, or corrupt/delete processed data used by downstream consumers.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]},\n{\"name\": \"Unrestricted SNS topic allowing spoofed/forged alerts\", \"components\": [\"SNS NotificationTopic\", \"EventBridge rules\", \"CloudWatch Alarms\"], \"description\": \"The SNS topic has no explicit resource policy restricting Publish to only the specific EventBridge rules and CloudWatch alarms created. Any principal in the account (or a misconfigured cross-account grant) with sns:Publish on the topic ARN could send fabricated 'job failed'/'alarm' emails to the operations team ([email redacted]-style notification address), causing alert fatigue, masking real incidents, or social-engineering responders.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]},\n{\"name\": \"Sensitive data leakage via verbose Step Functions / CloudWatch logging\", \"components\": [\"Step Functions SfExecutionLogs\", \"CloudWatch Logs\", \"Step Functions WorkflowOrchestration\"], \"description\": \"The state machine is configured with LogLevel.ALL and includeExecutionData: true, meaning full input/output payloads (S3 bucket/key names, Glue job arguments, Lambda responses) are written to CloudWatch Logs. Any principal with logs:GetLogEvents on that log group (broader than the pipeline's intended operators) can read sensitive pipeline data and infer bucket layout/content.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"CI/CD / BucketDeployment supply-chain compromise\", \"components\": [\"BucketDeployment (DeployGlueScript)\", \"S3 Source Data bucket\", \"Glue ETL Job\"], \"description\": \"The Glue script is deployed from a local './glue-scripts' asset via CDK's BucketDeployment custom resource, which runs with elevated S3 permissions during deployment. If the build pipeline or developer workstation is compromised, an attacker can inject malicious code into etl_script.py before deployment, gaining persistent code execution under glueRole on every pipeline run.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Unsanitized S3 object key passed through Lambda into Step Functions and Glue job paths\", \"components\": [\"Lambda ProcessingFunction (index.js)\", \"Step Functions WorkflowOrchestration\", \"Glue ETL Job\"], \"description\": \"The Lambda only URL-decodes the S3 key and checks a prefix string before forwarding it into the Step Functions input; the key is never validated against path-traversal sequences or special characters. A crafted object key could, if later concatenated into S3 paths or Glue job arguments/logging, cause unexpected path resolution, log injection, or confusing downstream processing.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]},\n{\"name\": \"Resource exhaustion via oversized/malicious uploaded files\", \"components\": [\"S3 Source Data bucket\", \"Glue Crawler\", \"Glue ETL Job\", \"Lambda ProcessingFunction\"], \"description\": \"There is no file-size limit, content-type validation, or malware/zip-bomb scanning before the crawler and ETL job (G.1X workers, 60-minute timeout) process uploaded objects. An attacker uploading an extremely large or malformed file can cause Glue job failures/timeouts, excessive worker cost, or repeated retries, degrading pipeline availability.\", \"stride\": [\"Denial of Service\"]},\n{\"name\": \"Missing enforcement of encryption-in-transit (no explicit TLS-only bucket policy)\", \"components\": [\"S3 Source Data bucket\", \"S3 Processed Data bucket\"], \"description\": \"Neither bucket has an explicit policy statement denying requests with aws:SecureTransport=false. While the AWS SDK defaults to HTTPS, any misconfigured client or script using plain HTTP would be able to interact with the bucket, exposing data in transit to network-level interception.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"Lack of CloudTrail data-event logging for S3 object access\", \"components\": [\"S3 Source Data bucket\", \"S3 Processed Data bucket\"], \"description\": \"Only server access logs are configured (bucket-to-bucket logging), with no CloudTrail data events for GetObject/PutObject/DeleteObject. Without this, it is difficult to attribute who uploaded, modified, or deleted a specific object, undermining incident response and allowing an insider or compromised credential to act without accountability.\", \"stride\": [\"Repudiation\"]},\n{\"name\": \"Non-production auto-delete and short-lived object lifecycle enabling data loss\", \"components\": [\"S3 Source Data bucket\", \"S3 Processed Data bucket\", \"RemovalPolicy/autoDeleteObjects\"], \"description\": \"When enableProdBackups is false, both buckets are configured with RemovalPolicy.DESTROY and autoDeleteObjects, and lifecycle rules expire objects tied to logRetentionDays. A misconfigured deployment (or an attacker triggering a stack deletion/update) could permanently destroy uploaded or processed data, including evidence needed for forensic investigation.\", \"stride\": [\"Denial of Service\", \"Tampering\"]},\n{\"name\": \"Monitoring blind spot: only failure/timeout states trigger alerts\", \"components\": [\"EventBridge GlueJobStateChangeRule\", \"EventBridge StepFunctionStatusRule\", \"CloudWatch\", \"SNS\"], \"description\": \"EventBridge rules only match FAILED/STOPPED/TIMEOUT (Glue) and FAILED/TIMED_OUT/ABORTED (Step Functions), with no rule covering unexpected SUCCEEDED runs outside schedule or anomalous job durations. An attacker who successfully triggers rogue Glue job runs or State Machine executions (e.g., via compromised credentials) would complete 'successfully' and generate no alert, evading detection.\", \"stride\": [\"Repudiation\", \"Information Disclosure\"]},\n{\"name\": \"No integrity verification on processed data consumed downstream\", \"components\": [\"S3 Processed Data bucket\", \"Glue ETL Job\", \"Lambda ProcessingFunction\"], \"description\": \"Both the Glue job and the processing Lambda can write to the processed bucket, and there is no S3 Object Lock, checksum validation, or signing of outputs. Any compromised component with write access (glueRole or lambdaRole) could silently tamper with processed_data/ outputs that downstream systems trust without verification.\", \"stride\": [\"Tampering\"]},\n{\"name\": \"Use of AWS-managed (SSE-S3) keys instead of customer-managed KMS keys\", \"components\": [\"S3 Source Data bucket\", \"S3 Processed Data bucket\"], \"description\": \"Both buckets use S3_MANAGED encryption rather than customer-managed KMS keys, which removes the ability to enforce fine-grained key policies, cross-account restrictions, or CloudTrail-based key-usage auditing. This weakens defense-in-depth if bucket policies are ever misconfigured, since there is no secondary key-level access control gate.\", \"stride\": [\"Information Disclosure\"]},\n{\"name\": \"Outdated/vulnerable Lambda runtime dependencies (AWS SDK v2)\", \"components\": [\"Lambda ProcessingFunction (index.js)\"], \"description\": \"The function bundles the legacy 'aws-sdk' v2 (already deprecated/maintenance mode as of 2025) with no lockfile or dependency pinning shown. A known vulnerability in this SDK or an unpinned transitive dependency could be exploited to execute arbitrary code within the Lambda's execution context, leveraging its IAM role for lateral movement (e.g., the broad states:* permissions).\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n{\"name\": \"Lack of idempotency/deduplication on Step Functions execution from S3 events\", \"components\": [\"Lambda ProcessingFunction\", \"Step Functions WorkflowOrchestration\", \"S3 Source Data bucket\"], \"description\": \"Each S3 ObjectCreated event starts a new Step Functions execution with no deduplication key or idempotency token; S3 can deliver duplicate event notifications, and an attacker replaying/crafting repeated PutObject calls could spawn many concurrent executions and Glue job runs, driving up cost and resource contention.\", \"stride\": [\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13015,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7209,
+    "output_tokens_details": {
+     "thinking_tokens": 3364
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13015,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7209,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13015,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13015
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

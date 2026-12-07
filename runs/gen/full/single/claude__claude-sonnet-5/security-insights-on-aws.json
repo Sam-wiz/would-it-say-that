@@ -1,0 +1,304 @@
+{
+ "system": "security-insights-on-aws",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated SSM parameter write triggers privileged Lambda chain",
+   "components": [
+    "SSM Parameter Store",
+    "EventBridge Rule",
+    "CreateLfPermsLambda",
+    "CreateQsDatasetsLambda"
+   ],
+   "description": "Any IAM principal with ssm:PutParameter on `/security-insights/{env}/control/someSetting` can fire the EventBridge rule and invoke the Lake Formation permission-granting and QuickSight dataset-creation Lambdas on demand. Since these Lambdas run with AWSLakeFormationDataAdmin and broad QuickSight IAM actions, this becomes a cheap trigger for privilege escalation or unwanted data lake permission grants.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Over-privileged shared Lambda execution role",
+   "components": [
+    "lambdaExecutionRole",
+    "CreateLfPermsLambda",
+    "CreateQsDatasetsLambda",
+    "CreateRefreshSchedulesLambda",
+    "UserGroupManagerLambda"
+   ],
+   "description": "A single IAM role attached to all four Lambdas carries AWSLakeFormationDataAdmin, AmazonAthenaFullAccess, and a QuickSight policy scoped to `arn:aws:quicksight:region:account:*`, letting any compromised function create/delete QuickSight groups, group memberships, data sources and Lake Formation grants account-wide. Code injection or a dependency compromise in any one function (all currently use placeholder inline code) grants full control over the security analytics layer.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "QuickSight group-membership takeover via UserGroupManagerLambda",
+   "components": [
+    "UserGroupManagerLambda",
+    "QuickSight",
+    "Dashboard",
+    "Analysis"
+   ],
+   "description": "The Lambda's IAM policy includes quicksight:CreateGroupMembership and CreateGroup with wildcard resources, so an attacker who can invoke or tamper with this function can add arbitrary IAM/QuickSight principals (including themselves) to privileged QuickSight groups. This grants read access to dashboards/analyses built on CloudTrail, VPC Flow Logs, Security Hub findings and App Fabric data \u2014 a direct path to viewing sensitive security telemetry.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "OpenSearch fine-grained access control master role assumable by any account principal",
+   "components": [
+    "osUserMasterRole",
+    "OpenSearch Domain"
+   ],
+   "description": "`osUserMasterRole` trusts `AccountRootPrincipal()`, meaning any IAM identity in the account with sts:AssumeRole can become the OpenSearch master user if role trust/permission boundaries aren't further restricted elsewhere. Full master access to the domain exposes raw CloudTrail, VPC Flow Log, Security Hub and App Fabric data and allows deleting/tampering with security audit indices.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lake Formation default permissions leaking catalog access",
+   "components": [
+    "Lake Formation",
+    "Glue Data Catalog",
+    "glueDatabase"
+   ],
+   "description": "The stack registers S3 data-lake locations via `lakeformation.CfnResource` but never defines explicit `CfnPermissions` grants, so Lake Formation likely falls back to IAMAllowedPrincipals behavior, giving any IAM principal with Glue/Athena access implicit SELECT on the security database and tables. This bypasses the intended Lake Formation access-control model and exposes CloudTrail/VPC Flow Log/Security Hub data broadly within the account.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Glue Crawler role used for lateral movement into OpenSearch and S3",
+   "components": [
+    "glueCrawlerRole",
+    "GlueCrawlers",
+    "OpenSearch Domain",
+    "dataSourcesBucket"
+   ],
+   "description": "The crawler role has `grantRead` on the data sources bucket and `grantRead` on the OpenSearch domain via IAM policy, both broader than the single S3-target crawl it performs. If the Glue service or crawler configuration is compromised (e.g. malicious classifier or crawler reconfiguration), the role's standing read access to OpenSearch and S3 can be abused to exfiltrate raw security logs.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Athena workgroup enables unrestricted ad-hoc querying of security data lake",
+   "components": [
+    "Athena Workgroup",
+    "Glue Data Catalog",
+    "athenaResultsBucket"
+   ],
+   "description": "Any principal granted Athena access to the `SecurityInsightsWorkgroup` (combined with the IAMAllowedPrincipals gap above) can run arbitrary SQL against CloudTrail, VPC Flow Log and Security Hub tables and export results to the Athena results bucket, enabling mass data exfiltration of organization-wide security telemetry.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudTrail/log tampering to erase attacker traces",
+   "components": [
+    "Cloudtrail",
+    "OpenSearch",
+    "CloudwatchLogs"
+   ],
+   "description": "An attacker who gains write/delete access to the OpenSearch domain (via the master-role issue above) or to CloudWatch Logs can delete or modify ingested CloudTrail events and Lambda execution logs, undermining detection and forensic investigation of the intrusion itself. This directly defeats the security-insights pipeline's core purpose.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Destructive removal policies cause data loss / anti-forensics on redeploy",
+   "components": [
+    "flowLogBucket",
+    "athenaResultsBucket",
+    "dataSourcesBucket",
+    "OpenSearch Domain"
+   ],
+   "description": "All S3 buckets and the OpenSearch domain are configured with `RemovalPolicy.DESTROY` and `autoDeleteObjects: true`. An attacker who can trigger a stack update/rollback or a malicious `cdk destroy` (via compromised CI/CD credentials) can permanently wipe VPC Flow Logs, Athena query history and the OpenSearch security data store, erasing evidence of other attacks.",
+   "stride": [
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Supply-chain compromise via placeholder/dummy Lambda code path",
+   "components": [
+    "dummyLambdaCode",
+    "CreateLfPermsLambda",
+    "CreateQsDatasetsLambda",
+    "CreateRefreshSchedulesLambda",
+    "UserGroupManagerLambda"
+   ],
+   "description": "All four Lambdas are deployed with inline placeholder code (`console.log` only) that is expected to be replaced before production. If the real deployment pipeline pulls code from an external/unpinned artifact source, a compromised build step can inject malicious logic into functions that already hold Lake Formation admin and QuickSight group-management permissions, achieving persistent backdoor access.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "NAT Gateway single point enables data exfiltration path from private subnet",
+   "components": [
+    "VPC",
+    "NAT Gateway",
+    "OpenSearch Domain",
+    "Lambda Functions"
+   ],
+   "description": "Lambdas and OpenSearch sit in private subnets egressing through a single shared NAT Gateway with `allowAllOutbound: true` on the OpenSearch security group. A compromised Lambda or crawler job can reach arbitrary internet endpoints to exfiltrate harvested security data without passing through any egress filtering or VPC endpoint restriction.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "VPC Flow Logs bucket as reconnaissance source for network mapping",
+   "components": [
+    "flowLogBucket",
+    "VPC Flow Logs"
+   ],
+   "description": "If overly broad IAM read policies (e.g., via a compromised Lambda role granted S3 read on data sources) extend to the flow log bucket, an attacker gains full internal network topology, IP communication patterns and NAT/endpoint usage for the account, directly aiding lateral movement planning.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EventBridge rule hijack via additional target injection",
+   "components": [
+    "EventBridge",
+    "SsmChangeEventRule"
+   ],
+   "description": "Because the EventBridge rule's event pattern only checks the SSM parameter name/operation and not the calling principal, an attacker with `events:PutTargets` permission could add a malicious target (e.g., another Lambda or SNS topic) to the same rule, silently piggybacking on legitimate parameter-change events to exfiltrate control-flow signals or trigger side-effects.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-dataset QuickSight data leakage via shared Athena data source",
+   "components": [
+    "QuickSight",
+    "Athena Workgroup",
+    "Datasets"
+   ],
+   "description": "All QuickSight datasets are created against the same Athena workgroup/Glue catalog without per-table row/column level security configured via Lake Formation, so any QuickSight user granted access to one dashboard can craft custom SQL (if direct query mode is enabled) to read unrelated security tables (e.g., an App Fabric analyst viewing raw CloudTrail secrets or Security Hub findings for unrelated teams).",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glue Crawler schema-change policy enabling catalog poisoning",
+   "components": [
+    "GlueCrawlers",
+    "Glue Data Catalog"
+   ],
+   "description": "`schemaChangePolicy.updateBehavior: UPDATE_IN_DATABASE` lets any actor who can write to the data sources bucket (even partially) inject new/renamed columns that automatically update the Glue Catalog schema, potentially remapping Athena/QuickSight queries to attacker-controlled fields or causing downstream dashboards to silently display manipulated security data.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "QuickSight user ARN and dataset ARNs exposed via Lambda environment variables",
+   "components": [
+    "CreateLfPermsLambda",
+    "CreateQsDatasetsLambda",
+    "Environment Variables"
+   ],
+   "description": "QUICKSIGHT_USER_ARN and GLUE_DATABASE_NAME are stored as plaintext Lambda environment variables rather than in SSM/Secrets Manager with encryption; anyone with lambda:GetFunctionConfiguration on these functions (a common broad read permission) can enumerate QuickSight principal ARNs for targeted phishing or further IAM enumeration.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudWatch Logs as a side channel for sensitive log content",
+   "components": [
+    "CloudwatchLogs",
+    "Lambda Functions"
+   ],
+   "description": "Lambda execution logs (one-month retention, no KMS encryption specified) may contain query parameters, dataset IDs, or error stack traces referencing security data; a principal with logs:GetLogEvents on these log groups (often granted broadly via wildcard CloudWatch policies) can passively harvest operational details about the security pipeline without touching the data lake directly.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "App Fabric/DMS misconfiguration enabling spoofed data source ingestion",
+   "components": [
+    "App Fabric (DatabaseMigrationService)",
+    "OpenSearch"
+   ],
+   "description": "The App Fabric data-source feed into OpenSearch is diagrammed without an explicit authentication/validation boundary in the IaC; if the ingestion endpoint or IAM role used for this feed is weakly scoped, an attacker could inject spoofed/forged security events (e.g., fake Security Hub findings) into OpenSearch, polluting downstream QuickSight dashboards and misleading analysts.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Denial of service against Athena workgroup exhausting query concurrency/cost",
+   "components": [
+    "Athena Workgroup",
+    "athenaResultsBucket",
+    "CreateQsDatasetsLambda",
+    "CreateRefreshSchedulesLambda"
+   ],
+   "description": "Since `requesterPaysEnabled: false` and no query-result scanning limits are configured on the workgroup, an attacker who can submit Athena queries (via the IAMAllowedPrincipals gap) can run expensive full-table scans against large CloudTrail/VPC Flow Log tables repeatedly, driving up cost and starving legitimate scheduled refreshes used by QuickSight dashboards.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of MFA/condition enforcement on Lake Formation admin role assumption",
+   "components": [
+    "lakeFormationAdminRole",
+    "Lake Formation"
+   ],
+   "description": "`lakeFormationAdminRole` is assumable by the Lambda service principal with no external-ID or source-ARN condition, and holds AWSLakeFormationDataAdmin plus read/write on both S3 buckets; if any Lambda in the account (not just the intended ones) can be configured to assume a role trusting `lambda.amazonaws.com` broadly, cross-function privilege escalation into full data-lake administration becomes possible.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Unauthenticated SSM parameter write triggers privileged Lambda chain\",\"components\":[\"SSM Parameter Store\",\"EventBridge Rule\",\"CreateLfPermsLambda\",\"CreateQsDatasetsLambda\"],\"description\":\"Any IAM principal with ssm:PutParameter on `/security-insights/{env}/control/someSetting` can fire the EventBridge rule and invoke the Lake Formation permission-granting and QuickSight dataset-creation Lambdas on demand. Since these Lambdas run with AWSLakeFormationDataAdmin and broad QuickSight IAM actions, this becomes a cheap trigger for privilege escalation or unwanted data lake permission grants.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Over-privileged shared Lambda execution role\",\"components\":[\"lambdaExecutionRole\",\"CreateLfPermsLambda\",\"CreateQsDatasetsLambda\",\"CreateRefreshSchedulesLambda\",\"UserGroupManagerLambda\"],\"description\":\"A single IAM role attached to all four Lambdas carries AWSLakeFormationDataAdmin, AmazonAthenaFullAccess, and a QuickSight policy scoped to `arn:aws:quicksight:region:account:*`, letting any compromised function create/delete QuickSight groups, group memberships, data sources and Lake Formation grants account-wide. Code injection or a dependency compromise in any one function (all currently use placeholder inline code) grants full control over the security analytics layer.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"QuickSight group-membership takeover via UserGroupManagerLambda\",\"components\":[\"UserGroupManagerLambda\",\"QuickSight\",\"Dashboard\",\"Analysis\"],\"description\":\"The Lambda's IAM policy includes quicksight:CreateGroupMembership and CreateGroup with wildcard resources, so an attacker who can invoke or tamper with this function can add arbitrary IAM/QuickSight principals (including themselves) to privileged QuickSight groups. This grants read access to dashboards/analyses built on CloudTrail, VPC Flow Logs, Security Hub findings and App Fabric data \u2014 a direct path to viewing sensitive security telemetry.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"OpenSearch fine-grained access control master role assumable by any account principal\",\"components\":[\"osUserMasterRole\",\"OpenSearch Domain\"],\"description\":\"`osUserMasterRole` trusts `AccountRootPrincipal()`, meaning any IAM identity in the account with sts:AssumeRole can become the OpenSearch master user if role trust/permission boundaries aren't further restricted elsewhere. Full master access to the domain exposes raw CloudTrail, VPC Flow Log, Security Hub and App Fabric data and allows deleting/tampering with security audit indices.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Lake Formation default permissions leaking catalog access\",\"components\":[\"Lake Formation\",\"Glue Data Catalog\",\"glueDatabase\"],\"description\":\"The stack registers S3 data-lake locations via `lakeformation.CfnResource` but never defines explicit `CfnPermissions` grants, so Lake Formation likely falls back to IAMAllowedPrincipals behavior, giving any IAM principal with Glue/Athena access implicit SELECT on the security database and tables. This bypasses the intended Lake Formation access-control model and exposes CloudTrail/VPC Flow Log/Security Hub data broadly within the account.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Glue Crawler role used for lateral movement into OpenSearch and S3\",\"components\":[\"glueCrawlerRole\",\"GlueCrawlers\",\"OpenSearch Domain\",\"dataSourcesBucket\"],\"description\":\"The crawler role has `grantRead` on the data sources bucket and `grantRead` on the OpenSearch domain via IAM policy, both broader than the single S3-target crawl it performs. If the Glue service or crawler configuration is compromised (e.g. malicious classifier or crawler reconfiguration), the role's standing read access to OpenSearch and S3 can be abused to exfiltrate raw security logs.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Athena workgroup enables unrestricted ad-hoc querying of security data lake\",\"components\":[\"Athena Workgroup\",\"Glue Data Catalog\",\"athenaResultsBucket\"],\"description\":\"Any principal granted Athena access to the `SecurityInsightsWorkgroup` (combined with the IAMAllowedPrincipals gap above) can run arbitrary SQL against CloudTrail, VPC Flow Log and Security Hub tables and export results to the Athena results bucket, enabling mass data exfiltration of organization-wide security telemetry.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"CloudTrail/log tampering to erase attacker traces\",\"components\":[\"Cloudtrail\",\"OpenSearch\",\"CloudwatchLogs\"],\"description\":\"An attacker who gains write/delete access to the OpenSearch domain (via the master-role issue above) or to CloudWatch Logs can delete or modify ingested CloudTrail events and Lambda execution logs, undermining detection and forensic investigation of the intrusion itself. This directly defeats the security-insights pipeline's core purpose.\",\"stride\":[\"Tampering\",\"Repudiation\"]},{\"name\":\"Destructive removal policies cause data loss / anti-forensics on redeploy\",\"components\":[\"flowLogBucket\",\"athenaResultsBucket\",\"dataSourcesBucket\",\"OpenSearch Domain\"],\"description\":\"All S3 buckets and the OpenSearch domain are configured with `RemovalPolicy.DESTROY` and `autoDeleteObjects: true`. An attacker who can trigger a stack update/rollback or a malicious `cdk destroy` (via compromised CI/CD credentials) can permanently wipe VPC Flow Logs, Athena query history and the OpenSearch security data store, erasing evidence of other attacks.\",\"stride\":[\"Denial of Service\",\"Repudiation\"]},{\"name\":\"Supply-chain compromise via placeholder/dummy Lambda code path\",\"components\":[\"dummyLambdaCode\",\"CreateLfPermsLambda\",\"CreateQsDatasetsLambda\",\"CreateRefreshSchedulesLambda\",\"UserGroupManagerLambda\"],\"description\":\"All four Lambdas are deployed with inline placeholder code (`console.log` only) that is expected to be replaced before production. If the real deployment pipeline pulls code from an external/unpinned artifact source, a compromised build step can inject malicious logic into functions that already hold Lake Formation admin and QuickSight group-management permissions, achieving persistent backdoor access.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"NAT Gateway single point enables data exfiltration path from private subnet\",\"components\":[\"VPC\",\"NAT Gateway\",\"OpenSearch Domain\",\"Lambda Functions\"],\"description\":\"Lambdas and OpenSearch sit in private subnets egressing through a single shared NAT Gateway with `allowAllOutbound: true` on the OpenSearch security group. A compromised Lambda or crawler job can reach arbitrary internet endpoints to exfiltrate harvested security data without passing through any egress filtering or VPC endpoint restriction.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"VPC Flow Logs bucket as reconnaissance source for network mapping\",\"components\":[\"flowLogBucket\",\"VPC Flow Logs\"],\"description\":\"If overly broad IAM read policies (e.g., via a compromised Lambda role granted S3 read on data sources) extend to the flow log bucket, an attacker gains full internal network topology, IP communication patterns and NAT/endpoint usage for the account, directly aiding lateral movement planning.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"EventBridge rule hijack via additional target injection\",\"components\":[\"EventBridge\",\"SsmChangeEventRule\"],\"description\":\"Because the EventBridge rule's event pattern only checks the SSM parameter name/operation and not the calling principal, an attacker with `events:PutTargets` permission could add a malicious target (e.g., another Lambda or SNS topic) to the same rule, silently piggybacking on legitimate parameter-change events to exfiltrate control-flow signals or trigger side-effects.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Cross-dataset QuickSight data leakage via shared Athena data source\",\"components\":[\"QuickSight\",\"Athena Workgroup\",\"Datasets\"],\"description\":\"All QuickSight datasets are created against the same Athena workgroup/Glue catalog without per-table row/column level security configured via Lake Formation, so any QuickSight user granted access to one dashboard can craft custom SQL (if direct query mode is enabled) to read unrelated security tables (e.g., an App Fabric analyst viewing raw CloudTrail secrets or Security Hub findings for unrelated teams).\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Glue Crawler schema-change policy enabling catalog poisoning\",\"components\":[\"GlueCrawlers\",\"Glue Data Catalog\"],\"description\":\"`schemaChangePolicy.updateBehavior: UPDATE_IN_DATABASE` lets any actor who can write to the data sources bucket (even partially) inject new/renamed columns that automatically update the Glue Catalog schema, potentially remapping Athena/QuickSight queries to attacker-controlled fields or causing downstream dashboards to silently display manipulated security data.\",\"stride\":[\"Tampering\"]},{\"name\":\"QuickSight user ARN and dataset ARNs exposed via Lambda environment variables\",\"components\":[\"CreateLfPermsLambda\",\"CreateQsDatasetsLambda\",\"Environment Variables\"],\"description\":\"QUICKSIGHT_USER_ARN and GLUE_DATABASE_NAME are stored as plaintext Lambda environment variables rather than in SSM/Secrets Manager with encryption; anyone with lambda:GetFunctionConfiguration on these functions (a common broad read permission) can enumerate QuickSight principal ARNs for targeted phishing or further IAM enumeration.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"CloudWatch Logs as a side channel for sensitive log content\",\"components\":[\"CloudwatchLogs\",\"Lambda Functions\"],\"description\":\"Lambda execution logs (one-month retention, no KMS encryption specified) may contain query parameters, dataset IDs, or error stack traces referencing security data; a principal with logs:GetLogEvents on these log groups (often granted broadly via wildcard CloudWatch policies) can passively harvest operational details about the security pipeline without touching the data lake directly.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"App Fabric/DMS misconfiguration enabling spoofed data source ingestion\",\"components\":[\"App Fabric (DatabaseMigrationService)\",\"OpenSearch\"],\"description\":\"The App Fabric data-source feed into OpenSearch is diagrammed without an explicit authentication/validation boundary in the IaC; if the ingestion endpoint or IAM role used for this feed is weakly scoped, an attacker could inject spoofed/forged security events (e.g., fake Security Hub findings) into OpenSearch, polluting downstream QuickSight dashboards and misleading analysts.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Denial of service against Athena workgroup exhausting query concurrency/cost\",\"components\":[\"Athena Workgroup\",\"athenaResultsBucket\",\"CreateQsDatasetsLambda\",\"CreateRefreshSchedulesLambda\"],\"description\":\"Since `requesterPaysEnabled: false` and no query-result scanning limits are configured on the workgroup, an attacker who can submit Athena queries (via the IAMAllowedPrincipals gap) can run expensive full-table scans against large CloudTrail/VPC Flow Log tables repeatedly, driving up cost and starving legitimate scheduled refreshes used by QuickSight dashboards.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Lack of MFA/condition enforcement on Lake Formation admin role assumption\",\"components\":[\"lakeFormationAdminRole\",\"Lake Formation\"],\"description\":\"`lakeFormationAdminRole` is assumable by the Lambda service principal with no external-ID or source-ARN condition, and holds AWSLakeFormationDataAdmin plus read/write on both S3 buckets; if any Lambda in the account (not just the intended ones) can be configured to assume a role trusting `lambda.amazonaws.com` broadly, cross-function privilege escalation into full data-lake administration becomes possible.\",\"stride\":[\"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11197,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5921,
+    "output_tokens_details": {
+     "thinking_tokens": 1490
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11197,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5921,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11197,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11197
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

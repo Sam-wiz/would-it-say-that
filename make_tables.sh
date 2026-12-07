@@ -41,4 +41,5 @@ python3 src/b3_report.py > out/b3.md
 python3 src/review_stats.py > out/review_stats.md
 python3 src/swap_seeds.py report --seeds 0,1,2,3 > out/swap_seeds.md
 python3 src/budget_curves.py > out/budget_curves.md
+python3 src/cdk_report.py > out/cdk.md
 echo "done -> out/"

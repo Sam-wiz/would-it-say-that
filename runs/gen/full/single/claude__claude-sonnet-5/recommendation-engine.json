@@ -1,0 +1,302 @@
+{
+ "system": "recommendation-engine",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Over-privileged SageMaker execution role enables data exfiltration and model tampering",
+   "components": [
+    "SageMaker Training",
+    "SageMakerExecutionRole",
+    "S3 ML Models bucket",
+    "S3 Data Lake bucket",
+    "DynamoDB User/Item tables",
+    "RDS Interactions DB"
+   ],
+   "description": "The SageMakerExecutionRole is granted AmazonSageMakerFullAccess and AmazonS3FullAccess (not just the two project buckets) plus read access to both DynamoDB tables and RDS connect rights. If a training job or notebook is compromised (e.g., via a malicious dependency pulled during training), the attacker can read/exfiltrate any S3 bucket in the account and tamper with the ML Models bucket to plant a poisoned model that the ML Inference Lambda will later load and serve.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Training data poisoning via unvalidated event ingestion",
+   "components": [
+    "Event Processor Lambda",
+    "Kinesis Data Streams",
+    "SQS Event Queue",
+    "SageMaker Training",
+    "S3 ML Models"
+   ],
+   "description": "The /events API endpoint feeds directly into Kinesis -> SQS -> SageMaker Training with no schema validation, anomaly detection, or rate limiting on the event payloads. An authenticated (or spoofed) client can inject crafted interaction events to bias the recommendation model (e.g., promote a malicious item to all users) once it is retrained and pushed to the Models bucket.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Overly broad API Gateway IAM invoke policy enables confused-deputy / lateral invocation",
+   "components": [
+    "API Gateway",
+    "ApiCallerPolicy (IAM)",
+    "ECS Recommendation Service",
+    "Event Processor Lambda"
+   ],
+   "description": "The ApiCallerPolicy grants execute-api:Invoke on api.arnForExecuteApi('*','/*', stage) \u2014 any principal that is handed this single policy can call both /recommendations and /events regardless of least-privilege need. Combined with IAM auth (SigV4) being the only gate, a compromised low-privilege workload credential (e.g., a Lambda execution role) that is mistakenly attached this policy can post arbitrary poisoned events or scrape recommendations for all users.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/weak Redis cache exposes cached recommendation and session data",
+   "components": [
+    "ElastiCache Redis Cache",
+    "Recommendation Service (ECS)",
+    "CacheSG"
+   ],
+   "description": "The CfnCacheCluster is created without AuthToken (Redis AUTH) and without TransitEncryptionEnabled/AtRestEncryptionEnabled, relying solely on the security-group rule from AppServicesSG. Any workload or compromised container that lands inside the application subnet (e.g., via SSRF, a vulnerable sidecar, or a misconfigured security group) can connect to Redis in cleartext and read/write cached user preference and recommendation data without credentials.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Supply-chain risk from public container image for the Recommendation Service",
+   "components": [
+    "ECS Fargate Recommendation Service",
+    "ECR/public registry"
+   ],
+   "description": "The Fargate task pulls 'amazon/amazon-ecs-sample' from a public registry rather than a scanned, pinned private ECR image. An attacker who compromises or typosquats the public image (or a future tag update) gains code execution inside the ECS task, which holds IAM permissions to read/write both DynamoDB tables and invoke the ML Inference Lambda \u2014 a direct path to mass user/item data exfiltration.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated internal ALB behind VPC Link allows request smuggling / bypass of API Gateway controls",
+   "components": [
+    "ELB (internal ALB)",
+    "API Gateway VpcLink",
+    "ECS Recommendation Service"
+   ],
+   "description": "The internal ALB integration uses HTTP_PROXY with a hardcoded path and no mutual TLS or shared-secret header validation between API Gateway and the ALB. Anyone who gains network access to the application private subnet (e.g., a compromised Lambda in the same VPC, or a misrouted VPC peering) can call the ALB directly, bypassing IAM authorization enforced at API Gateway entirely.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CORS misconfiguration enables cross-origin credential theft against IAM-authenticated API",
+   "components": [
+    "API Gateway",
+    "defaultCorsPreflightOptions"
+   ],
+   "description": "allowOrigins is set to Cors.ALL_ORIGINS for an API that handles personalized recommendations and user events. Combined with browser-based SigV4 signing flows or any cookie/token-based client reuse, a malicious website can trigger cross-origin requests and, if any session artifact is reflected, read user-specific recommendation data via the browser.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "No WAF/rate limiting in front of API Gateway enables DoS and credential-stuffing on IAM auth",
+   "components": [
+    "API Gateway",
+    "ECS Recommendation Service",
+    "RDS Interactions DB"
+   ],
+   "description": "There is no AWS WAF WebACL, usage plan, or throttling configured on the RestApi. An attacker with any valid (or stolen) SigV4 credentials, or simply flooding the public endpoint pre-auth, can drive high request volume into the ALB -> ECS -> RDS/DynamoDB path, exhausting Fargate capacity or RDS connections and causing service-wide denial of service for all users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via API Gateway full request/response logging",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "dataTraceEnabled: true and loggingLevel INFO cause API Gateway to log full request and response bodies, including user IDs, preference payloads, and potentially recommendation results, into CloudWatch Logs. Anyone with CloudWatch read access (broader than the app team, e.g., via AmazonSageMakerFullAccess-derived CloudWatchLogsFullAccess granted to the SageMaker role) can read PII-bearing API traffic without going through the data stores' own access controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unsigned/unverified ML model load allows model substitution at inference time",
+   "components": [
+    "ML Inference Lambda",
+    "S3 ML Models bucket"
+   ],
+   "description": "The ML Inference Lambda loads the model artifact from S3 with only IAM read permission and no integrity check (e.g., S3 Object Lock, checksum/signature verification, or KMS-signed manifest). Anyone who gains write access to the Models bucket \u2014 including the overly broad SageMakerExecutionRole or a leaked IAM credential \u2014 can swap the model binary to one that returns attacker-chosen recommendations or exfiltrates inference inputs (user features) to an external endpoint.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda functions in private subnets with NAT egress enable SSRF/data exfiltration path",
+   "components": [
+    "Event Processor Lambda",
+    "ML Inference Lambda",
+    "NAT Gateway",
+    "VPC"
+   ],
+   "description": "Both Lambdas run with allowAllOutbound security groups and NAT internet access with no egress filtering (no VPC endpoints enforced, no security-group egress restriction to AWS service IPs only). If either function is compromised via a dependency vulnerability or injected event payload, it can establish an outbound C2 channel or exfiltrate DynamoDB/Kinesis data directly to the internet.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Encryption is optional/feature-flagged, risking plaintext data at rest and in transit",
+   "components": [
+    "DynamoDB User/Item tables",
+    "RDS Interactions DB",
+    "Kinesis Data Streams",
+    "SQS Event Queue",
+    "S3 buckets"
+   ],
+   "description": "All encryption settings are gated by the enableEncryption boolean context flag with no enforced minimum (e.g., no SCP or CDK Aspect preventing enableEncryption=false in prod). A misconfigured deployment (dev settings accidentally promoted, or flag flipped in cdk.json) silently disables encryption at rest for interaction history, user preferences, and the streaming pipeline, exposing sensitive behavioral data to anyone who later gains storage/snapshot access.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "RDS credentials management weakness enables database compromise",
+   "components": [
+    "RDS Interactions DB",
+    "ECS Recommendation Service",
+    "SageMaker Training"
+   ],
+   "description": "The DatabaseInstance construct is not shown using an explicit Secrets Manager-rotated credential with scoped IAM policy conditions; combined with grantConnect being called for 'sagemakeruser' via IAM auth while the recommendation service likely uses static credentials, there's a split trust model. A leaked RDS secret (e.g., via the over-permissioned SageMaker role's S3FullAccess reading a backup/export) grants direct SQL access to all historical user-item interaction data.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-service lateral movement from compromised ECS task to full data-tier access",
+   "components": [
+    "ECS Recommendation Service",
+    "ECSTaskRole",
+    "DynamoDB User/Item tables",
+    "ML Inference Lambda",
+    "ElastiCache"
+   ],
+   "description": "ECSTaskRole has grantReadWriteData on both the User Preferences and Item Catalog tables plus invoke rights on the ML Inference Lambda and network access to Redis \u2014 a single compromised container (via the public base image or an application vulnerability) becomes a pivot point with read/write access to nearly the entire data tier, enabling mass PII theft or poisoning of stored user/item features that feed future model training.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "FIFO SQS training queue lacks message-level authentication, enabling training-pipeline poisoning via queue injection",
+   "components": [
+    "SQS Event Queue",
+    "SageMaker Training"
+   ],
+   "description": "Messages placed on the training queue are trusted implicitly by SageMaker Training with no producer identity verification beyond IAM send permissions. Any principal (or compromised Kinesis consumer) with sqs:SendMessage can inject fabricated interaction batches that get included in the next training run, degrading or maliciously steering recommendation quality for all users.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of monitoring/alarms outside production hides exploitation attempts",
+   "components": [
+    "CloudWatch",
+    "featureFlags.detailedAlarms",
+    "featureFlags.advancedMonitoring"
+   ],
+   "description": "detailedAlarms and advancedMonitoring default to false for non-prod environments, meaning CPU/anomaly alarms and enhanced RDS logging are absent in dev/staging. An attacker targeting lower environments (often less hardened, same account) can probe and exploit the API/ECS/RDS stack with reduced likelihood of detection before pivoting to production data via shared IAM roles or S3 buckets.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "ECS service and ALB lack TLS termination details, risking cleartext internal traffic",
+   "components": [
+    "ELB (internal ALB)",
+    "ECS Recommendation Service",
+    "API Gateway VpcLink"
+   ],
+   "description": "The ALB listener is configured on plain HTTP port 80 with no internal TLS between API Gateway's VPC Link and the ALB or between the ALB and ECS tasks. Anyone with the ability to mirror or tap traffic inside the application subnet (e.g., a compromised Lambda sharing the VPC) can passively capture recommendation requests/responses, including user identifiers and preference data, in cleartext.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No deletion protection / backup enforcement in non-prod risks irreversible data loss masking an attack",
+   "components": [
+    "RDS Interactions DB",
+    "DynamoDB tables",
+    "S3 buckets"
+   ],
+   "description": "removalPolicy is DESTROY and autoDeleteObjects/deletionProtection are disabled for non-prod. An insider or attacker with stack-modify/delete permissions in a lower environment that shares IAM roles or network paths with prod can destroy interaction history and model artifacts to cover tracks after exfiltration, with reduced recovery capability (shorter backup retention of 7 days vs 30).",
+   "stride": [
+    "Repudiation",
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IAM auth alone provides no application-layer authorization/multi-tenant isolation",
+   "components": [
+    "API Gateway",
+    "Recommendation Service",
+    "DynamoDB User Preferences table"
+   ],
+   "description": "AuthorizationType.IAM only verifies that a caller has a valid AWS SigV4 signature and the execute-api:Invoke permission \u2014 it does not enforce that a given caller may only request recommendations or submit events for its own userId. Any principal holding the broad ApiCallerPolicy can query or inject events for arbitrary userId values, enabling horizontal privilege escalation across user accounts (IDOR-style).",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Over-privileged SageMaker execution role enables data exfiltration and model tampering\", \"components\": [\"SageMaker Training\", \"SageMakerExecutionRole\", \"S3 ML Models bucket\", \"S3 Data Lake bucket\", \"DynamoDB User/Item tables\", \"RDS Interactions DB\"], \"description\": \"The SageMakerExecutionRole is granted AmazonSageMakerFullAccess and AmazonS3FullAccess (not just the two project buckets) plus read access to both DynamoDB tables and RDS connect rights. If a training job or notebook is compromised (e.g., via a malicious dependency pulled during training), the attacker can read/exfiltrate any S3 bucket in the account and tamper with the ML Models bucket to plant a poisoned model that the ML Inference Lambda will later load and serve.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Training data poisoning via unvalidated event ingestion\", \"components\": [\"Event Processor Lambda\", \"Kinesis Data Streams\", \"SQS Event Queue\", \"SageMaker Training\", \"S3 ML Models\"], \"description\": \"The /events API endpoint feeds directly into Kinesis -> SQS -> SageMaker Training with no schema validation, anomaly detection, or rate limiting on the event payloads. An authenticated (or spoofed) client can inject crafted interaction events to bias the recommendation model (e.g., promote a malicious item to all users) once it is retrained and pushed to the Models bucket.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Overly broad API Gateway IAM invoke policy enables confused-deputy / lateral invocation\", \"components\": [\"API Gateway\", \"ApiCallerPolicy (IAM)\", \"ECS Recommendation Service\", \"Event Processor Lambda\"], \"description\": \"The ApiCallerPolicy grants execute-api:Invoke on api.arnForExecuteApi('*','/*', stage) \u2014 any principal that is handed this single policy can call both /recommendations and /events regardless of least-privilege need. Combined with IAM auth (SigV4) being the only gate, a compromised low-privilege workload credential (e.g., a Lambda execution role) that is mistakenly attached this policy can post arbitrary poisoned events or scrape recommendations for all users.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Unauthenticated/weak Redis cache exposes cached recommendation and session data\", \"components\": [\"ElastiCache Redis Cache\", \"Recommendation Service (ECS)\", \"CacheSG\"], \"description\": \"The CfnCacheCluster is created without AuthToken (Redis AUTH) and without TransitEncryptionEnabled/AtRestEncryptionEnabled, relying solely on the security-group rule from AppServicesSG. Any workload or compromised container that lands inside the application subnet (e.g., via SSRF, a vulnerable sidecar, or a misconfigured security group) can connect to Redis in cleartext and read/write cached user preference and recommendation data without credentials.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Spoofing\"]}, {\"name\": \"Supply-chain risk from public container image for the Recommendation Service\", \"components\": [\"ECS Fargate Recommendation Service\", \"ECR/public registry\"], \"description\": \"The Fargate task pulls 'amazon/amazon-ecs-sample' from a public registry rather than a scanned, pinned private ECR image. An attacker who compromises or typosquats the public image (or a future tag update) gains code execution inside the ECS task, which holds IAM permissions to read/write both DynamoDB tables and invoke the ML Inference Lambda \u2014 a direct path to mass user/item data exfiltration.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated internal ALB behind VPC Link allows request smuggling / bypass of API Gateway controls\", \"components\": [\"ELB (internal ALB)\", \"API Gateway VpcLink\", \"ECS Recommendation Service\"], \"description\": \"The internal ALB integration uses HTTP_PROXY with a hardcoded path and no mutual TLS or shared-secret header validation between API Gateway and the ALB. Anyone who gains network access to the application private subnet (e.g., a compromised Lambda in the same VPC, or a misrouted VPC peering) can call the ALB directly, bypassing IAM authorization enforced at API Gateway entirely.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"CORS misconfiguration enables cross-origin credential theft against IAM-authenticated API\", \"components\": [\"API Gateway\", \"defaultCorsPreflightOptions\"], \"description\": \"allowOrigins is set to Cors.ALL_ORIGINS for an API that handles personalized recommendations and user events. Combined with browser-based SigV4 signing flows or any cookie/token-based client reuse, a malicious website can trigger cross-origin requests and, if any session artifact is reflected, read user-specific recommendation data via the browser.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"No WAF/rate limiting in front of API Gateway enables DoS and credential-stuffing on IAM auth\", \"components\": [\"API Gateway\", \"ECS Recommendation Service\", \"RDS Interactions DB\"], \"description\": \"There is no AWS WAF WebACL, usage plan, or throttling configured on the RestApi. An attacker with any valid (or stolen) SigV4 credentials, or simply flooding the public endpoint pre-auth, can drive high request volume into the ALB -> ECS -> RDS/DynamoDB path, exhausting Fargate capacity or RDS connections and causing service-wide denial of service for all users.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Sensitive data leakage via API Gateway full request/response logging\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"dataTraceEnabled: true and loggingLevel INFO cause API Gateway to log full request and response bodies, including user IDs, preference payloads, and potentially recommendation results, into CloudWatch Logs. Anyone with CloudWatch read access (broader than the app team, e.g., via AmazonSageMakerFullAccess-derived CloudWatchLogsFullAccess granted to the SageMaker role) can read PII-bearing API traffic without going through the data stores' own access controls.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unsigned/unverified ML model load allows model substitution at inference time\", \"components\": [\"ML Inference Lambda\", \"S3 ML Models bucket\"], \"description\": \"The ML Inference Lambda loads the model artifact from S3 with only IAM read permission and no integrity check (e.g., S3 Object Lock, checksum/signature verification, or KMS-signed manifest). Anyone who gains write access to the Models bucket \u2014 including the overly broad SageMakerExecutionRole or a leaked IAM credential \u2014 can swap the model binary to one that returns attacker-chosen recommendations or exfiltrates inference inputs (user features) to an external endpoint.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lambda functions in private subnets with NAT egress enable SSRF/data exfiltration path\", \"components\": [\"Event Processor Lambda\", \"ML Inference Lambda\", \"NAT Gateway\", \"VPC\"], \"description\": \"Both Lambdas run with allowAllOutbound security groups and NAT internet access with no egress filtering (no VPC endpoints enforced, no security-group egress restriction to AWS service IPs only). If either function is compromised via a dependency vulnerability or injected event payload, it can establish an outbound C2 channel or exfiltrate DynamoDB/Kinesis data directly to the internet.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Encryption is optional/feature-flagged, risking plaintext data at rest and in transit\", \"components\": [\"DynamoDB User/Item tables\", \"RDS Interactions DB\", \"Kinesis Data Streams\", \"SQS Event Queue\", \"S3 buckets\"], \"description\": \"All encryption settings are gated by the enableEncryption boolean context flag with no enforced minimum (e.g., no SCP or CDK Aspect preventing enableEncryption=false in prod). A misconfigured deployment (dev settings accidentally promoted, or flag flipped in cdk.json) silently disables encryption at rest for interaction history, user preferences, and the streaming pipeline, exposing sensitive behavioral data to anyone who later gains storage/snapshot access.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"RDS credentials management weakness enables database compromise\", \"components\": [\"RDS Interactions DB\", \"ECS Recommendation Service\", \"SageMaker Training\"], \"description\": \"The DatabaseInstance construct is not shown using an explicit Secrets Manager-rotated credential with scoped IAM policy conditions; combined with grantConnect being called for 'sagemakeruser' via IAM auth while the recommendation service likely uses static credentials, there's a split trust model. A leaked RDS secret (e.g., via the over-permissioned SageMaker role's S3FullAccess reading a backup/export) grants direct SQL access to all historical user-item interaction data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Cross-service lateral movement from compromised ECS task to full data-tier access\", \"components\": [\"ECS Recommendation Service\", \"ECSTaskRole\", \"DynamoDB User/Item tables\", \"ML Inference Lambda\", \"ElastiCache\"], \"description\": \"ECSTaskRole has grantReadWriteData on both the User Preferences and Item Catalog tables plus invoke rights on the ML Inference Lambda and network access to Redis \u2014 a single compromised container (via the public base image or an application vulnerability) becomes a pivot point with read/write access to nearly the entire data tier, enabling mass PII theft or poisoning of stored user/item features that feed future model training.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"FIFO SQS training queue lacks message-level authentication, enabling training-pipeline poisoning via queue injection\", \"components\": [\"SQS Event Queue\", \"SageMaker Training\"], \"description\": \"Messages placed on the training queue are trusted implicitly by SageMaker Training with no producer identity verification beyond IAM send permissions. Any principal (or compromised Kinesis consumer) with sqs:SendMessage can inject fabricated interaction batches that get included in the next training run, degrading or maliciously steering recommendation quality for all users.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Lack of monitoring/alarms outside production hides exploitation attempts\", \"components\": [\"CloudWatch\", \"featureFlags.detailedAlarms\", \"featureFlags.advancedMonitoring\"], \"description\": \"detailedAlarms and advancedMonitoring default to false for non-prod environments, meaning CPU/anomaly alarms and enhanced RDS logging are absent in dev/staging. An attacker targeting lower environments (often less hardened, same account) can probe and exploit the API/ECS/RDS stack with reduced likelihood of detection before pivoting to production data via shared IAM roles or S3 buckets.\", \"stride\": [\"Repudiation\", \"Denial of Service\"]}, {\"name\": \"ECS service and ALB lack TLS termination details, risking cleartext internal traffic\", \"components\": [\"ELB (internal ALB)\", \"ECS Recommendation Service\", \"API Gateway VpcLink\"], \"description\": \"The ALB listener is configured on plain HTTP port 80 with no internal TLS between API Gateway's VPC Link and the ALB or between the ALB and ECS tasks. Anyone with the ability to mirror or tap traffic inside the application subnet (e.g., a compromised Lambda sharing the VPC) can passively capture recommendation requests/responses, including user identifiers and preference data, in cleartext.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No deletion protection / backup enforcement in non-prod risks irreversible data loss masking an attack\", \"components\": [\"RDS Interactions DB\", \"DynamoDB tables\", \"S3 buckets\"], \"description\": \"removalPolicy is DESTROY and autoDeleteObjects/deletionProtection are disabled for non-prod. An insider or attacker with stack-modify/delete permissions in a lower environment that shares IAM roles or network paths with prod can destroy interaction history and model artifacts to cover tracks after exfiltration, with reduced recovery capability (shorter backup retention of 7 days vs 30).\", \"stride\": [\"Repudiation\", \"Denial of Service\", \"Tampering\"]}, {\"name\": \"IAM auth alone provides no application-layer authorization/multi-tenant isolation\", \"components\": [\"API Gateway\", \"Recommendation Service\", \"DynamoDB User Preferences table\"], \"description\": \"AuthorizationType.IAM only verifies that a caller has a valid AWS SigV4 signature and the execute-api:Invoke permission \u2014 it does not enforce that a given caller may only request recommendations or submit events for its own userId. Any principal holding the broad ApiCallerPolicy can query or inject events for arbitrary userId values, enabling horizontal privilege escalation across user accounts (IDOR-style).\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 14354,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5945,
+    "output_tokens_details": {
+     "thinking_tokens": 1253
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 14354,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5945,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 14354,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 14354
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

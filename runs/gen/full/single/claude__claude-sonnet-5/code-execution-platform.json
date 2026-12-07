@@ -1,0 +1,273 @@
+{
+ "system": "code-execution-platform",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Malicious code execution breakout from Fargate task",
+   "components": [
+    "ECS Fargate (Execution Node 1-3)",
+    "Execution Orchestrator Lambda",
+    "Private Subnet - Code Execution"
+   ],
+   "description": "Since this platform's core function is running arbitrary developer-submitted code, an attacker submits a payload designed to escape the Fargate task's container boundary or abuse the underlying runtime/kernel. If successful, this grants the attacker access to the task's IAM role credentials, the shared private subnet, and potentially other execution nodes or the NAT gateway for outbound C2/exfiltration.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-tenant result tampering via overly broad Fargate task role",
+   "components": [
+    "ExecutionTaskDef taskRole",
+    "Results Storage S3",
+    "Results DB DynamoDB"
+   ],
+   "description": "The CDK grants `resultsStorageBucket.grantWrite` and `resultsTable.grantWriteData` to the shared task role used by *every* execution container, with no per-execution/object scoping (e.g. IAM condition keys on executionId prefix). Malicious user code running inside any Execution Node can therefore overwrite or corrupt other users' results in S3/DynamoDB directly, bypassing the Result Processor entirely.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IDOR on results retrieval endpoint",
+   "components": [
+    "API Gateway GET /results/{executionId}",
+    "Response Handler Lambda"
+   ],
+   "description": "The `GET /results/{executionId}` method is wired directly to the LambdaIntegration with no authorizer, API key, or ownership check defined in the CDK. If executionId values are sequential or guessable, any authenticated or unauthenticated caller can enumerate and read other users' code execution results and metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unthrottled code submission endpoint",
+   "components": [
+    "API Gateway POST /submit",
+    "API Handler Lambda",
+    "Request Validator Lambda"
+   ],
+   "description": "No `authorizer`, usage plan, or API key requirement is configured on the `/submit` method, and no throttling/quota is set. An attacker can flood the endpoint with submissions, driving massive Fargate execution costs (economic DoS) and/or queuing malicious payloads faster than Security Hub/CloudWatch alerting can react.",
+   "stride": [
+    "Denial of Service",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SSRF/IMDS credential theft from execution subnet",
+   "components": [
+    "ECS Fargate Execution Nodes",
+    "NAT Gateway",
+    "Private Subnet"
+   ],
+   "description": "Untrusted code executing inside a Fargate task has network egress via the single NAT Gateway and can attempt to reach the ECS task metadata endpoint (169.254.170.2) to steal the task's temporary IAM credentials, or pivot to probe other internal AWS endpoints/VPC resources reachable from the private subnet.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Data exfiltration via unrestricted Fargate egress",
+   "components": [
+    "ECS Fargate Execution Nodes",
+    "NAT Gateway",
+    "Internet Gateway"
+   ],
+   "description": "The private subnet uses `PRIVATE_WITH_EGRESS` with a NAT Gateway and no documented security-group/NACL egress restrictions or VPC endpoint enforcement. Executed code can open outbound connections to arbitrary internet hosts to exfiltrate code-storage secrets, other tenants' data, or stolen credentials, or to download second-stage malware/crypto-miners.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "WAF and Shield left disabled by default",
+   "components": [
+    "WAF",
+    "Shield",
+    "API Gateway"
+   ],
+   "description": "`enableWaf` and `enableShield` default to `false` in the CDK context, and Shield Advanced is never actually provisioned (only a CfnOutput note). If deployed with defaults, API Gateway is exposed with no layer-7 filtering (SQLi/XSS/bad-bot rules) and no DDoS mitigation, leaving the Diagram's depicted WAF/Shield protections fictional in practice.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overprivileged Lambda IAM roles enabling lateral invocation abuse",
+   "components": [
+    "Request Validator Lambda role",
+    "Execution Orchestrator Lambda role",
+    "Result Processor Lambda role"
+   ],
+   "description": "Each Lambda is granted `lambda:InvokeFunction` on the next stage plus broad S3/DynamoDB write permissions scoped to the whole bucket/table rather than per-object. A compromised Request Validator (e.g. via a deserialization bug) could directly invoke the Execution Orchestrator with crafted events to run unauthorized ECS tasks, or write arbitrary objects to the code bucket.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "iam:PassRole abuse from compromised Orchestrator",
+   "components": [
+    "Execution Orchestrator Lambda",
+    "executionTaskDefinition.taskRole",
+    "ECS RunTask"
+   ],
+   "description": "The Execution Orchestrator role has `ecs:RunTask` and `iam:PassRole` on the task role. If an attacker achieves code injection in this Lambda (e.g. via unsanitized event data used to construct RunTask parameters), they can launch Fargate tasks with attacker-controlled container overrides/commands while still inheriting the legitimate task role's S3/DynamoDB write permissions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Code storage bucket poisoning / supply-chain tampering",
+   "components": [
+    "Code Storage S3",
+    "Request Validator Lambda"
+   ],
+   "description": "The Request Validator writes user-submitted code directly to the Code Storage bucket before/without strong validation of content (the CDK only shows grantWrite, no object-level malware scanning or signature check). An attacker could submit code designed to also serve as a payload if later re-read/executed by other pipeline components or admin tooling that trusts bucket contents.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive data leakage via verbose API Gateway/CloudWatch logging",
+   "components": [
+    "API Gateway deployOptions",
+    "CloudWatch"
+   ],
+   "description": "`dataTraceEnabled: true` logs full request/response bodies including submitted source code and results into CloudWatch Logs with only a default/short retention policy. If CloudWatch access is compromised (over-permissioned IAM, log group misconfiguration) or logs are forwarded elsewhere, proprietary code and execution results are disclosed.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 event-notification trigger spoofing/race on Results bucket",
+   "components": [
+    "Results Storage S3",
+    "Result Processor Lambda"
+   ],
+   "description": "Result Processor is invoked via an S3 `OBJECT_CREATED_PUT` notification filtered only by the `results/` prefix. Since the Fargate task role already has direct write access to this bucket, an attacker-controlled execution task can PUT arbitrary crafted objects under that prefix to trigger Result Processor with attacker-chosen content, potentially poisoning what gets written to DynamoDB or forwarded to the Response Handler.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing authentication/authorization layer across API Gateway",
+   "components": [
+    "API Gateway",
+    "API Handler Lambda",
+    "Response Handler Lambda"
+   ],
+   "description": "No Cognito authorizer, IAM auth, or API key/usage plan is defined anywhere in the CDK for either `/submit` or `/results/{executionId}`. This means the 'Developers' identity shown in the diagram is never actually verified by the infrastructure, so any anonymous internet client behind Shield/WAF can submit code or read results as if they were a legitimate authenticated user.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Resource-exhaustion / zip-bomb style DoS inside execution containers",
+   "components": [
+    "ECS Fargate Execution Nodes",
+    "Execution Orchestrator Lambda"
+   ],
+   "description": "The Fargate task definition uses small fixed CPU/memory (256/512) with no visible per-task timeout, ulimits, or circuit breaker in the orchestrator logic. Malicious code submissions (fork bombs, infinite loops, huge in-memory allocations) can exhaust node resources, run up compute costs indefinitely, or stall the orchestrator's task queue, denying service to legitimate users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Security Hub / GuardDuty findings not actually operationalized",
+   "components": [
+    "Security Hub",
+    "CloudWatch",
+    "Execution Orchestrator Lambda"
+   ],
+   "description": "The CDK only emits a `CfnOutput` note stating Security Hub 'should be enabled' \u2014 no actual EventBridge rules, GuardDuty integration, or automated response (e.g., auto-quarantine of a compromised task) are wired up. This creates a detection gap where the architecture diagram implies active security monitoring of the Execution Orchestrator and WAF that does not exist in the deployed infrastructure.",
+   "stride": [
+    "Repudiation",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Denial of wallet via unmetered Fargate task scaling",
+   "components": [
+    "Execution Orchestrator Lambda",
+    "ECS Cluster",
+    "Fargate Execution Nodes"
+   ],
+   "description": "There is no visible concurrency limit, per-user quota, or cost-control guardrail on how many `ecs:RunTask` calls the Orchestrator can issue in response to queued submissions. Combined with the unauthenticated `/submit` endpoint, an attacker can trigger unbounded parallel Fargate task launches, causing a large, hard-to-reverse AWS billing spike.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability/interception point",
+   "components": [
+    "NAT Gateway",
+    "Private Subnet",
+    "VPC Router"
+   ],
+   "description": "Only one NAT Gateway (`natGateways: 1`) services all AZs for the execution subnet's outbound traffic. Besides being a single point of failure for availability, all execution-node egress traffic funnels through one chokepoint, making it a high-value target for traffic interception or a single failure that takes down code execution capability platform-wide.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insecure direct S3 write path bypassing validation for results",
+   "components": [
+    "Fargate Execution Nodes",
+    "Results Storage S3",
+    "Result Processor Lambda"
+   ],
+   "description": "Because execution containers write results directly to S3 (per taskRole grants) rather than routing through a mediated/validated path, there is no server-side content inspection before Result Processor consumes the object. A compromised or malicious task can embed script/HTML payloads in result files that get later rendered or downloaded by the Response Handler/API consumer, enabling stored XSS against developers viewing results.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Malicious code execution breakout from Fargate task\",\"components\":[\"ECS Fargate (Execution Node 1-3)\",\"Execution Orchestrator Lambda\",\"Private Subnet - Code Execution\"],\"description\":\"Since this platform's core function is running arbitrary developer-submitted code, an attacker submits a payload designed to escape the Fargate task's container boundary or abuse the underlying runtime/kernel. If successful, this grants the attacker access to the task's IAM role credentials, the shared private subnet, and potentially other execution nodes or the NAT gateway for outbound C2/exfiltration.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Cross-tenant result tampering via overly broad Fargate task role\",\"components\":[\"ExecutionTaskDef taskRole\",\"Results Storage S3\",\"Results DB DynamoDB\"],\"description\":\"The CDK grants `resultsStorageBucket.grantWrite` and `resultsTable.grantWriteData` to the shared task role used by *every* execution container, with no per-execution/object scoping (e.g. IAM condition keys on executionId prefix). Malicious user code running inside any Execution Node can therefore overwrite or corrupt other users' results in S3/DynamoDB directly, bypassing the Result Processor entirely.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"IDOR on results retrieval endpoint\",\"components\":[\"API Gateway GET /results/{executionId}\",\"Response Handler Lambda\"],\"description\":\"The `GET /results/{executionId}` method is wired directly to the LambdaIntegration with no authorizer, API key, or ownership check defined in the CDK. If executionId values are sequential or guessable, any authenticated or unauthenticated caller can enumerate and read other users' code execution results and metadata.\",\"stride\":[\"Information Disclosure\",\"Spoofing\"]},{\"name\":\"Unauthenticated/unthrottled code submission endpoint\",\"components\":[\"API Gateway POST /submit\",\"API Handler Lambda\",\"Request Validator Lambda\"],\"description\":\"No `authorizer`, usage plan, or API key requirement is configured on the `/submit` method, and no throttling/quota is set. An attacker can flood the endpoint with submissions, driving massive Fargate execution costs (economic DoS) and/or queuing malicious payloads faster than Security Hub/CloudWatch alerting can react.\",\"stride\":[\"Denial of Service\",\"Spoofing\"]},{\"name\":\"SSRF/IMDS credential theft from execution subnet\",\"components\":[\"ECS Fargate Execution Nodes\",\"NAT Gateway\",\"Private Subnet\"],\"description\":\"Untrusted code executing inside a Fargate task has network egress via the single NAT Gateway and can attempt to reach the ECS task metadata endpoint (169.254.170.2) to steal the task's temporary IAM credentials, or pivot to probe other internal AWS endpoints/VPC resources reachable from the private subnet.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"Data exfiltration via unrestricted Fargate egress\",\"components\":[\"ECS Fargate Execution Nodes\",\"NAT Gateway\",\"Internet Gateway\"],\"description\":\"The private subnet uses `PRIVATE_WITH_EGRESS` with a NAT Gateway and no documented security-group/NACL egress restrictions or VPC endpoint enforcement. Executed code can open outbound connections to arbitrary internet hosts to exfiltrate code-storage secrets, other tenants' data, or stolen credentials, or to download second-stage malware/crypto-miners.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"WAF and Shield left disabled by default\",\"components\":[\"WAF\",\"Shield\",\"API Gateway\"],\"description\":\"`enableWaf` and `enableShield` default to `false` in the CDK context, and Shield Advanced is never actually provisioned (only a CfnOutput note). If deployed with defaults, API Gateway is exposed with no layer-7 filtering (SQLi/XSS/bad-bot rules) and no DDoS mitigation, leaving the Diagram's depicted WAF/Shield protections fictional in practice.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"Overprivileged Lambda IAM roles enabling lateral invocation abuse\",\"components\":[\"Request Validator Lambda role\",\"Execution Orchestrator Lambda role\",\"Result Processor Lambda role\"],\"description\":\"Each Lambda is granted `lambda:InvokeFunction` on the next stage plus broad S3/DynamoDB write permissions scoped to the whole bucket/table rather than per-object. A compromised Request Validator (e.g. via a deserialization bug) could directly invoke the Execution Orchestrator with crafted events to run unauthorized ECS tasks, or write arbitrary objects to the code bucket.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"iam:PassRole abuse from compromised Orchestrator\",\"components\":[\"Execution Orchestrator Lambda\",\"executionTaskDefinition.taskRole\",\"ECS RunTask\"],\"description\":\"The Execution Orchestrator role has `ecs:RunTask` and `iam:PassRole` on the task role. If an attacker achieves code injection in this Lambda (e.g. via unsanitized event data used to construct RunTask parameters), they can launch Fargate tasks with attacker-controlled container overrides/commands while still inheriting the legitimate task role's S3/DynamoDB write permissions.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Code storage bucket poisoning / supply-chain tampering\",\"components\":[\"Code Storage S3\",\"Request Validator Lambda\"],\"description\":\"The Request Validator writes user-submitted code directly to the Code Storage bucket before/without strong validation of content (the CDK only shows grantWrite, no object-level malware scanning or signature check). An attacker could submit code designed to also serve as a payload if later re-read/executed by other pipeline components or admin tooling that trusts bucket contents.\",\"stride\":[\"Tampering\"]},{\"name\":\"Sensitive data leakage via verbose API Gateway/CloudWatch logging\",\"components\":[\"API Gateway deployOptions\",\"CloudWatch\"],\"description\":\"`dataTraceEnabled: true` logs full request/response bodies including submitted source code and results into CloudWatch Logs with only a default/short retention policy. If CloudWatch access is compromised (over-permissioned IAM, log group misconfiguration) or logs are forwarded elsewhere, proprietary code and execution results are disclosed.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"S3 event-notification trigger spoofing/race on Results bucket\",\"components\":[\"Results Storage S3\",\"Result Processor Lambda\"],\"description\":\"Result Processor is invoked via an S3 `OBJECT_CREATED_PUT` notification filtered only by the `results/` prefix. Since the Fargate task role already has direct write access to this bucket, an attacker-controlled execution task can PUT arbitrary crafted objects under that prefix to trigger Result Processor with attacker-chosen content, potentially poisoning what gets written to DynamoDB or forwarded to the Response Handler.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Missing authentication/authorization layer across API Gateway\",\"components\":[\"API Gateway\",\"API Handler Lambda\",\"Response Handler Lambda\"],\"description\":\"No Cognito authorizer, IAM auth, or API key/usage plan is defined anywhere in the CDK for either `/submit` or `/results/{executionId}`. This means the 'Developers' identity shown in the diagram is never actually verified by the infrastructure, so any anonymous internet client behind Shield/WAF can submit code or read results as if they were a legitimate authenticated user.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Resource-exhaustion / zip-bomb style DoS inside execution containers\",\"components\":[\"ECS Fargate Execution Nodes\",\"Execution Orchestrator Lambda\"],\"description\":\"The Fargate task definition uses small fixed CPU/memory (256/512) with no visible per-task timeout, ulimits, or circuit breaker in the orchestrator logic. Malicious code submissions (fork bombs, infinite loops, huge in-memory allocations) can exhaust node resources, run up compute costs indefinitely, or stall the orchestrator's task queue, denying service to legitimate users.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Security Hub / GuardDuty findings not actually operationalized\",\"components\":[\"Security Hub\",\"CloudWatch\",\"Execution Orchestrator Lambda\"],\"description\":\"The CDK only emits a `CfnOutput` note stating Security Hub 'should be enabled' \u2014 no actual EventBridge rules, GuardDuty integration, or automated response (e.g., auto-quarantine of a compromised task) are wired up. This creates a detection gap where the architecture diagram implies active security monitoring of the Execution Orchestrator and WAF that does not exist in the deployed infrastructure.\",\"stride\":[\"Repudiation\",\"Elevation of Privilege\"]},{\"name\":\"Denial of wallet via unmetered Fargate task scaling\",\"components\":[\"Execution Orchestrator Lambda\",\"ECS Cluster\",\"Fargate Execution Nodes\"],\"description\":\"There is no visible concurrency limit, per-user quota, or cost-control guardrail on how many `ecs:RunTask` calls the Orchestrator can issue in response to queued submissions. Combined with the unauthenticated `/submit` endpoint, an attacker can trigger unbounded parallel Fargate task launches, causing a large, hard-to-reverse AWS billing spike.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Single NAT Gateway as availability/interception point\",\"components\":[\"NAT Gateway\",\"Private Subnet\",\"VPC Router\"],\"description\":\"Only one NAT Gateway (`natGateways: 1`) services all AZs for the execution subnet's outbound traffic. Besides being a single point of failure for availability, all execution-node egress traffic funnels through one chokepoint, making it a high-value target for traffic interception or a single failure that takes down code execution capability platform-wide.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Insecure direct S3 write path bypassing validation for results\",\"components\":[\"Fargate Execution Nodes\",\"Results Storage S3\",\"Result Processor Lambda\"],\"description\":\"Because execution containers write results directly to S3 (per taskRole grants) rather than routing through a mediated/validated path, there is no server-side content inspection before Result Processor consumes the object. A compromised or malicious task can embed script/HTML payloads in result files that get later rendered or downloaded by the Response Handler/API consumer, enabling stored XSS against developers viewing results.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10465,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 4758,
+    "output_tokens_details": {
+     "thinking_tokens": 1028
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10465,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 4758,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10465,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10465
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

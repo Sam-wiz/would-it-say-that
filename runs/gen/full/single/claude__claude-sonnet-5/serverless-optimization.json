@@ -1,0 +1,302 @@
+{
+ "system": "serverless-optimization",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overprivileged Action Executor IAM Role Enables Account-Wide Destruction",
+   "components": [
+    "Action Executor Lambda",
+    "IamResourcesConstruct (executorLambdaRole)",
+    "EC2",
+    "RDS",
+    "S3",
+    "Lambda"
+   ],
+   "description": "The executorLambdaRole policy grants ec2:StopInstances/ModifyInstanceAttribute, rds:ModifyDBInstance/DeleteDBInstance, lambda:UpdateFunctionCode, and s3:PutBucketPolicy/DeleteBucketPolicy on resources: '*'. If the Action Executor Lambda is compromised (via a poisoned optimization plan, dependency, or injected event), an attacker can delete RDS databases, modify any Lambda's code account-wide, or strip S3 bucket policies to expose data.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "API Gateway /execute Endpoint Bypasses Step Functions Approval Gate",
+   "components": [
+    "API Gateway Cost Optimization APIs",
+    "Action Executor Lambda",
+    "ApiGatewayAccessRole"
+   ],
+   "description": "The /execute REST resource lets any caller with a valid API key directly invoke the Action Executor Lambda (ec2 stop/start, RDS delete, SSM commands) without going through the Cost Analyzer/Optimizer review steps enforced by the Step Functions workflow. This removes the intended 'analyze then optimize then execute' control and lets a caller trigger arbitrary destructive actions on demand.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "API Key as Sole Authentication Mechanism",
+   "components": [
+    "API Gateway Cost Optimization APIs",
+    "Users",
+    "apigateway UsagePlan/ApiKey"
+   ],
+   "description": "All three endpoints (/analyze, /optimize, /execute) only require apiKeyRequired: true with no Cognito/IAM/Lambda authorizer or per-user identity. API keys are static, often embedded in client code or CI pipelines, and provide no real authentication \u2014 anyone who obtains the key (leaked in logs, repo, or browser JS) can impersonate a legitimate platform user and trigger resource-modifying actions.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Confused Deputy via Shared/Unscoped API Gateway Invocation Role",
+   "components": [
+    "apiGatewayAccessRole",
+    "API Gateway",
+    "Cost Analyzer Lambda",
+    "Resource Optimizer Lambda",
+    "Action Executor Lambda"
+   ],
+   "description": "The apiAccessRole trust policy only specifies apigateway.amazonaws.com as principal with no aws:SourceArn/SourceAccount condition, and the same credentialsRole is reused across all three LambdaIntegrations. A different API Gateway deployment in the same account (or a future stage) could assume this role to invoke the Action Executor, and compromise of one integration path effectively grants invoke rights to all three Lambdas.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Optimization Plan / Cost Report Poisoning via S3",
+   "components": [
+    "S3 Cost Reports & Configurations bucket",
+    "Cost Analyzer Lambda",
+    "Resource Optimizer Lambda",
+    "Action Executor Lambda"
+   ],
+   "description": "The Cost Analyzer reads cost data and configurations from the S3 bucket, and this flows unvalidated into the Optimizer's plan and then the Executor's actions. An attacker with write access to the bucket (via a misconfigured CI/CD role, compromised Cost & Usage Report pipeline, or IAM misconfiguration) can inject a malicious optimization plan that causes the overprivileged Executor Lambda to delete/modify arbitrary production resources.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Command Injection via SSM SendCommand",
+   "components": [
+    "Action Executor Lambda",
+    "Systems Manager (SSM)",
+    "EC2 instances"
+   ],
+   "description": "The executor role has ssm:SendCommand rights on arn:aws:ec2:*:*:instance/* and arn:aws:ssm:*:*:document/*, and the Lambda builds commands from upstream optimizer output. If the optimization plan (sourced from S3 or API input) is attacker-influenced, the Lambda could be tricked into sending arbitrary shell commands to any EC2 instance in the account via SSM, achieving remote code execution.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly Broad Describe/List Permissions Enable Account Reconnaissance",
+   "components": [
+    "Resource Optimizer Lambda",
+    "optimizerLambdaRole",
+    "EC2",
+    "RDS",
+    "ECS",
+    "ElastiCache"
+   ],
+   "description": "The optimizerLambdaRole grants ec2:Describe*, rds:Describe*, s3:List*, lambda:List*, ecs:Describe*, and elasticache:Describe* on resources: '*'. If this Lambda is compromised (e.g., via a crafted API payload or a vulnerable dependency), an attacker gains full read visibility into the account's infrastructure topology, instance types, security groups, and database configurations for follow-on targeting.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive Data Leakage via Verbose Logging",
+   "components": [
+    "API Gateway deployOptions",
+    "Step Functions logs",
+    "Cloudwatch",
+    "Cost Reports S3 bucket"
+   ],
+   "description": "API Gateway is configured with dataTraceEnabled: true and Step Functions logging uses includeExecutionData: true, meaning full request/response payloads (cost data, resource ARNs, internal account identifiers) are written to CloudWatch Logs. Anyone with CloudWatch read access (broader than the small set who should see production cost/infra data) can harvest sensitive operational details.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CORS Wildcard Combined with API Key Header Exposes Credentials to Browser-Based Attacks",
+   "components": [
+    "API Gateway defaultCorsPreflightOptions",
+    "Users browser clients"
+   ],
+   "description": "allowOrigins: Cors.ALL_ORIGINS alongside allowHeaders including X-Api-Key and Authorization means any website can make cross-origin calls to the Cost Optimization API. If the API key is ever used client-side (e.g., in a SPA), a malicious or XSS-compromised third-party site can exfiltrate or replay it to invoke /execute.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of Per-User Authorization/Audit Trail for Destructive Actions",
+   "components": [
+    "API Gateway",
+    "Action Executor Lambda",
+    "DynamoDB Optimization History table"
+   ],
+   "description": "Because authentication is only an API key (not per-user IAM/Cognito identity), the history table and CloudWatch logs record which action was taken but not reliably which human/service initiated it. This allows a malicious insider or key-holder to perform destructive resource changes while denying responsibility, since the system cannot cryptographically tie actions to an identity.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Supply Chain Compromise via Lambda Asset Deployment",
+   "components": [
+    "Cost Analyzer Lambda",
+    "Resource Optimizer Lambda",
+    "Action Executor Lambda",
+    "lambda.Code.fromAsset"
+   ],
+   "description": "Lambda code is pulled from local directories (lambda/cost-analyzer, etc.) during CDK synth/deploy with no checksum verification, code signing, or CI artifact provenance shown. A compromised build pipeline or developer workstation can inject malicious code into any of the three Lambdas, which then run with their respective (in the Executor's case, highly privileged) IAM roles.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unencrypted/Unrestricted DynamoDB Stream Exposes Optimization History",
+   "components": [
+    "DynamoDB Optimization History table",
+    "DynamoDB Streams"
+   ],
+   "description": "The table has stream: NEW_AND_OLD_IMAGES enabled with no visible consumer-side access restriction defined in this stack. If a future or misconfigured Lambda/Kinesis consumer is attached with overly broad IAM, it could read full before/after images of all optimization decisions, including resource identifiers and configuration changes, aiding further attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS Notification Misdirection / Unverified Subscriber",
+   "components": [
+    "SNS Notifications topic",
+    "Action Executor Lambda",
+    "Users"
+   ],
+   "description": "The CDK subscribes a hardcoded placeholder email ('your-email@example.com') to the notifications topic; if not corrected before deploy, operational reports about executed cost-optimization actions (including resource details) could be sent to an attacker-controlled or unrelated external address, or simply lost, masking malicious activity.",
+   "stride": [
+    "Information Disclosure",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Overly Permissive CloudWatch PutMetricData Enables Metric/Alert Tampering",
+   "components": [
+    "Cost Analyzer Lambda",
+    "Resource Optimizer Lambda",
+    "Action Executor Lambda",
+    "Cloudwatch"
+   ],
+   "description": "All three Lambda roles are granted cloudwatch:PutMetricData on resources: '*' with no namespace restriction. A compromised Lambda could inject false metrics into unrelated namespaces to mask malicious activity or trigger/suppress unrelated CloudWatch alarms elsewhere in the account, undermining detection and incident response.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial of Service via API Gateway Throttle/Quota Exhaustion",
+   "components": [
+    "API Gateway Usage Plan",
+    "Cost Analyzer Lambda",
+    "Resource Optimizer Lambda",
+    "Action Executor Lambda"
+   ],
+   "description": "The single API key and usage plan (50 rps, 10k/day quota) is shared across all endpoints; a leaked key allows an attacker to exhaust the daily quota or sustained rate limit, blocking legitimate optimization workflows and notifications and effectively denying service to the real platform users for the remainder of the period.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "EventBridge Default Bus Rule Hijack for Failure Notifications",
+   "components": [
+    "EventBridge default event bus",
+    "sfnFailureRule",
+    "SNS Notifications topic"
+   ],
+   "description": "The failure-notification rule listens on the account's default event bus for aws.states events matching the state machine ARN; any entity able to PutEvents on the default bus with a crafted detail (if IAM policy elsewhere is permissive) could spoof fake failure/success notifications or flood the SNS topic, causing alert fatigue that masks real incidents.",
+   "stride": [
+    "Spoofing",
+    "Denial of Service"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overprivileged Action Executor IAM role with wildcard resources\",\"components\":[\"ActionExecutorLambdaRole\",\"Action Executor Lambda (ActionExecutor)\",\"EC2\",\"RDS\",\"Lambda\",\"S3 bucket policies\"],\"description\":\"The ActionExecutorLambdaRole grants ec2:StopInstances/StartInstances/ModifyInstanceAttribute, rds:ModifyDBInstance/DeleteDBInstance, lambda:UpdateFunctionCode/Configuration and s3:PutBucketPolicy/DeleteBucketPolicy on resources:['*']. Any compromise of the Action Executor Lambda (via dependency injection, injected event payload, or direct API invocation) lets an attacker delete/modify any RDS instance, stop/start any EC2 instance, overwrite any Lambda's code, or change any S3 bucket policy account-wide.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\",\"Denial of Service\"]},{\"name\":\"Direct API invocation bypassing Step Functions workflow logic\",\"components\":[\"APIGateway /execute\",\"actionExecutorLambda\",\"apiAccessRole\"],\"description\":\"API Gateway exposes /analyze, /optimize and /execute as independent proxy-integrated endpoints protected only by a static API key, allowing a caller to invoke the Action Executor Lambda directly with an arbitrary JSON payload instead of going through the Step Functions analyze\u2192plan\u2192execute pipeline. This bypasses any validation/ordering enforced by the workflow and lets an attacker craft a payload that drives the executor's broad IAM permissions to modify arbitrary AWS resources.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"API key as sole authentication mechanism\",\"components\":[\"APIGateway\",\"Usage Plan/API Key\",\"Action Executor Lambda\"],\"description\":\"The REST API only requires an `x-api-key` header (apiKeyRequired: true) rather than IAM auth, Cognito, or a Lambda authorizer. API keys are static, long-lived, logged in many places, and not scoped per-caller identity, so leakage (via logs, source control, client-side JS) grants full ability to trigger destructive optimization actions.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\"]},{\"name\":\"Overly broad SSM Send Command permissions\",\"components\":[\"Action Executor Lambda\",\"Systems Manager (SSM)\",\"EC2 instances\"],\"description\":\"The executor role allows ssm:SendCommand against `arn:aws:ec2:*:*:instance/*` and any SSM document, meaning a compromised or manipulated Action Executor Lambda can run arbitrary commands (e.g., AWS-RunShellScript) on any EC2 instance in the account, achieving account-wide remote code execution far beyond the intended cost-optimization scope.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Sensitive data leakage via verbose API Gateway/Step Functions logging\",\"components\":[\"APIGateway deployOptions (dataTraceEnabled)\",\"Cloudwatch Metrics & Logs\",\"Step Functions (includeExecutionData)\"],\"description\":\"API Gateway stage has dataTraceEnabled:true (full request/response logging including the x-api-key header) and the Step Functions state machine logs with includeExecutionData:true, writing full state input/output (cost reports, resource IDs, optimization plans) to CloudWatch Logs. Anyone with CloudWatch read access (or who compromises a role with logs:GetLogEvents) can harvest API keys and sensitive cost/infrastructure data.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Overly permissive CORS configuration\",\"components\":[\"APIGateway defaultCorsPreflightOptions\"],\"description\":\"CORS is configured with allowOrigins: ALL_ORIGINS and allows the Authorization/X-Api-Key headers, enabling any malicious website to make cross-origin calls to the Cost Optimization APIs from a victim's browser if the victim's client ever stores or auto-attaches the API key, facilitating credential theft or unauthorized triggering of optimization actions.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"Injection into downstream resource-modifying actions via unvalidated Lambda proxy payloads\",\"components\":[\"Cost Analyzer Lambda\",\"Resource Optimizer Lambda\",\"Action Executor Lambda\",\"Step Functions state machine\"],\"description\":\"API Gateway methods use Lambda proxy integration with no request validators/models, and Step Functions passes JSON (analysisResult \u2192 optimizationPlan \u2192 executionResult) between Lambdas without schema enforcement. An attacker supplying crafted resource identifiers or SSM document parameters in the initial payload could manipulate the Action Executor into targeting unintended resources (e.g., production RDS instance IDs) or injecting command parameters into SSM.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Resource Optimizer read-wide Describe/List and Cost Explorer access\",\"components\":[\"ResourceOptimizerLambdaRole\",\"Resource Optimizer Lambda\",\"Cost Explorer\",\"EC2/RDS/ECS/ElastiCache\"],\"description\":\"The optimizer role grants Describe*/List* across EC2, RDS, S3, Lambda, ECS, ElastiCache plus ce:GetCostAndUsage on resources:['*'], effectively exposing the full account inventory and billing detail to this single function. If the function is compromised (e.g., via a malicious npm dependency pulled into the fromAsset bundle), an attacker gains full read visibility into account topology and spend, useful for reconnaissance of further attacks.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Unencrypted-at-rest-with-CMK, broadly readable cost reports S3 bucket\",\"components\":[\"S3Bucket (Cost Reports & Configurations)\",\"Cost Analyzer Lambda\",\"Resource Optimizer Lambda\"],\"description\":\"The cost-reports bucket uses only S3-managed (SSE-S3) encryption rather than a customer-managed KMS key, and both Analyzer and Optimizer Lambdas have s3:GetObject/ListBucket on it. A compromised Lambda or an IAM policy misconfiguration (e.g., a future overly-broad grant) can read all historical cost/usage reports and configuration files, which may contain account numbers, resource tags, and architecture details useful for further attacks.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Supply-chain compromise of Lambda deployment assets\",\"components\":[\"lambda.Code.fromAsset bundles (cost-analyzer, resource-optimizer, action-executor)\",\"CI/CD pipeline\"],\"description\":\"All three Lambdas are built from local `lambda/*` asset directories with no mention of dependency scanning, lockfile verification, or artifact signing in the CDK pipeline. A malicious or compromised npm/pip dependency introduced into any of these bundles would execute with the function's IAM role, and because the Action Executor's role has near account-wide write permissions, this is a direct path to full account compromise.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Shared apiAccessRole enabling confused-deputy across all three functions\",\"components\":[\"apiGatewayAccessRole\",\"APIGateway LambdaIntegration (analyzer/optimizer/executor)\"],\"description\":\"A single IAM role (apiGatewayAccessRole) is used as the credentialsRole for all three LambdaIntegrations. Any flaw in API Gateway resource policy, method configuration, or a leaked integration credential grants the ability to invoke every backend function (including the high-privilege Action Executor) rather than being scoped per-endpoint, increasing blast radius of a single misconfiguration.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"Default EventBridge bus spoofed Step Functions failure events\",\"components\":[\"EventBridge default bus\",\"SfnFailureNotificationRule\",\"SNS Notifications Topic\"],\"description\":\"The failure-notification rule listens on the default event bus for `aws.states` / `Step Functions Execution Status Change` events matching the workflow's ARN. Any principal in the account with events:PutEvents permission on the default bus can craft a fake FAILED/ABORTED event (if source/account checks aren't airtight) to spam the admin email, causing alert fatigue or social-engineering pretext (\"click here to fix the failed workflow\").\",\"stride\":[\"Spoofing\",\"Denial of Service\"]},{\"name\":\"Usage-plan quota/throttle exhaustion causing optimization DoS\",\"components\":[\"API Gateway Usage Plan\",\"Cost Analyzer/Optimizer/Executor Lambdas\",\"Step Functions\"],\"description\":\"An attacker holding (or brute-forcing/leaking) the single shared API key can exhaust the 10,000 requests/day quota or saturate the 50 rps throttle, denying legitimate scheduled optimization calls or triggering repeated stop/start/modify actions against real infrastructure, causing resource flapping and potential production outages.\",\"stride\":[\"Denial of Service\",\"Tampering\"]},{\"name\":\"Tamperable/incomplete audit trail of destructive actions\",\"components\":[\"DynamoDB OptimizationHistory table\",\"Action Executor Lambda\"],\"description\":\"The only record of what resources were modified is written by the Action Executor Lambda itself into DynamoDB after it performs the action; if the executor is invoked directly via the API (bypassing Step Functions) or crashes after execution but before the PutItem call, destructive changes occur with no corresponding audit entry. There's no independent CloudTrail-based verification wired into the architecture, enabling repudiation of who/what triggered a change.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Predictable/guessable SNS topic enabling unauthorized interaction\",\"components\":[\"SNS Notifications Topic\",\"Action Executor Lambda\",\"EventBridge failure rule\"],\"description\":\"The topic ARN is deterministically constructed as `arn:aws:sns:<region>:<account>:<appName>-Notifications-<envName>` and referenced by string interpolation rather than a CDK object reference in the IAM policy. If the topic's resource policy is not explicitly locked down, other principals in the account could subscribe to or publish on this well-known topic name, intercepting optimization reports or injecting spoofed notification content to the subscribed email.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]},{\"name\":\"Lack of WAF / network controls on public REGIONAL API endpoint\",\"components\":[\"APIGateway (REGIONAL endpoint)\"],\"description\":\"The API Gateway is deployed as a public regional endpoint with no AWS WAF, IP allow-listing, or VPC endpoint restriction mentioned. This leaves it exposed to internet-wide scanning, API-key brute forcing, and generic web attacks (e.g., large payload DoS) against the Lambda-backed endpoints.\",\"stride\":[\"Denial of Service\",\"Information Disclosure\"]},{\"name\":\"DynamoDB Streams exposing optimization history to unauthorized consumers\",\"components\":[\"Optimization History DynamoDB table (NEW_AND_OLD_IMAGES stream)\"],\"description\":\"The table has a stream enabled with full before/after images but no consumer is defined in the IaC, leaving it open for any future/rogue Lambda or Kinesis consumer with dynamodb:GetRecords/DescribeStream permission in the account to read sensitive optimization decisions and resource change history, which could reveal infrastructure details useful for an attacker.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Missing deletion/replace protection on dev environment facilitates data loss or re-creation attacks\",\"components\":[\"S3Bucket (autoDeleteObjects for non-prod)\",\"DynamoDB table (RemovalPolicy.DESTROY for non-prod)\"],\"description\":\"In non-prod environments, the cost-reports bucket and history table use DESTROY removal policy with auto-delete objects enabled; an attacker who can trigger a stack update/delete (e.g., via compromised CI/CD credentials) can permanently erase cost history and configuration data, and potentially re-provision a bucket with attacker-controlled content before legitimate resources are recreated (S3 bucket-squatting).\",\"stride\":[\"Tampering\",\"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 19981,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7828,
+    "output_tokens_details": {
+     "thinking_tokens": 3605
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 19981,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7828,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 19981,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 19981
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  },
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overprivileged Action Executor IAM Role Enables Account-Wide Destruction\", \"components\": [\"Action Executor Lambda\", \"IamResourcesConstruct (executorLambdaRole)\", \"EC2\", \"RDS\", \"S3\", \"Lambda\"], \"description\": \"The executorLambdaRole policy grants ec2:StopInstances/ModifyInstanceAttribute, rds:ModifyDBInstance/DeleteDBInstance, lambda:UpdateFunctionCode, and s3:PutBucketPolicy/DeleteBucketPolicy on resources: '*'. If the Action Executor Lambda is compromised (via a poisoned optimization plan, dependency, or injected event), an attacker can delete RDS databases, modify any Lambda's code account-wide, or strip S3 bucket policies to expose data.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"API Gateway /execute Endpoint Bypasses Step Functions Approval Gate\", \"components\": [\"API Gateway Cost Optimization APIs\", \"Action Executor Lambda\", \"ApiGatewayAccessRole\"], \"description\": \"The /execute REST resource lets any caller with a valid API key directly invoke the Action Executor Lambda (ec2 stop/start, RDS delete, SSM commands) without going through the Cost Analyzer/Optimizer review steps enforced by the Step Functions workflow. This removes the intended 'analyze then optimize then execute' control and lets a caller trigger arbitrary destructive actions on demand.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"API Key as Sole Authentication Mechanism\", \"components\": [\"API Gateway Cost Optimization APIs\", \"Users\", \"apigateway UsagePlan/ApiKey\"], \"description\": \"All three endpoints (/analyze, /optimize, /execute) only require apiKeyRequired: true with no Cognito/IAM/Lambda authorizer or per-user identity. API keys are static, often embedded in client code or CI pipelines, and provide no real authentication \u2014 anyone who obtains the key (leaked in logs, repo, or browser JS) can impersonate a legitimate platform user and trigger resource-modifying actions.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Confused Deputy via Shared/Unscoped API Gateway Invocation Role\", \"components\": [\"apiGatewayAccessRole\", \"API Gateway\", \"Cost Analyzer Lambda\", \"Resource Optimizer Lambda\", \"Action Executor Lambda\"], \"description\": \"The apiAccessRole trust policy only specifies apigateway.amazonaws.com as principal with no aws:SourceArn/SourceAccount condition, and the same credentialsRole is reused across all three LambdaIntegrations. A different API Gateway deployment in the same account (or a future stage) could assume this role to invoke the Action Executor, and compromise of one integration path effectively grants invoke rights to all three Lambdas.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Optimization Plan / Cost Report Poisoning via S3\", \"components\": [\"S3 Cost Reports & Configurations bucket\", \"Cost Analyzer Lambda\", \"Resource Optimizer Lambda\", \"Action Executor Lambda\"], \"description\": \"The Cost Analyzer reads cost data and configurations from the S3 bucket, and this flows unvalidated into the Optimizer's plan and then the Executor's actions. An attacker with write access to the bucket (via a misconfigured CI/CD role, compromised Cost & Usage Report pipeline, or IAM misconfiguration) can inject a malicious optimization plan that causes the overprivileged Executor Lambda to delete/modify arbitrary production resources.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Command Injection via SSM SendCommand\", \"components\": [\"Action Executor Lambda\", \"Systems Manager (SSM)\", \"EC2 instances\"], \"description\": \"The executor role has ssm:SendCommand rights on arn:aws:ec2:*:*:instance/* and arn:aws:ssm:*:*:document/*, and the Lambda builds commands from upstream optimizer output. If the optimization plan (sourced from S3 or API input) is attacker-influenced, the Lambda could be tricked into sending arbitrary shell commands to any EC2 instance in the account via SSM, achieving remote code execution.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Overly Broad Describe/List Permissions Enable Account Reconnaissance\", \"components\": [\"Resource Optimizer Lambda\", \"optimizerLambdaRole\", \"EC2\", \"RDS\", \"ECS\", \"ElastiCache\"], \"description\": \"The optimizerLambdaRole grants ec2:Describe*, rds:Describe*, s3:List*, lambda:List*, ecs:Describe*, and elasticache:Describe* on resources: '*'. If this Lambda is compromised (e.g., via a crafted API payload or a vulnerable dependency), an attacker gains full read visibility into the account's infrastructure topology, instance types, security groups, and database configurations for follow-on targeting.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Sensitive Data Leakage via Verbose Logging\", \"components\": [\"API Gateway deployOptions\", \"Step Functions logs\", \"Cloudwatch\", \"Cost Reports S3 bucket\"], \"description\": \"API Gateway is configured with dataTraceEnabled: true and Step Functions logging uses includeExecutionData: true, meaning full request/response payloads (cost data, resource ARNs, internal account identifiers) are written to CloudWatch Logs. Anyone with CloudWatch read access (broader than the small set who should see production cost/infra data) can harvest sensitive operational details.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"CORS Wildcard Combined with API Key Header Exposes Credentials to Browser-Based Attacks\", \"components\": [\"API Gateway defaultCorsPreflightOptions\", \"Users browser clients\"], \"description\": \"allowOrigins: Cors.ALL_ORIGINS alongside allowHeaders including X-Api-Key and Authorization means any website can make cross-origin calls to the Cost Optimization API. If the API key is ever used client-side (e.g., in a SPA), a malicious or XSS-compromised third-party site can exfiltrate or replay it to invoke /execute.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Lack of Per-User Authorization/Audit Trail for Destructive Actions\", \"components\": [\"API Gateway\", \"Action Executor Lambda\", \"DynamoDB Optimization History table\"], \"description\": \"Because authentication is only an API key (not per-user IAM/Cognito identity), the history table and CloudWatch logs record which action was taken but not reliably which human/service initiated it. This allows a malicious insider or key-holder to perform destructive resource changes while denying responsibility, since the system cannot cryptographically tie actions to an identity.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Supply Chain Compromise via Lambda Asset Deployment\", \"components\": [\"Cost Analyzer Lambda\", \"Resource Optimizer Lambda\", \"Action Executor Lambda\", \"lambda.Code.fromAsset\"], \"description\": \"Lambda code is pulled from local directories (lambda/cost-analyzer, etc.) during CDK synth/deploy with no checksum verification, code signing, or CI artifact provenance shown. A compromised build pipeline or developer workstation can inject malicious code into any of the three Lambdas, which then run with their respective (in the Executor's case, highly privileged) IAM roles.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unencrypted/Unrestricted DynamoDB Stream Exposes Optimization History\", \"components\": [\"DynamoDB Optimization History table\", \"DynamoDB Streams\"], \"description\": \"The table has stream: NEW_AND_OLD_IMAGES enabled with no visible consumer-side access restriction defined in this stack. If a future or misconfigured Lambda/Kinesis consumer is attached with overly broad IAM, it could read full before/after images of all optimization decisions, including resource identifiers and configuration changes, aiding further attacks.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SNS Notification Misdirection / Unverified Subscriber\", \"components\": [\"SNS Notifications topic\", \"Action Executor Lambda\", \"Users\"], \"description\": \"The CDK subscribes a hardcoded placeholder email ('your-email@example.com') to the notifications topic; if not corrected before deploy, operational reports about executed cost-optimization actions (including resource details) could be sent to an attacker-controlled or unrelated external address, or simply lost, masking malicious activity.\", \"stride\": [\"Information Disclosure\", \"Repudiation\"]}, {\"name\": \"Overly Permissive CloudWatch PutMetricData Enables Metric/Alert Tampering\", \"components\": [\"Cost Analyzer Lambda\", \"Resource Optimizer Lambda\", \"Action Executor Lambda\", \"Cloudwatch\"], \"description\": \"All three Lambda roles are granted cloudwatch:PutMetricData on resources: '*' with no namespace restriction. A compromised Lambda could inject false metrics into unrelated namespaces to mask malicious activity or trigger/suppress unrelated CloudWatch alarms elsewhere in the account, undermining detection and incident response.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Denial of Service via API Gateway Throttle/Quota Exhaustion\", \"components\": [\"API Gateway Usage Plan\", \"Cost Analyzer Lambda\", \"Resource Optimizer Lambda\", \"Action Executor Lambda\"], \"description\": \"The single API key and usage plan (50 rps, 10k/day quota) is shared across all endpoints; a leaked key allows an attacker to exhaust the daily quota or sustained rate limit, blocking legitimate optimization workflows and notifications and effectively denying service to the real platform users for the remainder of the period.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"EventBridge Default Bus Rule Hijack for Failure Notifications\", \"components\": [\"EventBridge default event bus\", \"sfnFailureRule\", \"SNS Notifications topic\"], \"description\": \"The failure-notification rule listens on the account's default event bus for aws.states events matching the state machine ARN; any entity able to PutEvents on the default bus with a crafted detail (if IAM policy elsewhere is permissive) could spoof fake failure/success notifications or flood the SNS topic, causing alert fatigue that masks real incidents.\", \"stride\": [\"Spoofing\", \"Denial of Service\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 19981,
+    "output_tokens": 6371,
+    "output_tokens_details": {
+     "thinking_tokens": 2592
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 0,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6371,
+      "cache_read_input_tokens": 19981,
+      "cache_creation_input_tokens": 0,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 0
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

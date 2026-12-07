@@ -1,0 +1,312 @@
+{
+ "system": "distributed-graph-processing",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly permissive shared Lambda execution role enables lateral data access",
+   "components": [
+    "GenericLambdaRole",
+    "Processor1/2/3 Lambdas",
+    "AnalyticsFunction Lambda",
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "AnalyticsInsightsBucket"
+   ],
+   "description": "A single IAM role (genericLambdaRole) is attached to all ingestion and analytics Lambdas and is granted read/write on all three S3 buckets plus Kinesis read/write. Compromising any one Lambda (e.g. via a vulnerable dependency in Processor1) gives an attacker read/write access to raw, processed, and insights data far beyond that function's actual need, enabling data exfiltration or tampering across the whole pipeline.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EMR cluster visible-to-all-users with broad instance-profile permissions",
+   "components": [
+    "SparkProcessingCluster (EMR)",
+    "EMRInstanceProfileRole",
+    "AmazonElasticMapReduceforEC2Role managed policy"
+   ],
+   "description": "The EMR cluster is created with visibleToAllUsers: true and its EC2 instance profile uses the broad AWS-managed AmazonElasticMapReduceforEC2Role, which grants wide S3/EC2 permissions beyond the processed-data bucket. Any principal in the account that can see the cluster, or any code executed on an EMR node (e.g. via a malicious Spark step), can leverage the instance profile credentials from IMDS to pivot to other S3 buckets or EC2 resources.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Arbitrary code execution via EMR AddJobFlowSteps / command-runner.jar",
+   "components": [
+    "Step Functions WorkflowOrchestration",
+    "EMRAddStep task",
+    "SparkProcessingCluster",
+    "ProcessedDataBucket (spark job script)"
+   ],
+   "description": "The Step Functions state machine submits a Spark job via command-runner.jar pointing to an S3 script path (your-spark-job.py). If an attacker can write/overwrite that S3 object (e.g. via a misconfigured bucket policy or compromised Lambda with write access to ProcessedDataBucket) or invoke AddJobFlowSteps directly using the state machine's IAM role, they gain arbitrary code execution on the EMR cluster nodes with the instance-profile's EC2 permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly broad Neptune network ingress from entire VPC CIDR",
+   "components": [
+    "NeptuneSG",
+    "GraphDatabaseCluster (Neptune)",
+    "VPC private/isolated subnets"
+   ],
+   "description": "The initial security-group rule allows any resource with an IP in the VPC CIDR to reach Neptune on port 8182, in addition to the more scoped Lambda/EMR rules added later. Any compromised workload placed in the VPC (e.g. a future EC2 instance, a misconfigured container, or a NAT-reachable resource) can directly query or mutate the entire graph database, exposing sensitive relationship data or corrupting graph analytics.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unvalidated ingestion from Mobile Apps and On-prem Systems",
+   "components": [
+    "Mobile Apps",
+    "On-prem Systems",
+    "Processor1/2/3 Lambdas",
+    "Kinesis RealTimeDataStream"
+   ],
+   "description": "The diagram shows Mobile Apps and On-prem Systems sending raw data directly to Processor Lambdas with no API Gateway, WAF, or authentication layer defined in the CDK. An attacker spoofing a mobile client or on-prem system could inject malicious or forged events into Kinesis, poisoning downstream Glue Catalog entries, Neptune graph data, and EMR analytics results.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Kinesis stream lacks server-side encryption",
+   "components": [
+    "RealTimeDataStream (Kinesis)"
+   ],
+   "description": "The kinesis.Stream construct does not specify encryption (encryptionKey/streamEncryption), so data in transit through the real-time stream is stored unencrypted at rest in Kinesis shards. Anyone who gains read access to the stream (e.g. via an overly permissive IAM policy or a leaked role) can read raw event payloads, including potentially sensitive mobile/on-prem data before it ever reaches S3 encryption controls.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 buckets use SSE-S3 instead of customer-managed KMS keys",
+   "components": [
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "AnalyticsInsightsBucket"
+   ],
+   "description": "All three buckets use s3.BucketEncryption.S3_MANAGED rather than a customer-managed KMS key, meaning there is no key policy to scope which principals/roles can decrypt objects and no ability to revoke decrypt access independently of the bucket policy. If an IAM role (e.g. genericLambdaRole or emrInstanceProfileRole) is compromised, the attacker can decrypt and exfiltrate all stored raw, processed, and analytics data without any additional KMS-level barrier.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Glue Crawler role has broad read/write across raw and processed buckets plus Kinesis",
+   "components": [
+    "GlueCrawlerRole",
+    "DataProcessingCrawler",
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "GlueDataCatalogDatabase"
+   ],
+   "description": "The Glue crawler role is granted read on RawDataBucket and read/write on ProcessedDataBucket in addition to the AWSGlueServiceRole managed policy and Kinesis read access. A compromised or maliciously modified crawler configuration could be used to write attacker-controlled schema/table metadata into the Glue Data Catalog, which is then consumed downstream by Neptune and EMR, effectively poisoning the graph-processing pipeline.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EFS file system accessible to any EMR node without access-point/POSIX restrictions",
+   "components": [
+    "GraphFileSystem (EFS)",
+    "emrSg",
+    "EMRInstanceProfileRole"
+   ],
+   "description": "The EFS filesystem is shared via the emrSg security group with full grantReadWrite to the EMR instance profile role and no EFS Access Points or POSIX user/path restrictions configured. Any process running on any EMR core/task node (including a malicious Spark job injected via the AddJobFlowSteps vector) can read or tamper with all data on the shared file system, including other jobs' intermediate output.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Step Functions execution role enables privileged orchestration abuse",
+   "components": [
+    "WorkflowOrchestration (Step Functions)",
+    "analyticsLambda",
+    "emrCluster",
+    "dataProcessingCrawler"
+   ],
+   "description": "The state machine's IAM role is granted glue:StartCrawler, elasticmapreduce:AddJobFlowSteps/DescribeStep/CancelStep, and lambda:InvokeFunction on the analytics function. If an attacker can assume or trigger executions of this state machine (e.g. via an over-permissioned caller or a vulnerability in anything that can start executions), they can trigger crawler runs, submit arbitrary EMR steps, and invoke internal Lambdas on demand, chaining into the EMR code-execution path above.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Neptune cluster lacks explicit IAM data-plane authorization scoping",
+   "components": [
+    "GraphDatabaseCluster (Neptune)",
+    "GenericLambdaRole",
+    "AnalyticsFunction Lambda"
+   ],
+   "description": "IAM auth is enabled on Neptune (iamAuthEnabled: true), but the code comments acknowledge that neptune-db:* permissions need to be added to genericLambdaRole without showing resource-level scoping to the specific cluster ARN. If implemented loosely (wildcard resource), any Lambda assuming this shared role gains full read/write/delete access to the entire graph database rather than least-privilege query access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No VPC endpoints for S3/Kinesis/Glue forces traffic through NAT Gateway",
+   "components": [
+    "VPC",
+    "NAT Gateway",
+    "Lambda functions",
+    "EMR cluster",
+    "processedDataBucket/rawDataBucket"
+   ],
+   "description": "Private subnets route to AWS services via a single NAT Gateway rather than VPC Gateway/Interface Endpoints. This creates an egress path to the public internet from Lambda and EMR nodes, meaning a compromised Lambda or EMR node could exfiltrate data to an attacker-controlled external endpoint rather than being constrained to AWS service traffic only.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "QuickSight dashboard access not managed via IaC",
+   "components": [
+    "Quicksight dashboard",
+    "AnalyticsInsightsBucket"
+   ],
+   "description": "QuickSight data sources, datasets, and row-level security are left as a manual/out-of-band setup per the code comments, with no IaC-enforced permission boundaries. Misconfigured QuickSight sharing (e.g. 'anyone in account' dataset permissions) could expose sensitive analytics/insights derived from the graph data to unauthorized internal users or, via public embedding, external viewers.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EMR and Neptune security groups allow unrestricted outbound traffic",
+   "components": [
+    "neptuneSg",
+    "emrSg",
+    "lambdaSg"
+   ],
+   "description": "All three security groups are created with allowAllOutbound: true. A compromised EMR node, Lambda, or Neptune-adjacent resource can establish outbound connections to any destination/port, facilitating command-and-control callbacks or exfiltration of decrypted graph/processed data to external hosts.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of CloudTrail/audit logging and X-Ray-only tracing limits incident detection",
+   "components": [
+    "WorkflowOrchestration (Step Functions)",
+    "Neptune",
+    "EMR",
+    "S3 buckets"
+   ],
+   "description": "Only Step Functions has tracingEnabled: true; there is no CloudTrail data-event logging, S3 access logging, or Neptune audit logging configured in the stack. Successful attacks on Lambdas, S3 data, or Neptune queries (e.g. graph data exfiltration via IAM auth) would leave minimal forensic trail, delaying detection and enabling repudiation of malicious actions.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Supply-chain risk via local Lambda asset code paths",
+   "components": [
+    "Processor1/2/3 Lambdas",
+    "AnalyticsFunction Lambda",
+    "lambda-handlers/* code assets"
+   ],
+   "description": "Lambda functions are packaged via lambda.Code.fromAsset pointing to local directories (e.g. lambda-handlers/processor1) without any mention of dependency pinning, SCA scanning, or code signing in the pipeline. A compromised build pipeline or a malicious npm dependency bundled into these handlers would execute with the broad genericLambdaRole permissions, directly compromising the data pipeline.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Glue crawler targeting live Kinesis stream can leak schema/samples of sensitive event data",
+   "components": [
+    "DataProcessingCrawler",
+    "RealTimeDataStream (Kinesis)",
+    "GlueDataCatalog"
+   ],
+   "description": "The crawler is configured with a kinesisTargets entry against the real-time stream, causing Glue to sample and infer schema directly from live event data and publish it into the shared Glue Data Catalog. Any principal with Glue Data Catalog read access (broader than those needing raw stream access) can view inferred schemas and potentially sample sensitive field names/values from mobile/on-prem sources.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Denial of Service via single-shard Kinesis stream and single-node EMR master",
+   "components": [
+    "RealTimeDataStream (Kinesis, shardCount:1)",
+    "SparkProcessingCluster masterInstanceGroup (instanceCount:1)"
+   ],
+   "description": "The Kinesis stream is provisioned with only one shard and the EMR cluster with a single, non-HA master node. An attacker (or even a legitimate traffic spike) that floods Processor Lambdas with events can throttle the single Kinesis shard or overload the lone EMR master, halting the entire real-time ingestion and graph-processing pipeline.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 buckets permit non-TLS (HTTP) access by default",
+   "components": [
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "AnalyticsInsightsBucket"
+   ],
+   "description": "None of the S3 bucket definitions include an enforceSSL or explicit bucket policy denying non-HTTPS requests. Data in transit to/from these buckets (raw mobile data, processed graph exports, analytics insights) could be intercepted via a man-in-the-middle if any client or misconfigured service issues plain HTTP requests.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Non-prod auto-delete and short retention enable destructive data loss",
+   "components": [
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "AnalyticsInsightsBucket (autoDeleteObjects, removalPolicy=DESTROY)"
+   ],
+   "description": "In non-prod environments, buckets are set to autoDeleteObjects and removalPolicy DESTROY, and lifecycle rules expire raw data after only 90 days. An attacker who can trigger a stack deletion/update (e.g. via compromised CI/CD or overly broad CloudFormation permissions) could permanently destroy ingested and processed graph data with no recovery path.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"Overly permissive shared Lambda execution role enables lateral data access\",\"components\":[\"GenericLambdaRole\",\"Processor1/2/3 Lambdas\",\"AnalyticsFunction Lambda\",\"RawDataBucket\",\"ProcessedDataBucket\",\"AnalyticsInsightsBucket\"],\"description\":\"A single IAM role (genericLambdaRole) is attached to all ingestion and analytics Lambdas and is granted read/write on all three S3 buckets plus Kinesis read/write. Compromising any one Lambda (e.g. via a vulnerable dependency in Processor1) gives an attacker read/write access to raw, processed, and insights data far beyond that function's actual need, enabling data exfiltration or tampering across the whole pipeline.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"EMR cluster visible-to-all-users with broad instance-profile permissions\",\"components\":[\"SparkProcessingCluster (EMR)\",\"EMRInstanceProfileRole\",\"AmazonElasticMapReduceforEC2Role managed policy\"],\"description\":\"The EMR cluster is created with visibleToAllUsers: true and its EC2 instance profile uses the broad AWS-managed AmazonElasticMapReduceforEC2Role, which grants wide S3/EC2 permissions beyond the processed-data bucket. Any principal in the account that can see the cluster, or any code executed on an EMR node (e.g. via a malicious Spark step), can leverage the instance profile credentials from IMDS to pivot to other S3 buckets or EC2 resources.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Arbitrary code execution via EMR AddJobFlowSteps / command-runner.jar\",\"components\":[\"Step Functions WorkflowOrchestration\",\"EMRAddStep task\",\"SparkProcessingCluster\",\"ProcessedDataBucket (spark job script)\"],\"description\":\"The Step Functions state machine submits a Spark job via command-runner.jar pointing to an S3 script path (your-spark-job.py). If an attacker can write/overwrite that S3 object (e.g. via a misconfigured bucket policy or compromised Lambda with write access to ProcessedDataBucket) or invoke AddJobFlowSteps directly using the state machine's IAM role, they gain arbitrary code execution on the EMR cluster nodes with the instance-profile's EC2 permissions.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Overly broad Neptune network ingress from entire VPC CIDR\",\"components\":[\"NeptuneSG\",\"GraphDatabaseCluster (Neptune)\",\"VPC private/isolated subnets\"],\"description\":\"The initial security-group rule allows any resource with an IP in the VPC CIDR to reach Neptune on port 8182, in addition to the more scoped Lambda/EMR rules added later. Any compromised workload placed in the VPC (e.g. a future EC2 instance, a misconfigured container, or a NAT-reachable resource) can directly query or mutate the entire graph database, exposing sensitive relationship data or corrupting graph analytics.\",\"stride\":[\"Information Disclosure\",\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Unauthenticated/unvalidated ingestion from Mobile Apps and On-prem Systems\",\"components\":[\"Mobile Apps\",\"On-prem Systems\",\"Processor1/2/3 Lambdas\",\"Kinesis RealTimeDataStream\"],\"description\":\"The diagram shows Mobile Apps and On-prem Systems sending raw data directly to Processor Lambdas with no API Gateway, WAF, or authentication layer defined in the CDK. An attacker spoofing a mobile client or on-prem system could inject malicious or forged events into Kinesis, poisoning downstream Glue Catalog entries, Neptune graph data, and EMR analytics results.\",\"stride\":[\"Spoofing\",\"Tampering\"]},{\"name\":\"Kinesis stream lacks server-side encryption\",\"components\":[\"RealTimeDataStream (Kinesis)\"],\"description\":\"The kinesis.Stream construct does not specify encryption (encryptionKey/streamEncryption), so data in transit through the real-time stream is stored unencrypted at rest in Kinesis shards. Anyone who gains read access to the stream (e.g. via an overly permissive IAM policy or a leaked role) can read raw event payloads, including potentially sensitive mobile/on-prem data before it ever reaches S3 encryption controls.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"S3 buckets use SSE-S3 instead of customer-managed KMS keys\",\"components\":[\"RawDataBucket\",\"ProcessedDataBucket\",\"AnalyticsInsightsBucket\"],\"description\":\"All three buckets use s3.BucketEncryption.S3_MANAGED rather than a customer-managed KMS key, meaning there is no key policy to scope which principals/roles can decrypt objects and no ability to revoke decrypt access independently of the bucket policy. If an IAM role (e.g. genericLambdaRole or emrInstanceProfileRole) is compromised, the attacker can decrypt and exfiltrate all stored raw, processed, and analytics data without any additional KMS-level barrier.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Glue Crawler role has broad read/write across raw and processed buckets plus Kinesis\",\"components\":[\"GlueCrawlerRole\",\"DataProcessingCrawler\",\"RawDataBucket\",\"ProcessedDataBucket\",\"GlueDataCatalogDatabase\"],\"description\":\"The Glue crawler role is granted read on RawDataBucket and read/write on ProcessedDataBucket in addition to the AWSGlueServiceRole managed policy and Kinesis read access. A compromised or maliciously modified crawler configuration could be used to write attacker-controlled schema/table metadata into the Glue Data Catalog, which is then consumed downstream by Neptune and EMR, effectively poisoning the graph-processing pipeline.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"EFS file system accessible to any EMR node without access-point/POSIX restrictions\",\"components\":[\"GraphFileSystem (EFS)\",\"emrSg\",\"EMRInstanceProfileRole\"],\"description\":\"The EFS filesystem is shared via the emrSg security group with full grantReadWrite to the EMR instance profile role and no EFS Access Points or POSIX user/path restrictions configured. Any process running on any EMR core/task node (including a malicious Spark job injected via the AddJobFlowSteps vector) can read or tamper with all data on the shared file system, including other jobs' intermediate output.\",\"stride\":[\"Tampering\",\"Information Disclosure\"]},{\"name\":\"Step Functions execution role enables privileged orchestration abuse\",\"components\":[\"WorkflowOrchestration (Step Functions)\",\"analyticsLambda\",\"emrCluster\",\"dataProcessingCrawler\"],\"description\":\"The state machine's IAM role is granted glue:StartCrawler, elasticmapreduce:AddJobFlowSteps/DescribeStep/CancelStep, and lambda:InvokeFunction on the analytics function. If an attacker can assume or trigger executions of this state machine (e.g. via an over-permissioned caller or a vulnerability in anything that can start executions), they can trigger crawler runs, submit arbitrary EMR steps, and invoke internal Lambdas on demand, chaining into the EMR code-execution path above.\",\"stride\":[\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Neptune cluster lacks explicit IAM data-plane authorization scoping\",\"components\":[\"GraphDatabaseCluster (Neptune)\",\"GenericLambdaRole\",\"AnalyticsFunction Lambda\"],\"description\":\"IAM auth is enabled on Neptune (iamAuthEnabled: true), but the code comments acknowledge that neptune-db:* permissions need to be added to genericLambdaRole without showing resource-level scoping to the specific cluster ARN. If implemented loosely (wildcard resource), any Lambda assuming this shared role gains full read/write/delete access to the entire graph database rather than least-privilege query access.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"No VPC endpoints for S3/Kinesis/Glue forces traffic through NAT Gateway\",\"components\":[\"VPC\",\"NAT Gateway\",\"Lambda functions\",\"EMR cluster\",\"processedDataBucket/rawDataBucket\"],\"description\":\"Private subnets route to AWS services via a single NAT Gateway rather than VPC Gateway/Interface Endpoints. This creates an egress path to the public internet from Lambda and EMR nodes, meaning a compromised Lambda or EMR node could exfiltrate data to an attacker-controlled external endpoint rather than being constrained to AWS service traffic only.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"QuickSight dashboard access not managed via IaC\",\"components\":[\"Quicksight dashboard\",\"AnalyticsInsightsBucket\"],\"description\":\"QuickSight data sources, datasets, and row-level security are left as a manual/out-of-band setup per the code comments, with no IaC-enforced permission boundaries. Misconfigured QuickSight sharing (e.g. 'anyone in account' dataset permissions) could expose sensitive analytics/insights derived from the graph data to unauthorized internal users or, via public embedding, external viewers.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"EMR and Neptune security groups allow unrestricted outbound traffic\",\"components\":[\"neptuneSg\",\"emrSg\",\"lambdaSg\"],\"description\":\"All three security groups are created with allowAllOutbound: true. A compromised EMR node, Lambda, or Neptune-adjacent resource can establish outbound connections to any destination/port, facilitating command-and-control callbacks or exfiltration of decrypted graph/processed data to external hosts.\",\"stride\":[\"Information Disclosure\",\"Denial of Service\"]},{\"name\":\"Lack of CloudTrail/audit logging and X-Ray-only tracing limits incident detection\",\"components\":[\"WorkflowOrchestration (Step Functions)\",\"Neptune\",\"EMR\",\"S3 buckets\"],\"description\":\"Only Step Functions has tracingEnabled: true; there is no CloudTrail data-event logging, S3 access logging, or Neptune audit logging configured in the stack. Successful attacks on Lambdas, S3 data, or Neptune queries (e.g. graph data exfiltration via IAM auth) would leave minimal forensic trail, delaying detection and enabling repudiation of malicious actions.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Supply-chain risk via local Lambda asset code paths\",\"components\":[\"Processor1/2/3 Lambdas\",\"AnalyticsFunction Lambda\",\"lambda-handlers/* code assets\"],\"description\":\"Lambda functions are packaged via lambda.Code.fromAsset pointing to local directories (e.g. lambda-handlers/processor1) without any mention of dependency pinning, SCA scanning, or code signing in the pipeline. A compromised build pipeline or a malicious npm dependency bundled into these handlers would execute with the broad genericLambdaRole permissions, directly compromising the data pipeline.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"Glue crawler targeting live Kinesis stream can leak schema/samples of sensitive event data\",\"components\":[\"DataProcessingCrawler\",\"RealTimeDataStream (Kinesis)\",\"GlueDataCatalog\"],\"description\":\"The crawler is configured with a kinesisTargets entry against the real-time stream, causing Glue to sample and infer schema directly from live event data and publish it into the shared Glue Data Catalog. Any principal with Glue Data Catalog read access (broader than those needing raw stream access) can view inferred schemas and potentially sample sensitive field names/values from mobile/on-prem sources.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Denial of Service via single-shard Kinesis stream and single-node EMR master\",\"components\":[\"RealTimeDataStream (Kinesis, shardCount:1)\",\"SparkProcessingCluster masterInstanceGroup (instanceCount:1)\"],\"description\":\"The Kinesis stream is provisioned with only one shard and the EMR cluster with a single, non-HA master node. An attacker (or even a legitimate traffic spike) that floods Processor Lambdas with events can throttle the single Kinesis shard or overload the lone EMR master, halting the entire real-time ingestion and graph-processing pipeline.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"S3 buckets permit non-TLS (HTTP) access by default\",\"components\":[\"RawDataBucket\",\"ProcessedDataBucket\",\"AnalyticsInsightsBucket\"],\"description\":\"None of the S3 bucket definitions include an enforceSSL or explicit bucket policy denying non-HTTPS requests. Data in transit to/from these buckets (raw mobile data, processed graph exports, analytics insights) could be intercepted via a man-in-the-middle if any client or misconfigured service issues plain HTTP requests.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Non-prod auto-delete and short retention enable destructive data loss\",\"components\":[\"RawDataBucket\",\"ProcessedDataBucket\",\"AnalyticsInsightsBucket (autoDeleteObjects, removalPolicy=DESTROY)\"],\"description\":\"In non-prod environments, buckets are set to autoDeleteObjects and removalPolicy DESTROY, and lifecycle rules expire raw data after only 90 days. An attacker who can trigger a stack deletion/update (e.g. via compromised CI/CD or overly broad CloudFormation permissions) could permanently destroy ingested and processed graph data with no recovery path.\",\"stride\":[\"Denial of Service\",\"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11674,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6235,
+    "output_tokens_details": {
+     "thinking_tokens": 1456
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11674,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6235,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11674,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11674
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,265 @@
+{
+ "system": "multi-region-hyperpod",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated/Unenforced API Gateway Access to HyperPod Control Plane",
+   "components": [
+    "APIGateway (HyperPodApi)",
+    "MockIntegration proxy resource",
+    "IAM"
+   ],
+   "description": "The CDK defines the API Gateway with a MockIntegration placeholder and the IAM authorizer code is commented out, so despite the diagram's '2. Authenticate & Authorize' step, no actual IAM/Cognito authorizer is attached to the ANY-method proxy resource. An attacker who discovers the REGIONAL API Gateway URL can invoke it without credentials, and once real backend integration (ALB/VPC Link to EKS) replaces the mock, this gap becomes a direct unauthenticated path into the cluster control plane.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Public Kubernetes API Server Endpoint Exposure",
+   "components": [
+    "EKS Cluster (Primary/Secondary)",
+    "endpointAccess PUBLIC_AND_PRIVATE",
+    "users kubectl path"
+   ],
+   "description": "Both EKS clusters are configured with endpointAccess: PUBLIC_AND_PRIVATE and the diagram shows Data Scientists reaching the Kubernetes API Server directly via kubectl, with no CIDR restriction on the public endpoint in the CDK. An attacker on the internet can attempt credential stuffing, exploit unpatched API-server CVEs, or abuse leaked kubeconfig/IAM tokens to reach the control plane in both us-west-2 and us-east-1 without traversing the API Gateway/WAF path at all.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly Permissive EFS Root Access from Compromised HyperPod Node",
+   "components": [
+    "eksNodeRole",
+    "EFS (efs1/efs2)",
+    "HyperPod EC2 Nodes"
+   ],
+   "description": "The worker node IAM role is granted elasticfilesystem:ClientRootAccess plus ClientWrite on the whole file system ARN with no EFS Access Points or POSIX path restrictions, so any container escape or SSRF against the instance metadata service (IMDS) on a HyperPod node yields root-level read/write to all training data and checkpoints on EFS. This also enables lateral movement between workloads sharing the same node group and file system.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared KMS Key Single Point of Compromise Across Regions",
+   "components": [
+    "SharedKmsKey",
+    "EKS secretsEncryptionKey",
+    "EFS encryption"
+   ],
+   "description": "A single KMS key (sharedKmsKey) is reused for both EKS Kubernetes-secrets encryption and EFS encryption in both the primary and secondary regions. Compromise of any principal with kms:Decrypt on this key (e.g., a leaked node role credential) lets an attacker decrypt Kubernetes secrets and EFS data in both regions simultaneously, collapsing the intended regional isolation into one blast radius.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No WAF Protecting Public API Gateway Endpoint",
+   "components": [
+    "APIGateway (HyperPodApi)",
+    "WAF (imported but unused)"
+   ],
+   "description": "The diagram includes a WAF icon implying L7 protection, but the CDK never creates or associates an aws_wafv2.WebACL with the RestApi stage. The REGIONAL API Gateway endpoint is therefore exposed to the internet with no protection against SQLi/XSS payloads in proxy requests, credential-stuffing bursts, or volumetric L7 DDoS targeting the HyperPod control-plane routing path.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unencrypted/Unauthenticated Cross-Region EFS Sync Channel",
+   "components": [
+    "efs1 (us-west-2)",
+    "efs2 (us-east-1)",
+    "Cross-Region Sync"
+   ],
+   "description": "The diagram shows a direct 'Sync' edge between efs1 and efs2, but the CDK only emits CfnOutputs noting that DataSync or manual scripting must be configured \u2014 no actual replication job, IAM role scoping, or in-transit encryption is defined. If implemented naively (e.g., NFS mount across regions or an over-broad DataSync IAM role), an attacker who compromises one region's VPC/node could intercept or tamper with model/training data replicated to the other region.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Default EKS Cluster-Creator system:masters Privilege Escalation",
+   "components": [
+    "eksClusterRole",
+    "EKS Cluster",
+    "aws-auth ConfigMap"
+   ],
+   "description": "CDK's eks.Cluster construct grants the cluster-creation principal (the deploying CI/CD role or developer identity) implicit system:masters via the default aws-auth mapping, and no explicit RBAC restriction or kubectlRoleArn narrowing is set in the stack. Anyone who can assume the CDK deployment role (e.g., via a compromised CI pipeline) inherits full cluster-admin on both HyperPod EKS clusters, enabling full takeover of workloads, secrets, and node credentials.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IMDS Credential Theft Leading to Node IAM Role Takeover",
+   "components": [
+    "HyperPod EC2 Nodes",
+    "eksNodeRole",
+    "EFS",
+    "ECR"
+   ],
+   "description": "No IMDSv2-enforcement (HttpTokens required) or hop-limit restriction is configured on the managed node group's launch template, so a compromised training container (e.g., via a malicious pip package or poisoned model artifact) can query the EC2 instance metadata service over IMDSv1 to steal the eksNodeRole credentials. These credentials grant ECR pull, CloudWatch write, EFS client access, and EKS CNI permissions, enabling exfiltration or pivoting to other nodes.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly Broad API Gateway IAM Role for Future Backend Integration",
+   "components": [
+    "apiGatewayRole",
+    "IAM"
+   ],
+   "description": "The apiGatewayRole is created with an assumedBy trust for apigateway.amazonaws.com but no attached policies are scoped yet ('Add policies to invoke EKS or other backend services' is a TODO comment), creating risk that whoever completes this integration attaches an overly permissive managed policy (e.g., AdministratorAccess or broad EKS:*) to get something working quickly. If exploited via request smuggling or proxy-path manipulation on the ANY-method resource, this could let an external caller trigger privileged backend actions.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Sensitive Data Leakage via API Gateway Full Request/Response Logging",
+   "components": [
+    "APIGateway deployOptions",
+    "CloudWatch Logs"
+   ],
+   "description": "The API stage is configured with dataTraceEnabled: true and MethodLoggingLevel.INFO, which logs full request and response bodies to CloudWatch Logs for every call through the proxy resource. If data scientists pass API keys, SageMaker credentials, or model/dataset payloads through the proxy, these are persisted in plaintext CloudWatch logs that may be accessible to a broader set of IAM principals than the API itself.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lack of Kubernetes Network Policies Enabling Lateral Movement",
+   "components": [
+    "HyperPod Nodes",
+    "EKS pods",
+    "EFS"
+   ],
+   "description": "No NetworkPolicy, Pod Security Standard, or Calico/Cilium CNI enforcement is defined in the CDK/cluster config, so by default all pods within a HyperPod EKS cluster can communicate with each other and reach the EFS mount and control-plane API freely. An attacker who compromises one training job's pod (e.g., via a malicious dependency) can pivot laterally to other data scientists' pods on the same node group and access their model checkpoints on the shared EFS.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Cross-Region Trust via mainEksCluster Reference Enabling Pivot",
+   "components": [
+    "primaryHyperPod.eksCluster",
+    "SecondaryHyperPod construct",
+    "mainEksCluster prop"
+   ],
+   "description": "The secondary region's RegionalHyperPodResources construct accepts a mainEksCluster reference to the primary cluster, implying some cross-cluster trust or federation relationship (e.g., for the 3a/3b routing in the diagram). If this is later wired into IAM roles or OIDC trust allowing the secondary cluster's service accounts to assume roles trusted by the primary (or vice versa), compromise of one region's workload identity grants an attacker a path to pivot into the other region's cluster.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Unrestricted NAT Gateway Egress Enabling Data Exfiltration",
+   "components": [
+    "primaryVpc/secondaryVpc NAT Gateway",
+    "HyperPod Nodes"
+   ],
+   "description": "Each VPC is provisioned with a single NAT Gateway and private subnets with unrestricted egress (no VPC endpoints for S3/EFS/ECR, no egress security group/NACL restriction, no DNS firewall), so a compromised HyperPod node or training container can establish outbound connections to attacker-controlled C2 servers or exfiltrate proprietary model weights/training data over the internet without detection.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as Availability Bottleneck for Training Workloads",
+   "components": [
+    "NAT Gateway (natGateways: 1)",
+    "Private Subnets",
+    "HyperPod Nodes"
+   ],
+   "description": "Each region's VPC is configured with natGateways: 1 instead of one per AZ, so all egress traffic for image pulls (ECR), CloudWatch logging, and EFS mounting in that region funnels through a single NAT Gateway. An attacker (or an AZ outage) causing this single NAT Gateway to fail or become saturated denies connectivity for the entire region's HyperPod node group, disrupting distributed training jobs.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient Repudiation Controls Due to Missing Caller Identity in API Logs",
+   "components": [
+    "APIGateway",
+    "CloudWatch Logs",
+    "IAM"
+   ],
+   "description": "Because no IAM authorizer or Cognito identity is actually enforced on the API Gateway (MockIntegration placeholder, no authorizer attached), access logs and execution logs cannot attribute individual API calls to specific data scientists' IAM identities. This undermines any audit trail needed to investigate misuse of HyperPod training jobs or detect which identity triggered a malicious kubectl/API action.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Optional EFS Backup Disabled by Default Enables Destructive Ransomware Impact",
+   "components": [
+    "EfsBackupPlan",
+    "enableEfsBackup feature flag",
+    "EFS"
+   ],
+   "description": "EFS backups are only created when the enableEfsBackup context flag is explicitly set to true, otherwise no backup.BackupPlan is provisioned for either region's file system. An attacker with ClientWrite/ClientRootAccess to EFS (per the overly broad node role) could encrypt or delete training datasets and model checkpoints with no backup recovery path if this flag was left at its default (disabled) state.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unvalidated CDK Context Injection for Instance Types and Node Counts",
+   "components": [
+    "cdk.json context",
+    "ec2InstanceTypeString",
+    "hyperPodNodeCount"
+   ],
+   "description": "Values like ec2InstanceType and hyperPodNodeCount are taken directly from cdk.json context with no range/allow-list validation (only the EKS version has a regex check), so a compromised CI/CD pipeline or malicious pull request modifying cdk.json could provision unexpectedly large/expensive GPU instance types or massively scale node counts, causing cost-based denial of service or resource exhaustion against account service quotas.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated/Unenforced API Gateway Access to HyperPod Control Plane\", \"components\": [\"APIGateway (HyperPodApi)\", \"MockIntegration proxy resource\", \"IAM\"], \"description\": \"The CDK defines the API Gateway with a MockIntegration placeholder and the IAM authorizer code is commented out, so despite the diagram's '2. Authenticate & Authorize' step, no actual IAM/Cognito authorizer is attached to the ANY-method proxy resource. An attacker who discovers the REGIONAL API Gateway URL can invoke it without credentials, and once real backend integration (ALB/VPC Link to EKS) replaces the mock, this gap becomes a direct unauthenticated path into the cluster control plane.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Public Kubernetes API Server Endpoint Exposure\", \"components\": [\"EKS Cluster (Primary/Secondary)\", \"endpointAccess PUBLIC_AND_PRIVATE\", \"users kubectl path\"], \"description\": \"Both EKS clusters are configured with endpointAccess: PUBLIC_AND_PRIVATE and the diagram shows Data Scientists reaching the Kubernetes API Server directly via kubectl, with no CIDR restriction on the public endpoint in the CDK. An attacker on the internet can attempt credential stuffing, exploit unpatched API-server CVEs, or abuse leaked kubeconfig/IAM tokens to reach the control plane in both us-west-2 and us-east-1 without traversing the API Gateway/WAF path at all.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Overly Permissive EFS Root Access from Compromised HyperPod Node\", \"components\": [\"eksNodeRole\", \"EFS (efs1/efs2)\", \"HyperPod EC2 Nodes\"], \"description\": \"The worker node IAM role is granted elasticfilesystem:ClientRootAccess plus ClientWrite on the whole file system ARN with no EFS Access Points or POSIX path restrictions, so any container escape or SSRF against the instance metadata service (IMDS) on a HyperPod node yields root-level read/write to all training data and checkpoints on EFS. This also enables lateral movement between workloads sharing the same node group and file system.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Shared KMS Key Single Point of Compromise Across Regions\", \"components\": [\"SharedKmsKey\", \"EKS secretsEncryptionKey\", \"EFS encryption\"], \"description\": \"A single KMS key (sharedKmsKey) is reused for both EKS Kubernetes-secrets encryption and EFS encryption in both the primary and secondary regions. Compromise of any principal with kms:Decrypt on this key (e.g., a leaked node role credential) lets an attacker decrypt Kubernetes secrets and EFS data in both regions simultaneously, collapsing the intended regional isolation into one blast radius.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"No WAF Protecting Public API Gateway Endpoint\", \"components\": [\"APIGateway (HyperPodApi)\", \"WAF (imported but unused)\"], \"description\": \"The diagram includes a WAF icon implying L7 protection, but the CDK never creates or associates an aws_wafv2.WebACL with the RestApi stage. The REGIONAL API Gateway endpoint is therefore exposed to the internet with no protection against SQLi/XSS payloads in proxy requests, credential-stuffing bursts, or volumetric L7 DDoS targeting the HyperPod control-plane routing path.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Unencrypted/Unauthenticated Cross-Region EFS Sync Channel\", \"components\": [\"efs1 (us-west-2)\", \"efs2 (us-east-1)\", \"Cross-Region Sync\"], \"description\": \"The diagram shows a direct 'Sync' edge between efs1 and efs2, but the CDK only emits CfnOutputs noting that DataSync or manual scripting must be configured \u2014 no actual replication job, IAM role scoping, or in-transit encryption is defined. If implemented naively (e.g., NFS mount across regions or an over-broad DataSync IAM role), an attacker who compromises one region's VPC/node could intercept or tamper with model/training data replicated to the other region.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Default EKS Cluster-Creator system:masters Privilege Escalation\", \"components\": [\"eksClusterRole\", \"EKS Cluster\", \"aws-auth ConfigMap\"], \"description\": \"CDK's eks.Cluster construct grants the cluster-creation principal (the deploying CI/CD role or developer identity) implicit system:masters via the default aws-auth mapping, and no explicit RBAC restriction or kubectlRoleArn narrowing is set in the stack. Anyone who can assume the CDK deployment role (e.g., via a compromised CI pipeline) inherits full cluster-admin on both HyperPod EKS clusters, enabling full takeover of workloads, secrets, and node credentials.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"IMDS Credential Theft Leading to Node IAM Role Takeover\", \"components\": [\"HyperPod EC2 Nodes\", \"eksNodeRole\", \"EFS\", \"ECR\"], \"description\": \"No IMDSv2-enforcement (HttpTokens required) or hop-limit restriction is configured on the managed node group's launch template, so a compromised training container (e.g., via a malicious pip package or poisoned model artifact) can query the EC2 instance metadata service over IMDSv1 to steal the eksNodeRole credentials. These credentials grant ECR pull, CloudWatch write, EFS client access, and EKS CNI permissions, enabling exfiltration or pivoting to other nodes.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Overly Broad API Gateway IAM Role for Future Backend Integration\", \"components\": [\"apiGatewayRole\", \"IAM\"], \"description\": \"The apiGatewayRole is created with an assumedBy trust for apigateway.amazonaws.com but no attached policies are scoped yet ('Add policies to invoke EKS or other backend services' is a TODO comment), creating risk that whoever completes this integration attaches an overly permissive managed policy (e.g., AdministratorAccess or broad EKS:*) to get something working quickly. If exploited via request smuggling or proxy-path manipulation on the ANY-method resource, this could let an external caller trigger privileged backend actions.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Sensitive Data Leakage via API Gateway Full Request/Response Logging\", \"components\": [\"APIGateway deployOptions\", \"CloudWatch Logs\"], \"description\": \"The API stage is configured with dataTraceEnabled: true and MethodLoggingLevel.INFO, which logs full request and response bodies to CloudWatch Logs for every call through the proxy resource. If data scientists pass API keys, SageMaker credentials, or model/dataset payloads through the proxy, these are persisted in plaintext CloudWatch logs that may be accessible to a broader set of IAM principals than the API itself.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Lack of Kubernetes Network Policies Enabling Lateral Movement\", \"components\": [\"HyperPod Nodes\", \"EKS pods\", \"EFS\"], \"description\": \"No NetworkPolicy, Pod Security Standard, or Calico/Cilium CNI enforcement is defined in the CDK/cluster config, so by default all pods within a HyperPod EKS cluster can communicate with each other and reach the EFS mount and control-plane API freely. An attacker who compromises one training job's pod (e.g., via a malicious dependency) can pivot laterally to other data scientists' pods on the same node group and access their model checkpoints on the shared EFS.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Cross-Region Trust via mainEksCluster Reference Enabling Pivot\", \"components\": [\"primaryHyperPod.eksCluster\", \"SecondaryHyperPod construct\", \"mainEksCluster prop\"], \"description\": \"The secondary region's RegionalHyperPodResources construct accepts a mainEksCluster reference to the primary cluster, implying some cross-cluster trust or federation relationship (e.g., for the 3a/3b routing in the diagram). If this is later wired into IAM roles or OIDC trust allowing the secondary cluster's service accounts to assume roles trusted by the primary (or vice versa), compromise of one region's workload identity grants an attacker a path to pivot into the other region's cluster.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Unrestricted NAT Gateway Egress Enabling Data Exfiltration\", \"components\": [\"primaryVpc/secondaryVpc NAT Gateway\", \"HyperPod Nodes\"], \"description\": \"Each VPC is provisioned with a single NAT Gateway and private subnets with unrestricted egress (no VPC endpoints for S3/EFS/ECR, no egress security group/NACL restriction, no DNS firewall), so a compromised HyperPod node or training container can establish outbound connections to attacker-controlled C2 servers or exfiltrate proprietary model weights/training data over the internet without detection.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Single NAT Gateway as Availability Bottleneck for Training Workloads\", \"components\": [\"NAT Gateway (natGateways: 1)\", \"Private Subnets\", \"HyperPod Nodes\"], \"description\": \"Each region's VPC is configured with natGateways: 1 instead of one per AZ, so all egress traffic for image pulls (ECR), CloudWatch logging, and EFS mounting in that region funnels through a single NAT Gateway. An attacker (or an AZ outage) causing this single NAT Gateway to fail or become saturated denies connectivity for the entire region's HyperPod node group, disrupting distributed training jobs.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insufficient Repudiation Controls Due to Missing Caller Identity in API Logs\", \"components\": [\"APIGateway\", \"CloudWatch Logs\", \"IAM\"], \"description\": \"Because no IAM authorizer or Cognito identity is actually enforced on the API Gateway (MockIntegration placeholder, no authorizer attached), access logs and execution logs cannot attribute individual API calls to specific data scientists' IAM identities. This undermines any audit trail needed to investigate misuse of HyperPod training jobs or detect which identity triggered a malicious kubectl/API action.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Optional EFS Backup Disabled by Default Enables Destructive Ransomware Impact\", \"components\": [\"EfsBackupPlan\", \"enableEfsBackup feature flag\", \"EFS\"], \"description\": \"EFS backups are only created when the enableEfsBackup context flag is explicitly set to true, otherwise no backup.BackupPlan is provisioned for either region's file system. An attacker with ClientWrite/ClientRootAccess to EFS (per the overly broad node role) could encrypt or delete training datasets and model checkpoints with no backup recovery path if this flag was left at its default (disabled) state.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unvalidated CDK Context Injection for Instance Types and Node Counts\", \"components\": [\"cdk.json context\", \"ec2InstanceTypeString\", \"hyperPodNodeCount\"], \"description\": \"Values like ec2InstanceType and hyperPodNodeCount are taken directly from cdk.json context with no range/allow-list validation (only the EKS version has a regex check), so a compromised CI/CD pipeline or malicious pull request modifying cdk.json could provision unexpectedly large/expensive GPU instance types or massively scale node counts, causing cost-based denial of service or resource exhaustion against account service quotas.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 9511,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5857,
+    "output_tokens_details": {
+     "thinking_tokens": 1564
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 9511,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5857,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 9511,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 9511
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

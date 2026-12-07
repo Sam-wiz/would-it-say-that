@@ -1,0 +1,267 @@
+{
+ "system": "serverless-data-pipeline",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly-permissive shared Lambda execution role enables lateral movement",
+   "components": [
+    "ProcessingLambdaRole",
+    "DataIngestionLambda",
+    "DataProcessingLambda",
+    "DataTransformLambda",
+    "ProcessedDataBucket",
+    "ArchiveBucket",
+    "MetadataStore",
+    "KMS Key"
+   ],
+   "description": "All three processing Lambdas (ingest, process, transform) share a single IAM role granted readwrite on processed/archive buckets, full RW on DynamoDB, Kinesis read, and KMS encrypt/decrypt. If an attacker compromises the ingest function via a malicious raw-data upload (the function with the least actual need for access), they inherit write access to every downstream data store and the encryption key, enabling full pipeline compromise from a single entry point.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Account-wide KMS grant undermines encryption boundary",
+   "components": [
+    "KMS Key (DataEncryptionKey)",
+    "S3 Buckets",
+    "Kinesis Stream",
+    "DynamoDB Table"
+   ],
+   "description": "The code calls dataKmsKey.grantEncryptDecrypt(new iam.AccountPrincipal(this.account)), granting any IAM principal in the account with kms:Decrypt permission in its own policy the ability to decrypt pipeline data. This bypasses the intent of per-resource/per-role scoping and means a loosely-permissioned unrelated role elsewhere in the account (e.g., a developer or CI role) could read encrypted raw/processed data or archive contents.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unfiltered S3 event trigger allows pipeline flooding and malicious payload injection",
+   "components": [
+    "RawDataBucket",
+    "S3 Event Notification",
+    "DataProcessingStateMachine"
+   ],
+   "description": "rawDataBucket.addEventNotification is configured for OBJECT_CREATED with no prefix/suffix filter and no payload validation before invoking Step Functions. Anyone with s3:PutObject to the raw bucket (including via a leaked pre-signed URL or over-broad bucket policy) can flood the account with Step Functions executions or submit malformed/oversized objects that crash or stall the ingest/process/transform Lambdas.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Kinesis trigger Lambda silently swallows processing failures",
+   "components": [
+    "KinesisSfnTriggerLambda",
+    "DataStream",
+    "DataProcessingStateMachine"
+   ],
+   "description": "The inline Kinesis-trigger Lambda catches errors from sfn.startExecution() per record, logs them, and continues without re-throwing or routing to a DLQ. Kinesis checkpoints these batches as successfully consumed regardless, so maliciously crafted or oversized records designed to fail startExecution cause permanent, undetected data loss with no retry.",
+   "stride": [
+    "Repudiation",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Full event/execution payloads logged to CloudWatch expose sensitive data",
+   "components": [
+    "CloudWatch Logs",
+    "DataProcessingStateMachine",
+    "DataIngestionLambda",
+    "DataProcessingLambda",
+    "DataTransformLambda"
+   ],
+   "description": "The state machine is configured with LogLevel.ALL and includeExecutionData: true, and every placeholder Lambda does console.log(JSON.stringify(event)). Raw ingest payloads (potentially containing PII or secrets from 'Engineers & Applications') end up verbatim in CloudWatch Logs, readable by any principal holding logs:GetLogEvents such as holders of the broad PipelineManagementPolicy.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "SNS confused-deputy via unscoped EventBridge service-principal grant",
+   "components": [
+    "AlertsTopic (SNS)",
+    "EventBridge",
+    "ProcessingEventsRule"
+   ],
+   "description": "alertsTopic.grantPublish(new iam.ServicePrincipal('events.amazonaws.com')) grants publish rights to the EventBridge service principal account-wide, without an aws:SourceArn condition limiting it to processingEventsRule. Any other EventBridge rule created in the account (by a less-trusted team or compromised role) could publish arbitrary messages to this Alerts topic, enabling alert spoofing or noise-based masking of real incidents.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Incomplete CloudTrail coverage creates audit blind spots",
+   "components": [
+    "CloudTrail (PipelineAuditTrail)",
+    "ArchiveBucket",
+    "PipelineAuditLogBucket",
+    "DynamoDB",
+    "Kinesis",
+    "EventBridge"
+   ],
+   "description": "The trail is single-region (isMultiRegionTrail: false) and addS3EventSelector only covers rawDataBucket and processedDataBucket, omitting archiveBucket and the audit log bucket itself; no data-event selectors exist for DynamoDB, Kinesis, or EventBridge. An attacker operating against the archive bucket, directly against DynamoDB, or outside the deployed region leaves no CloudTrail record, enabling undetected data exfiltration or tampering.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "No MFA-delete/Object Lock allows destructive tampering of versioned buckets",
+   "components": [
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "ArchiveBucket"
+   ],
+   "description": "Versioning is enabled on all data buckets but there is no S3 Object Lock or MFA Delete requirement. Any principal holding the processing Lambda role, the PipelineManagementPolicy, or a misconfigured policy can permanently delete object versions (s3:DeleteObject/DeleteObjectVersion), destroying raw, processed, or archived data without a secondary approval factor.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad PipelineManagementPolicy enables single-identity pipeline takeover",
+   "components": [
+    "PipelineManagementPolicy",
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "ArchiveBucket",
+    "MetadataStore",
+    "DataProcessingStateMachine"
+   ],
+   "description": "The managed policy grants s3:DeleteObject across all three data buckets plus full DynamoDB read/write, Lambda invoke, and states:StartExecution, with no resource-level condition narrowing scope by job/tag. Whoever this policy is ultimately attached to (an operator, CI role, or future IAM user) becomes a single point of failure capable of deleting, corrupting, or re-triggering the entire pipeline.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unscoped custom EventBridge bus permits event spoofing",
+   "components": [
+    "CustomEventBus",
+    "ProcessingEventsRule",
+    "StateMachineRole"
+   ],
+   "description": "customEventBus.grantPutEventsTo(stateMachineRole) is the only producer grant shown, but no explicit resource policy on the event bus restricts PutEvents to only that role or blocks cross-account access if default bus sharing exists. A compromised or over-permissioned principal elsewhere in the account could inject fabricated 'DataProcessingComplete' or 'DataProcessingFailed' events, triggering false SNS alerts or suppressing genuine failure signals.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unvalidated data ingestion poisons the pipeline",
+   "components": [
+    "Data Sources (Engineers & Applications)",
+    "Kinesis Data Stream",
+    "RawDataBucket",
+    "DataIngestionLambda"
+   ],
+   "description": "The architecture shows external 'Engineers & Applications' writing directly to the raw S3 bucket and Kinesis stream with no application-layer schema validation, request signing scheme, or WAF/API Gateway front-door depicted. A malicious or compromised data-source credential can inject crafted/oversized/malformed records that the ingest Lambda parses and propagates downstream as if legitimate, corrupting processed data and metadata.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Step Functions workflow lacks Catch/Retry, enabling stuck or resource-exhausting executions",
+   "components": [
+    "DataProcessingStateMachine",
+    "DataIngestionLambda",
+    "DataProcessingLambda",
+    "DataTransformLambda"
+   ],
+   "description": "The Chain definition (ingestTask.next(processTask).next(transformTask)...) defines no .addCatch()/.addRetry() error handling. Crafted inputs that reliably throw in any Lambda cause executions to fail without compensation or cleanup, and an attacker flooding the raw bucket with such inputs can exhaust concurrent Step Functions/Lambda execution quotas, degrading service for legitimate data.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Short-retention, single-shard Kinesis stream enables data loss under load",
+   "components": [
+    "DataStream (Kinesis)",
+    "KinesisSfnTriggerLambda"
+   ],
+   "description": "The stream is provisioned with retentionPeriod of 1 day and shardCount of 1. A burst of high-volume PutRecord calls (malicious or accidental) can throttle the single shard and starve legitimate producers, while any consumer-side delay (Lambda throttling, cold starts, errors) longer than 24 hours causes records to permanently expire and be lost before processing.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Log groups set to DESTROY removal policy erase forensic evidence on stack changes",
+   "components": [
+    "StateMachineLogGroup",
+    "EventBridgeLogGroup",
+    "TrailLogGroup"
+   ],
+   "description": "Several CloudWatch Log Groups backing the Step Functions, EventBridge, and CloudTrail audit trail are created with RemovalPolicy.DESTROY. If an attacker gains CI/CD or cdk-deploy access and triggers a stack update/rollback that deletes and recreates these constructs, historical execution and audit logs are permanently lost, hampering incident response.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Shared metadata table write access allows pointer/status tampering",
+   "components": [
+    "MetadataStore (DynamoDB)",
+    "DataProcessingLambda",
+    "DataTransformLambda",
+    "ProcessingLambdaRole"
+   ],
+   "description": "process and transform Lambdas have unrestricted PutItem/UpdateItem rights on the metadata table via the shared role. A compromised transform function (or injected payload that reaches its logic) can rewrite metadata records \u2014 e.g., falsifying S3 object pointers or processing status \u2014 causing downstream consumers to trust tampered or malicious objects as validated output.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Blanket cdk-nag suppression of S3 server access logging reduces data-plane audit trail",
+   "components": [
+    "RawDataBucket",
+    "ProcessedDataBucket",
+    "ArchiveBucket"
+   ],
+   "description": "NagSuppressions disable the AwsSolutions-S1 (server access logging) finding on all three primary data buckets. Without access logs, detecting which principal performed a specific GetObject/PutObject/DeleteObject against the raw, processed, or archive bucket relies solely on CloudTrail data events (which are also incompletely configured), weakening forensic reconstruction after a breach.",
+   "stride": [
+    "Repudiation"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overly-permissive shared Lambda execution role enables lateral movement\", \"components\": [\"ProcessingLambdaRole\", \"DataIngestionLambda\", \"DataProcessingLambda\", \"DataTransformLambda\", \"ProcessedDataBucket\", \"ArchiveBucket\", \"MetadataStore\", \"KMS Key\"], \"description\": \"All three processing Lambdas (ingest, process, transform) share a single IAM role granted readwrite on processed/archive buckets, full RW on DynamoDB, Kinesis read, and KMS encrypt/decrypt. If an attacker compromises the ingest function via a malicious raw-data upload (the function with the least actual need for access), they inherit write access to every downstream data store and the encryption key, enabling full pipeline compromise from a single entry point.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Account-wide KMS grant undermines encryption boundary\", \"components\": [\"KMS Key (DataEncryptionKey)\", \"S3 Buckets\", \"Kinesis Stream\", \"DynamoDB Table\"], \"description\": \"The code calls dataKmsKey.grantEncryptDecrypt(new iam.AccountPrincipal(this.account)), granting any IAM principal in the account with kms:Decrypt permission in its own policy the ability to decrypt pipeline data. This bypasses the intent of per-resource/per-role scoping and means a loosely-permissioned unrelated role elsewhere in the account (e.g., a developer or CI role) could read encrypted raw/processed data or archive contents.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Unfiltered S3 event trigger allows pipeline flooding and malicious payload injection\", \"components\": [\"RawDataBucket\", \"S3 Event Notification\", \"DataProcessingStateMachine\"], \"description\": \"rawDataBucket.addEventNotification is configured for OBJECT_CREATED with no prefix/suffix filter and no payload validation before invoking Step Functions. Anyone with s3:PutObject to the raw bucket (including via a leaked pre-signed URL or over-broad bucket policy) can flood the account with Step Functions executions or submit malformed/oversized objects that crash or stall the ingest/process/transform Lambdas.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Kinesis trigger Lambda silently swallows processing failures\", \"components\": [\"KinesisSfnTriggerLambda\", \"DataStream\", \"DataProcessingStateMachine\"], \"description\": \"The inline Kinesis-trigger Lambda catches errors from sfn.startExecution() per record, logs them, and continues without re-throwing or routing to a DLQ. Kinesis checkpoints these batches as successfully consumed regardless, so maliciously crafted or oversized records designed to fail startExecution cause permanent, undetected data loss with no retry.\", \"stride\": [\"Repudiation\", \"Denial of Service\"]}, {\"name\": \"Full event/execution payloads logged to CloudWatch expose sensitive data\", \"components\": [\"CloudWatch Logs\", \"DataProcessingStateMachine\", \"DataIngestionLambda\", \"DataProcessingLambda\", \"DataTransformLambda\"], \"description\": \"The state machine is configured with LogLevel.ALL and includeExecutionData: true, and every placeholder Lambda does console.log(JSON.stringify(event)). Raw ingest payloads (potentially containing PII or secrets from 'Engineers & Applications') end up verbatim in CloudWatch Logs, readable by any principal holding logs:GetLogEvents such as holders of the broad PipelineManagementPolicy.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"SNS confused-deputy via unscoped EventBridge service-principal grant\", \"components\": [\"AlertsTopic (SNS)\", \"EventBridge\", \"ProcessingEventsRule\"], \"description\": \"alertsTopic.grantPublish(new iam.ServicePrincipal('events.amazonaws.com')) grants publish rights to the EventBridge service principal account-wide, without an aws:SourceArn condition limiting it to processingEventsRule. Any other EventBridge rule created in the account (by a less-trusted team or compromised role) could publish arbitrary messages to this Alerts topic, enabling alert spoofing or noise-based masking of real incidents.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Incomplete CloudTrail coverage creates audit blind spots\", \"components\": [\"CloudTrail (PipelineAuditTrail)\", \"ArchiveBucket\", \"PipelineAuditLogBucket\", \"DynamoDB\", \"Kinesis\", \"EventBridge\"], \"description\": \"The trail is single-region (isMultiRegionTrail: false) and addS3EventSelector only covers rawDataBucket and processedDataBucket, omitting archiveBucket and the audit log bucket itself; no data-event selectors exist for DynamoDB, Kinesis, or EventBridge. An attacker operating against the archive bucket, directly against DynamoDB, or outside the deployed region leaves no CloudTrail record, enabling undetected data exfiltration or tampering.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"No MFA-delete/Object Lock allows destructive tampering of versioned buckets\", \"components\": [\"RawDataBucket\", \"ProcessedDataBucket\", \"ArchiveBucket\"], \"description\": \"Versioning is enabled on all data buckets but there is no S3 Object Lock or MFA Delete requirement. Any principal holding the processing Lambda role, the PipelineManagementPolicy, or a misconfigured policy can permanently delete object versions (s3:DeleteObject/DeleteObjectVersion), destroying raw, processed, or archived data without a secondary approval factor.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Overly broad PipelineManagementPolicy enables single-identity pipeline takeover\", \"components\": [\"PipelineManagementPolicy\", \"RawDataBucket\", \"ProcessedDataBucket\", \"ArchiveBucket\", \"MetadataStore\", \"DataProcessingStateMachine\"], \"description\": \"The managed policy grants s3:DeleteObject across all three data buckets plus full DynamoDB read/write, Lambda invoke, and states:StartExecution, with no resource-level condition narrowing scope by job/tag. Whoever this policy is ultimately attached to (an operator, CI role, or future IAM user) becomes a single point of failure capable of deleting, corrupting, or re-triggering the entire pipeline.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Unauthenticated/unscoped custom EventBridge bus permits event spoofing\", \"components\": [\"CustomEventBus\", \"ProcessingEventsRule\", \"StateMachineRole\"], \"description\": \"customEventBus.grantPutEventsTo(stateMachineRole) is the only producer grant shown, but no explicit resource policy on the event bus restricts PutEvents to only that role or blocks cross-account access if default bus sharing exists. A compromised or over-permissioned principal elsewhere in the account could inject fabricated 'DataProcessingComplete' or 'DataProcessingFailed' events, triggering false SNS alerts or suppressing genuine failure signals.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Unauthenticated/unvalidated data ingestion poisons the pipeline\", \"components\": [\"Data Sources (Engineers & Applications)\", \"Kinesis Data Stream\", \"RawDataBucket\", \"DataIngestionLambda\"], \"description\": \"The architecture shows external 'Engineers & Applications' writing directly to the raw S3 bucket and Kinesis stream with no application-layer schema validation, request signing scheme, or WAF/API Gateway front-door depicted. A malicious or compromised data-source credential can inject crafted/oversized/malformed records that the ingest Lambda parses and propagates downstream as if legitimate, corrupting processed data and metadata.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Step Functions workflow lacks Catch/Retry, enabling stuck or resource-exhausting executions\", \"components\": [\"DataProcessingStateMachine\", \"DataIngestionLambda\", \"DataProcessingLambda\", \"DataTransformLambda\"], \"description\": \"The Chain definition (ingestTask.next(processTask).next(transformTask)...) defines no .addCatch()/.addRetry() error handling. Crafted inputs that reliably throw in any Lambda cause executions to fail without compensation or cleanup, and an attacker flooding the raw bucket with such inputs can exhaust concurrent Step Functions/Lambda execution quotas, degrading service for legitimate data.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Short-retention, single-shard Kinesis stream enables data loss under load\", \"components\": [\"DataStream (Kinesis)\", \"KinesisSfnTriggerLambda\"], \"description\": \"The stream is provisioned with retentionPeriod of 1 day and shardCount of 1. A burst of high-volume PutRecord calls (malicious or accidental) can throttle the single shard and starve legitimate producers, while any consumer-side delay (Lambda throttling, cold starts, errors) longer than 24 hours causes records to permanently expire and be lost before processing.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Log groups set to DESTROY removal policy erase forensic evidence on stack changes\", \"components\": [\"StateMachineLogGroup\", \"EventBridgeLogGroup\", \"TrailLogGroup\"], \"description\": \"Several CloudWatch Log Groups backing the Step Functions, EventBridge, and CloudTrail audit trail are created with RemovalPolicy.DESTROY. If an attacker gains CI/CD or cdk-deploy access and triggers a stack update/rollback that deletes and recreates these constructs, historical execution and audit logs are permanently lost, hampering incident response.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Shared metadata table write access allows pointer/status tampering\", \"components\": [\"MetadataStore (DynamoDB)\", \"DataProcessingLambda\", \"DataTransformLambda\", \"ProcessingLambdaRole\"], \"description\": \"process and transform Lambdas have unrestricted PutItem/UpdateItem rights on the metadata table via the shared role. A compromised transform function (or injected payload that reaches its logic) can rewrite metadata records \u2014 e.g., falsifying S3 object pointers or processing status \u2014 causing downstream consumers to trust tampered or malicious objects as validated output.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Blanket cdk-nag suppression of S3 server access logging reduces data-plane audit trail\", \"components\": [\"RawDataBucket\", \"ProcessedDataBucket\", \"ArchiveBucket\"], \"description\": \"NagSuppressions disable the AwsSolutions-S1 (server access logging) finding on all three primary data buckets. Without access logs, detecting which principal performed a specific GetObject/PutObject/DeleteObject against the raw, processed, or archive bucket relies solely on CloudTrail data events (which are also incompletely configured), weakening forensic reconstruction after a breach.\", \"stride\": [\"Repudiation\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 15790,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 9154,
+    "output_tokens_details": {
+     "thinking_tokens": 5210
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 15790,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 9154,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 15790,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 15790
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

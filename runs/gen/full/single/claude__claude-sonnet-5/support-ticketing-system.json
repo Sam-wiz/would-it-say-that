@@ -1,0 +1,262 @@
+{
+ "system": "support-ticketing-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Authentication bypass via stub Lambda authorizer",
+   "components": [
+    "ApiAuthLambda (TokenAuthorizer)",
+    "API Gateway (SupportApi)",
+    "/tickets",
+    "/tickets-async"
+   ],
+   "description": "The CDK defines 'ApiTokenAuthorizer' with an inline Lambda whose handler unconditionally returns {isAuthorized: true, principalId: 'user'} regardless of the Authorization header supplied. Any caller reaching the API Gateway endpoints for POST /tickets or /tickets-async is treated as authenticated, completely defeating the 'Identity Center / SSO' control shown in the architecture diagram.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Frontend EC2 fleet directly internet-exposed, bypassing API Gateway/authn",
+   "components": [
+    "FrontendASG (EC2)",
+    "FrontendSg"
+   ],
+   "description": "FrontendSg allows 0.0.0.0/0 on ports 80/443 and the Auto Scaling Group is launched in public subnets, so customers/attackers can reach the frontend EC2 instances directly instead of going through API Gateway and the (nominal) Identity Center authorizer. This creates an unauthenticated path to the application tier and a direct attack surface for exploitation of the web server/app code.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Over-privileged shared IAM execution roles enable lateral movement",
+   "components": [
+    "lambdaExecutionRole",
+    "TicketCreatorLambda",
+    "TicketUpdaterLambda",
+    "NotificationHandlerLambda",
+    "EcsTaskRole",
+    "TicketStore (DynamoDB)",
+    "AttachmentStore (S3)"
+   ],
+   "description": "All three ticket Lambdas share a single lambdaExecutionRole with grantReadWriteData on the entire TicketStore table and KMS encrypt/decrypt, and the ECS task role similarly has full read/write on both the DynamoDB table and S3 attachment bucket plus DB connect. Compromising any one function (e.g. via a vulnerable dependency in Notification Handler) gives an attacker full read/write/exfiltration rights over all ticket data and attachments, not just the data that function needs.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Wide-open CORS with no WAF on public API",
+   "components": [
+    "API Gateway (SupportApi)",
+    "defaultCorsPreflightOptions"
+   ],
+   "description": "defaultCorsPreflightOptions sets allowOrigins to Cors.ALL_ORIGINS with all methods/headers, and no AWS WAF WebACL is attached to the REST API. A malicious site can make authenticated cross-origin requests using a victim's bearer token/cookie, and the API is unprotected against SQLi/NoSQLi, credential stuffing, or bot scraping of ticket data.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unvalidated message injection via direct SQS integration",
+   "components": [
+    "API Gateway /tickets-async",
+    "sqsIntegration (AwsIntegration)",
+    "TicketQueue (SQS)",
+    "Ticket Creator/Updater Lambdas"
+   ],
+   "description": "The AwsIntegration maps the raw API Gateway request body directly to MessageBody with Action=SendMessage and no schema/model validation, so any caller (especially combined with the broken authorizer) can inject arbitrary payloads straight into TicketQueue. These attacker-controlled messages are consumed by the ticket-handler Lambdas and written to DynamoDB/forwarded to notifications without sanitization.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "EventBridge event spoofing to trigger notification spam/phishing",
+   "components": [
+    "AppEventBus (EventBridge)",
+    "NotificationRule",
+    "NotificationHandlerLambda",
+    "NotificationsTopic (SNS)"
+   ],
+   "description": "eventBus.grantPutEventsTo(lambdaExecutionRole) gives broad PutEvents rights, and the rule simply matches on source 'custom.ticketing' / detail-type 'TicketCreated'/'TicketUpdated' with no further authorization or signing. Any compromised principal holding lambdaExecutionRole (or any other identity granted PutEvents on this bus) can forge these events to trigger NotificationHandlerLambda and send arbitrary SNS notifications (e.g., phishing messages) to subscribed customers/staff.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "IMDS credential theft via SSRF on frontend EC2",
+   "components": [
+    "FrontendASG (EC2)",
+    "latestAmazonLinux2 AMI"
+   ],
+   "description": "The AutoScalingGroup does not set requireImdsv2 or httpTokens on its LaunchTemplate, and the instances sit behind an internet-facing SG. An SSRF or RCE vulnerability in the frontend application (reachable directly per the public-exposure threat above) lets an attacker query 169.254.169.254 for IMDSv1 and steal the instance's IAM role temporary credentials.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Untrusted/unpinned container image for backend Fargate service",
+   "components": [
+    "BackendService (ecs_patterns.ApplicationLoadBalancedFargateService)",
+    "ecs.ContainerImage.fromRegistry('amazon/amazon-ecs-sample')"
+   ],
+   "description": "The ticket-processing backend pulls an unpinned public sample image by tag from a public registry with no image scanning, signature verification, or digest pinning configured. A registry-side tag mutation or typosquat/supply-chain compromise would let an attacker run arbitrary code inside the backend task, which holds broad DynamoDB/S3/RDS access.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Single shared CMK encrypts all data stores, widening blast radius",
+   "components": [
+    "DataEncryptionKey (KMS)",
+    "TicketStore (DynamoDB)",
+    "AttachmentStore (S3)",
+    "UserDatabase (RDS)",
+    "TicketQueue (SQS)",
+    "NotificationsTopic (SNS)"
+   ],
+   "description": "One customer-managed key is reused across DynamoDB, S3, RDS, SQS, and SNS, and grantEncryptDecrypt is given broadly to both lambdaExecutionRole and ecsTaskRole. Compromise of either role, or key-policy misconfiguration, lets an attacker decrypt ticket data, PII in RDS, attachments, and queued/notified messages all at once instead of being limited to one data domain.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Verbose API Gateway logging captures sensitive ticket/PII data in CloudWatch",
+   "components": [
+    "API Gateway deployOptions (dataTraceEnabled: true, loggingLevel: INFO)",
+    "Cloudwatch Logs"
+   ],
+   "description": "dataTraceEnabled: true causes full request and response bodies (which may include customer PII, attachment metadata, or auth headers) to be written to CloudWatch Logs for every stage. These logs typically aren't encrypted with the same CMK as the data stores and may be readable by any principal with logs:GetLogEvents, creating an incidental data-exfiltration channel.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No API Gateway throttling enables ticket/queue flooding DoS",
+   "components": [
+    "API Gateway (SupportApi)",
+    "TicketQueue (SQS)",
+    "backend_service (ECS Fargate)"
+   ],
+   "description": "No UsagePlan, throttling, or per-client rate limits are configured on the REST API's POST /tickets or /tickets-async methods. An attacker (aided by the broken authorizer) can flood the endpoints to exhaust ECS Fargate capacity, drive SQS/DynamoDB costs, or trip the queue-depth alarm while legitimate tickets are delayed or dropped after 5 retries into the DLQ.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Internal ALB reachability gap forces insecure workaround exposure",
+   "components": [
+    "BackendService ALB (publicLoadBalancer: false)",
+    "backendIntegration (apigateway.HttpIntegration)",
+    "backendSg"
+   ],
+   "description": "API Gateway's HttpIntegration calls the internal ALB's DNS name directly with vpcLink left undefined, meaning the integration cannot actually reach the private ALB from outside the VPC. In practice this forces operators to either stand up a VPC Link improperly or make the ALB/backendSg public to fix connectivity, defeating the intended 'internal-only' network segmentation of the Ticket Processing service.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "S3 attachment bucket tampering/deletion via broad task role, no object lock",
+   "components": [
+    "AttachmentStore (S3)",
+    "ecsTaskRole",
+    "autoDeleteObjects"
+   ],
+   "description": "ecsTaskRole has full grantReadWrite on AttachmentStore, versioning is enabled but there is no S3 Object Lock or MFA-delete, and autoDeleteObjects is true outside prod. An attacker who compromises the ECS task (e.g., via the untrusted container image threat) can overwrite or delete customer-submitted attachments (evidence, screenshots) with no durable recovery path in non-prod and limited protection in prod.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "RDS credentials exposure through task environment and IAM",
+   "components": [
+    "UserDatabase (RDS)",
+    "BackendService task environment variables",
+    "ecsTaskRole"
+   ],
+   "description": "The Fargate task is configured with USER_DB_HOST/PORT/NAME as plaintext environment variables and ecsTaskRole is granted grantConnect for IAM database authentication; if the application additionally relies on the RDS-managed master secret (auto-created in Secrets Manager), any role with secretsmanager:GetSecretValue and kms:Decrypt on the shared CMK can retrieve full database credentials. Combined with the backend task's broad permissions, a single compromised container can pivot to direct, persistent database access.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Architecture/diagram vs implementation drift misrepresents SSO control",
+   "components": [
+    "identity_center (IdentityAndAccessManagementIam in diagram)",
+    "ApiAuthLambda / TokenAuthorizer (actual CDK)"
+   ],
+   "description": "The diagram depicts a dedicated 'Identity Center' component implying AWS IAM Identity Center/SSO enforces authentication before requests reach the frontend, but the actual CDK only wires in a placeholder Lambda authorizer that always authorizes. This documentation-reality gap can lead reviewers/auditors to sign off on a security control that does not exist in the deployed system, delaying detection of the real authentication bypass.",
+   "stride": [
+    "Repudiation",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "No network isolation (VPC endpoints) for data-plane calls from private subnets",
+   "components": [
+    "TicketStore (DynamoDB)",
+    "AttachmentStore (S3)",
+    "SystemsManagerParameterStore",
+    "VPC (SupportVpc)"
+   ],
+   "description": "Backend ECS tasks and Lambdas in private subnets reach DynamoDB, S3, and SSM Parameter Store over NAT/internet routes instead of VPC Gateway/Interface Endpoints. This increases the egress attack surface for data exfiltration (traffic leaving the VPC boundary) and removes the ability to enforce endpoint policies restricting which bucket/table ARNs are reachable from the backend network.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [\n  {\"name\": \"Authentication bypass via stub Lambda authorizer\", \"components\": [\"ApiAuthLambda (TokenAuthorizer)\", \"API Gateway (SupportApi)\", \"/tickets\", \"/tickets-async\"], \"description\": \"The CDK defines 'ApiTokenAuthorizer' with an inline Lambda whose handler unconditionally returns {isAuthorized: true, principalId: 'user'} regardless of the Authorization header supplied. Any caller reaching the API Gateway endpoints for POST /tickets or /tickets-async is treated as authenticated, completely defeating the 'Identity Center / SSO' control shown in the architecture diagram.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]},\n  {\"name\": \"Frontend EC2 fleet directly internet-exposed, bypassing API Gateway/authn\", \"components\": [\"FrontendASG (EC2)\", \"FrontendSg\"], \"description\": \"FrontendSg allows 0.0.0.0/0 on ports 80/443 and the Auto Scaling Group is launched in public subnets, so customers/attackers can reach the frontend EC2 instances directly instead of going through API Gateway and the (nominal) Identity Center authorizer. This creates an unauthenticated path to the application tier and a direct attack surface for exploitation of the web server/app code.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Denial of Service\"]},\n  {\"name\": \"Over-privileged shared IAM execution roles enable lateral movement\", \"components\": [\"lambdaExecutionRole\", \"TicketCreatorLambda\", \"TicketUpdaterLambda\", \"NotificationHandlerLambda\", \"EcsTaskRole\", \"TicketStore (DynamoDB)\", \"AttachmentStore (S3)\"], \"description\": \"All three ticket Lambdas share a single lambdaExecutionRole with grantReadWriteData on the entire TicketStore table and KMS encrypt/decrypt, and the ECS task role similarly has full read/write on both the DynamoDB table and S3 attachment bucket plus DB connect. Compromising any one function (e.g. via a vulnerable dependency in Notification Handler) gives an attacker full read/write/exfiltration rights over all ticket data and attachments, not just the data that function needs.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\", \"Tampering\"]},\n  {\"name\": \"Wide-open CORS with no WAF on public API\", \"components\": [\"API Gateway (SupportApi)\", \"defaultCorsPreflightOptions\"], \"description\": \"defaultCorsPreflightOptions sets allowOrigins to Cors.ALL_ORIGINS with all methods/headers, and no AWS WAF WebACL is attached to the REST API. A malicious site can make authenticated cross-origin requests using a victim's bearer token/cookie, and the API is unprotected against SQLi/NoSQLi, credential stuffing, or bot scraping of ticket data.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]},\n  {\"name\": \"Unauthenticated/unvalidated message injection via direct SQS integration\", \"components\": [\"API Gateway /tickets-async\", \"sqsIntegration (AwsIntegration)\", \"TicketQueue (SQS)\", \"Ticket Creator/Updater Lambdas\"], \"description\": \"The AwsIntegration maps the raw API Gateway request body directly to MessageBody with Action=SendMessage and no schema/model validation, so any caller (especially combined with the broken authorizer) can inject arbitrary payloads straight into TicketQueue. These attacker-controlled messages are consumed by the ticket-handler Lambdas and written to DynamoDB/forwarded to notifications without sanitization.\", \"stride\": [\"Tampering\", \"Spoofing\"]},\n  {\"name\": \"EventBridge event spoofing to trigger notification spam/phishing\", \"components\": [\"AppEventBus (EventBridge)\", \"NotificationRule\", \"NotificationHandlerLambda\", \"NotificationsTopic (SNS)\"], \"description\": \"eventBus.grantPutEventsTo(lambdaExecutionRole) gives broad PutEvents rights, and the rule simply matches on source 'custom.ticketing' / detail-type 'TicketCreated'/'TicketUpdated' with no further authorization or signing. Any compromised principal holding lambdaExecutionRole (or any other identity granted PutEvents on this bus) can forge these events to trigger NotificationHandlerLambda and send arbitrary SNS notifications (e.g., phishing messages) to subscribed customers/staff.\", \"stride\": [\"Spoofing\", \"Tampering\"]},\n  {\"name\": \"IMDS credential theft via SSRF on frontend EC2\", \"components\": [\"FrontendASG (EC2)\", \"latestAmazonLinux2 AMI\"], \"description\": \"The AutoScalingGroup does not set requireImdsv2 or httpTokens on its LaunchTemplate, and the instances sit behind an internet-facing SG. An SSRF or RCE vulnerability in the frontend application (reachable directly per the public-exposure threat above) lets an attacker query 169.254.169.254 for IMDSv1 and steal the instance's IAM role temporary credentials.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]},\n  {\"name\": \"Untrusted/unpinned container image for backend Fargate service\", \"components\": [\"BackendService (ecs_patterns.ApplicationLoadBalancedFargateService)\", \"ecs.ContainerImage.fromRegistry('amazon/amazon-ecs-sample')\"], \"description\": \"The ticket-processing backend pulls an unpinned public sample image by tag from a public registry with no image scanning, signature verification, or digest pinning configured. A registry-side tag mutation or typosquat/supply-chain compromise would let an attacker run arbitrary code inside the backend task, which holds broad DynamoDB/S3/RDS access.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]},\n  {\"name\": \"Single shared CMK encrypts all data stores, widening blast radius\", \"components\": [\"DataEncryptionKey (KMS)\", \"TicketStore (DynamoDB)\", \"AttachmentStore (S3)\", \"UserDatabase (RDS)\", \"TicketQueue (SQS)\", \"NotificationsTopic (SNS)\"], \"description\": \"One customer-managed key is reused across DynamoDB, S3, RDS, SQS, and SNS, and grantEncryptDecrypt is given broadly to both lambdaExecutionRole and ecsTaskRole. Compromise of either role, or key-policy misconfiguration, lets an attacker decrypt ticket data, PII in RDS, attachments, and queued/notified messages all at once instead of being limited to one data domain.\", \"stride\": [\"Information Disclosure\"]},\n  {\"name\": \"Verbose API Gateway logging captures sensitive ticket/PII data in CloudWatch\", \"components\": [\"API Gateway deployOptions (dataTraceEnabled: true, loggingLevel: INFO)\", \"Cloudwatch Logs\"], \"description\": \"dataTraceEnabled: true causes full request and response bodies (which may include customer PII, attachment metadata, or auth headers) to be written to CloudWatch Logs for every stage. These logs typically aren't encrypted with the same CMK as the data stores and may be readable by any principal with logs:GetLogEvents, creating an incidental data-exfiltration channel.\", \"stride\": [\"Information Disclosure\"]},\n  {\"name\": \"No API Gateway throttling enables ticket/queue flooding DoS\", \"components\": [\"API Gateway (SupportApi)\", \"TicketQueue (SQS)\", \"backend_service (ECS Fargate)\"], \"description\": \"No UsagePlan, throttling, or per-client rate limits are configured on the REST API's POST /tickets or /tickets-async methods. An attacker (aided by the broken authorizer) can flood the endpoints to exhaust ECS Fargate capacity, drive SQS/DynamoDB costs, or trip the queue-depth alarm while legitimate tickets are delayed or dropped after 5 retries into the DLQ.\", \"stride\": [\"Denial of Service\"]},\n  {\"name\": \"Internal ALB reachability gap forces insecure workaround exposure\", \"components\": [\"BackendService ALB (publicLoadBalancer: false)\", \"backendIntegration (apigateway.HttpIntegration)\", \"backendSg\"], \"description\": \"API Gateway's HttpIntegration calls the internal ALB's DNS name directly with vpcLink left undefined, meaning the integration cannot actually reach the private ALB from outside the VPC. In practice this forces operators to either stand up a VPC Link improperly or make the ALB/backendSg public to fix connectivity, defeating the intended 'internal-only' network segmentation of the Ticket Processing service.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]},\n  {\"name\": \"S3 attachment bucket tampering/deletion via broad task role, no object lock\", \"components\": [\"AttachmentStore (S3)\", \"ecsTaskRole\", \"autoDeleteObjects\"], \"description\": \"ecsTaskRole has full grantReadWrite on AttachmentStore, versioning is enabled but there is no S3 Object Lock or MFA-delete, and autoDeleteObjects is true outside prod. An attacker who compromises the ECS task (e.g., via the untrusted container image threat) can overwrite or delete customer-submitted attachments (evidence, screenshots) with no durable recovery path in non-prod and limited protection in prod.\", \"stride\": [\"Tampering\", \"Repudiation\"]},\n  {\"name\": \"RDS credentials exposure through task environment and IAM\", \"components\": [\"UserDatabase (RDS)\", \"BackendService task environment variables\", \"ecsTaskRole\"], \"description\": \"The Fargate task is configured with USER_DB_HOST/PORT/NAME as plaintext environment variables and ecsTaskRole is granted grantConnect for IAM database authentication; if the application additionally relies on the RDS-managed master secret (auto-created in Secrets Manager), any role with secretsmanager:GetSecretValue and kms:Decrypt on the shared CMK can retrieve full database credentials. Combined with the backend task's broad permissions, a single compromised container can pivot to direct, persistent database access.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]},\n  {\"name\": \"Architecture/diagram vs implementation drift misrepresents SSO control\", \"components\": [\"identity_center (IdentityAndAccessManagementIam in diagram)\", \"ApiAuthLambda / TokenAuthorizer (actual CDK)\"], \"description\": \"The diagram depicts a dedicated 'Identity Center' component implying AWS IAM Identity Center/SSO enforces authentication before requests reach the frontend, but the actual CDK only wires in a placeholder Lambda authorizer that always authorizes. This documentation-reality gap can lead reviewers/auditors to sign off on a security control that does not exist in the deployed system, delaying detection of the real authentication bypass.\", \"stride\": [\"Repudiation\", \"Spoofing\"]},\n  {\"name\": \"No network isolation (VPC endpoints) for data-plane calls from private subnets\", \"components\": [\"TicketStore (DynamoDB)\", \"AttachmentStore (S3)\", \"SystemsManagerParameterStore\", \"VPC (SupportVpc)\"], \"description\": \"Backend ECS tasks and Lambdas in private subnets reach DynamoDB, S3, and SSM Parameter Store over NAT/internet routes instead of VPC Gateway/Interface Endpoints. This increases the egress attack surface for data exfiltration (traffic leaving the VPC boundary) and removes the ability to enforce endpoint policies restricting which bucket/table ARNs are reachable from the backend network.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}\n]}\n```",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10178,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7643,
+    "output_tokens_details": {
+     "thinking_tokens": 3509
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10178,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7643,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10178,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10178
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

@@ -1,0 +1,243 @@
+{
+ "system": "distributed-load-testing",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated public API Gateway trigger endpoint",
+   "components": [
+    "API Gateway",
+    "Lambda Test Orchestrator"
+   ],
+   "description": "The API Gateway REST API is deployed with `AuthorizationType.NONE` and a resource policy granting `execute-api:Invoke` to `AnyPrincipal()`, meaning anyone on the internet can POST to `/trigger` and invoke the orchestrator Lambda. This gives unauthenticated users full control over starting load tests, including whatever target/parameters the test configuration supports.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Weaponization as DDoS/SSRF launch platform",
+   "components": [
+    "API Gateway",
+    "Lambda Test Orchestrator",
+    "DynamoDB Test Configurations",
+    "Fargate Task Runners"
+   ],
+   "description": "Because the trigger endpoint is public and test configuration (likely including target URL/host) flows from the API request or DynamoDB straight through to the Fargate task runners without validation, an attacker can direct the distributed Fargate fleet to flood an arbitrary third-party host or internal AWS service (e.g., instance metadata, VPC endpoints) from the victim's own AWS account and IP ranges. This creates legal/billing liability for the account owner and can be used for SSRF against internal infrastructure.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Supply-chain injection via S3-sourced privileged CodeBuild job",
+   "components": [
+    "S3 (Test Scripts & Results)",
+    "CodeBuild Test Runner Builder",
+    "ECR Repository",
+    "Fargate Task Runners"
+   ],
+   "description": "CodeBuild pulls its source as a zip from the same multi-purpose S3 bucket (`source/test-runner.zip`) and runs with `privileged: true` under `codeBuildRole`, which has `ecrRepository.grantPullPush`. Any actor who can write to that S3 key (via a leaked credential, a bug in the orchestrator's S3 write path, or compromise of another component sharing bucket write access) can inject a malicious buildspec/Dockerfile that gets built and pushed to ECR as `latest`, which is then executed as a Fargate task with `ecsTaskRole` permissions \u2014 a full supply-chain-to-execution compromise.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Privileged CodeBuild container escape",
+   "components": [
+    "CodeBuild Test Runner Builder",
+    "IAM CodeBuild Role"
+   ],
+   "description": "The CodeBuild project runs with `privileged: true` to support Docker-in-Docker builds. A malicious or compromised build step can attempt a container breakout on the underlying CodeBuild compute, potentially stealing the `codeBuildRole` credentials (which include ECR push and S3 read/write) via the instance metadata service.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Mutable ':latest' ECR tag poisoning / TOCTOU",
+   "components": [
+    "ECR Repository",
+    "CodeBuild",
+    "Lambda Test Orchestrator",
+    "Fargate Task Runners"
+   ],
+   "description": "The build always pushes to the `latest` tag and `FargateTaskDefinition`/Lambda reference the image by the `latest` tag rather than an immutable digest. An attacker who can trigger or race a build (e.g., via the unauthenticated trigger endpoint invoking CodeBuild) can overwrite `latest` with a malicious image that subsequent `RunTask` calls will execute with the `ecsTaskRole`.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Over-privileged, shared S3 bucket across all trust boundaries",
+   "components": [
+    "S3 (Test Scripts, Results, Build Artifacts)",
+    "IAM Orchestrator Lambda Role",
+    "IAM CodeBuild Role",
+    "IAM ECS Task Role"
+   ],
+   "description": "A single S3 bucket holds source code, build artifacts, test scripts, and results, and `grantReadWrite` is given broadly (not prefix-scoped) to the Lambda, CodeBuild, and ECS task roles. Compromise of any one of these three components (e.g., a malicious load-test script executed inside a Fargate task) grants read/write access to all other tenants' test configs, build pipeline artifacts, and historical results, enabling tampering or exfiltration across test runs.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Untrusted load-test script execution with excessive task role permissions",
+   "components": [
+    "Fargate Task Runners",
+    "IAM ECS Task Role",
+    "S3",
+    "DynamoDB"
+   ],
+   "description": "Task Runner containers execute test scripts pulled from S3 and are granted both S3 `grantReadWrite` and DynamoDB `grantReadWrite` via `ecsTaskRole`. A malicious or tampered test script (via the supply-chain path above, or a legitimate user's test artifact) can use these broad credentials to read other tests' results/configs, delete/tamper with data, or pivot to other AWS APIs if the role is later expanded.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lambda orchestrator as a confused deputy for RunTask/PassRole",
+   "components": [
+    "Lambda Test Orchestrator",
+    "IAM Orchestrator Lambda Role",
+    "ECS Fargate"
+   ],
+   "description": "The orchestrator Lambda holds `ecs:RunTask` and `iam:PassRole` for both the ECS task role and execution role, invoked directly from unauthenticated API input. If an attacker can influence Lambda's invocation parameters (through the open API) or exploit a code injection bug in the orchestrator, they can launch arbitrary numbers/configurations of Fargate tasks carrying privileged roles, acting as a confused deputy to escalate from API-level access to task-execution-level AWS permissions.",
+   "stride": [
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Denial-of-wallet via unrestricted test triggering",
+   "components": [
+    "API Gateway",
+    "Lambda Test Orchestrator",
+    "CodeBuild",
+    "Fargate Task Runners"
+   ],
+   "description": "With no authentication, throttling, or quota enforcement on `/trigger`, an attacker can repeatedly invoke the endpoint to spawn CodeBuild builds and 3+ Fargate tasks per call, rapidly inflating NAT Gateway data-processing charges, Fargate compute costs, and CodeBuild minutes \u2014 a low-effort financial denial-of-service against the account owner.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unrestricted NAT Gateway egress enabling data exfiltration/C2",
+   "components": [
+    "VPC NAT Gateway",
+    "Fargate Task Runners",
+    "Lambda Test Orchestrator"
+   ],
+   "description": "Private subnets route through NAT Gateways with `allowAllOutbound: true` security groups and no egress filtering (only S3/DynamoDB have gateway endpoints; ECR and other calls go over the public internet). A compromised Fargate task or Lambda (via the supply-chain or injection paths above) can freely exfiltrate S3/DynamoDB contents or beacon to external command-and-control infrastructure.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data capture via verbose API Gateway logging",
+   "components": [
+    "API Gateway",
+    "CloudWatch Logs"
+   ],
+   "description": "`dataTraceEnabled: true` with `MethodLoggingLevel.INFO` causes API Gateway to log full request/response payloads, which may include test target details, internal hostnames, or credentials embedded in test configurations. Anyone with CloudWatch Logs read access (broader than the core application roles) can read this sensitive data.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Insufficient log retention undermines incident response",
+   "components": [
+    "CloudWatch Logs (ECS/CodeBuild log groups)"
+   ],
+   "description": "ECS task and CodeBuild log groups are created with `RemovalPolicy.DESTROY` and only 1-month retention. If a compromise (e.g., malicious image execution or build injection) is discovered after logs are deleted, forensic evidence of attacker actions is unavailable, hindering detection and allowing repudiation of actions taken through the compromised components.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Lack of input validation enabling injection into build/test pipeline",
+   "components": [
+    "API Gateway",
+    "Lambda Test Orchestrator",
+    "DynamoDB Test Configurations",
+    "CodeBuild"
+   ],
+   "description": "Test configuration values flow from the public API through DynamoDB and the orchestrator into CodeBuild environment variables and Fargate task environment variables without apparent schema validation or sanitization. An attacker can craft configuration payloads to inject shell metacharacters or unexpected values into the CodeBuild buildspec execution context or task runner environment, potentially achieving command injection within the build/execution environment.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No image scan enforcement before deployment",
+   "components": [
+    "ECR Repository",
+    "Fargate Task Definition"
+   ],
+   "description": "`imageScanOnPush: true` is enabled on the ECR repository, but there is no gate (e.g., Lambda or pipeline check) preventing a vulnerable or flagged image from still being pulled and run by the Fargate task definition. Known-vulnerable or malicious images can be deployed and executed despite scan findings.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Predictable, enumerable IAM role and resource naming",
+   "components": [
+    "IAM Roles",
+    "ECS Cluster",
+    "S3 Bucket",
+    "DynamoDB Table"
+   ],
+   "description": "Role names, bucket names, and table names are deterministically derived from `appName`, `envName`, account ID, and region (e.g., `${appName}-EcsTaskRole-${envName}-${region}`). An attacker who gains even limited access to the account (e.g., via a leaked key with unrelated permissions) can easily enumerate and target these well-known resource names for further privilege-escalation or lateral-movement attempts.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Unauthenticated public API Gateway trigger endpoint\", \"components\": [\"API Gateway\", \"Lambda Test Orchestrator\"], \"description\": \"The API Gateway REST API is deployed with `AuthorizationType.NONE` and a resource policy granting `execute-api:Invoke` to `AnyPrincipal()`, meaning anyone on the internet can POST to `/trigger` and invoke the orchestrator Lambda. This gives unauthenticated users full control over starting load tests, including whatever target/parameters the test configuration supports.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Weaponization as DDoS/SSRF launch platform\", \"components\": [\"API Gateway\", \"Lambda Test Orchestrator\", \"DynamoDB Test Configurations\", \"Fargate Task Runners\"], \"description\": \"Because the trigger endpoint is public and test configuration (likely including target URL/host) flows from the API request or DynamoDB straight through to the Fargate task runners without validation, an attacker can direct the distributed Fargate fleet to flood an arbitrary third-party host or internal AWS service (e.g., instance metadata, VPC endpoints) from the victim's own AWS account and IP ranges. This creates legal/billing liability for the account owner and can be used for SSRF against internal infrastructure.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Supply-chain injection via S3-sourced privileged CodeBuild job\", \"components\": [\"S3 (Test Scripts & Results)\", \"CodeBuild Test Runner Builder\", \"ECR Repository\", \"Fargate Task Runners\"], \"description\": \"CodeBuild pulls its source as a zip from the same multi-purpose S3 bucket (`source/test-runner.zip`) and runs with `privileged: true` under `codeBuildRole`, which has `ecrRepository.grantPullPush`. Any actor who can write to that S3 key (via a leaked credential, a bug in the orchestrator's S3 write path, or compromise of another component sharing bucket write access) can inject a malicious buildspec/Dockerfile that gets built and pushed to ECR as `latest`, which is then executed as a Fargate task with `ecsTaskRole` permissions \u2014 a full supply-chain-to-execution compromise.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Privileged CodeBuild container escape\", \"components\": [\"CodeBuild Test Runner Builder\", \"IAM CodeBuild Role\"], \"description\": \"The CodeBuild project runs with `privileged: true` to support Docker-in-Docker builds. A malicious or compromised build step can attempt a container breakout on the underlying CodeBuild compute, potentially stealing the `codeBuildRole` credentials (which include ECR push and S3 read/write) via the instance metadata service.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Mutable ':latest' ECR tag poisoning / TOCTOU\", \"components\": [\"ECR Repository\", \"CodeBuild\", \"Lambda Test Orchestrator\", \"Fargate Task Runners\"], \"description\": \"The build always pushes to the `latest` tag and `FargateTaskDefinition`/Lambda reference the image by the `latest` tag rather than an immutable digest. An attacker who can trigger or race a build (e.g., via the unauthenticated trigger endpoint invoking CodeBuild) can overwrite `latest` with a malicious image that subsequent `RunTask` calls will execute with the `ecsTaskRole`.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Over-privileged, shared S3 bucket across all trust boundaries\", \"components\": [\"S3 (Test Scripts, Results, Build Artifacts)\", \"IAM Orchestrator Lambda Role\", \"IAM CodeBuild Role\", \"IAM ECS Task Role\"], \"description\": \"A single S3 bucket holds source code, build artifacts, test scripts, and results, and `grantReadWrite` is given broadly (not prefix-scoped) to the Lambda, CodeBuild, and ECS task roles. Compromise of any one of these three components (e.g., a malicious load-test script executed inside a Fargate task) grants read/write access to all other tenants' test configs, build pipeline artifacts, and historical results, enabling tampering or exfiltration across test runs.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Untrusted load-test script execution with excessive task role permissions\", \"components\": [\"Fargate Task Runners\", \"IAM ECS Task Role\", \"S3\", \"DynamoDB\"], \"description\": \"Task Runner containers execute test scripts pulled from S3 and are granted both S3 `grantReadWrite` and DynamoDB `grantReadWrite` via `ecsTaskRole`. A malicious or tampered test script (via the supply-chain path above, or a legitimate user's test artifact) can use these broad credentials to read other tests' results/configs, delete/tamper with data, or pivot to other AWS APIs if the role is later expanded.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Lambda orchestrator as a confused deputy for RunTask/PassRole\", \"components\": [\"Lambda Test Orchestrator\", \"IAM Orchestrator Lambda Role\", \"ECS Fargate\"], \"description\": \"The orchestrator Lambda holds `ecs:RunTask` and `iam:PassRole` for both the ECS task role and execution role, invoked directly from unauthenticated API input. If an attacker can influence Lambda's invocation parameters (through the open API) or exploit a code injection bug in the orchestrator, they can launch arbitrary numbers/configurations of Fargate tasks carrying privileged roles, acting as a confused deputy to escalate from API-level access to task-execution-level AWS permissions.\", \"stride\": [\"Elevation of Privilege\", \"Denial of Service\"]}, {\"name\": \"Denial-of-wallet via unrestricted test triggering\", \"components\": [\"API Gateway\", \"Lambda Test Orchestrator\", \"CodeBuild\", \"Fargate Task Runners\"], \"description\": \"With no authentication, throttling, or quota enforcement on `/trigger`, an attacker can repeatedly invoke the endpoint to spawn CodeBuild builds and 3+ Fargate tasks per call, rapidly inflating NAT Gateway data-processing charges, Fargate compute costs, and CodeBuild minutes \u2014 a low-effort financial denial-of-service against the account owner.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Unrestricted NAT Gateway egress enabling data exfiltration/C2\", \"components\": [\"VPC NAT Gateway\", \"Fargate Task Runners\", \"Lambda Test Orchestrator\"], \"description\": \"Private subnets route through NAT Gateways with `allowAllOutbound: true` security groups and no egress filtering (only S3/DynamoDB have gateway endpoints; ECR and other calls go over the public internet). A compromised Fargate task or Lambda (via the supply-chain or injection paths above) can freely exfiltrate S3/DynamoDB contents or beacon to external command-and-control infrastructure.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Sensitive data capture via verbose API Gateway logging\", \"components\": [\"API Gateway\", \"CloudWatch Logs\"], \"description\": \"`dataTraceEnabled: true` with `MethodLoggingLevel.INFO` causes API Gateway to log full request/response payloads, which may include test target details, internal hostnames, or credentials embedded in test configurations. Anyone with CloudWatch Logs read access (broader than the core application roles) can read this sensitive data.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Insufficient log retention undermines incident response\", \"components\": [\"CloudWatch Logs (ECS/CodeBuild log groups)\"], \"description\": \"ECS task and CodeBuild log groups are created with `RemovalPolicy.DESTROY` and only 1-month retention. If a compromise (e.g., malicious image execution or build injection) is discovered after logs are deleted, forensic evidence of attacker actions is unavailable, hindering detection and allowing repudiation of actions taken through the compromised components.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Lack of input validation enabling injection into build/test pipeline\", \"components\": [\"API Gateway\", \"Lambda Test Orchestrator\", \"DynamoDB Test Configurations\", \"CodeBuild\"], \"description\": \"Test configuration values flow from the public API through DynamoDB and the orchestrator into CodeBuild environment variables and Fargate task environment variables without apparent schema validation or sanitization. An attacker can craft configuration payloads to inject shell metacharacters or unexpected values into the CodeBuild buildspec execution context or task runner environment, potentially achieving command injection within the build/execution environment.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"No image scan enforcement before deployment\", \"components\": [\"ECR Repository\", \"Fargate Task Definition\"], \"description\": \"`imageScanOnPush: true` is enabled on the ECR repository, but there is no gate (e.g., Lambda or pipeline check) preventing a vulnerable or flagged image from still being pulled and run by the Fargate task definition. Known-vulnerable or malicious images can be deployed and executed despite scan findings.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Predictable, enumerable IAM role and resource naming\", \"components\": [\"IAM Roles\", \"ECS Cluster\", \"S3 Bucket\", \"DynamoDB Table\"], \"description\": \"Role names, bucket names, and table names are deterministically derived from `appName`, `envName`, account ID, and region (e.g., `${appName}-EcsTaskRole-${envName}-${region}`). An attacker who gains even limited access to the account (e.g., via a leaked key with unrelated permissions) can easily enumerate and target these well-known resource names for further privilege-escalation or lateral-movement attempts.\", \"stride\": [\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 11234,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6391,
+    "output_tokens_details": {
+     "thinking_tokens": 2849
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 11234,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6391,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 11234,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 11234
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

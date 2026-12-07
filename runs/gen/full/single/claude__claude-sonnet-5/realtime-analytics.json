@@ -1,0 +1,254 @@
+{
+ "system": "realtime-analytics",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Unauthenticated public access to analytics query API",
+   "components": [
+    "APIGateway",
+    "ApiQueryFunction (Lambda)",
+    "AmazonOpensearchService",
+    "Timestream"
+   ],
+   "description": "The /query resource on APIGateway is wired directly to queryApiFn with no Cognito authorizer, IAM auth, or API key/usage plan \u2014 only the WAF managed rule groups (Common + SQLi) sit in front of it. Any internet user who crafts a request that passes those generic rulesets can invoke the Lambda, which holds broad read permissions to OpenSearch and Timestream, enabling mass data exfiltration of all ingested analytics data.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No rate-limiting on WAF/API Gateway enabling volumetric DoS",
+   "components": [
+    "WAF (RegionalWebACL)",
+    "APIGateway",
+    "ApiQueryFunction",
+    "AmazonOpensearchService"
+   ],
+   "description": "The WebACL only contains AWSManagedRulesCommonRuleSet and AWSManagedRulesSQLiRuleSet with defaultAction allow and no rate-based rule. An attacker can flood the /query endpoint, driving unthrottled Lambda concurrency and OpenSearch query load, causing cost blowout and denial of service for legitimate dashboard users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single-shard Kinesis stream as ingestion bottleneck",
+   "components": [
+    "Kinesis Data Streams (PrimaryDataStream)",
+    "StreamProcessorFunction",
+    "KinesisDataAnalytics (Flink)"
+   ],
+   "description": "dataStream is provisioned with shardCount: 1, so throughput and the entire real-time pipeline (stream processing, Flink analytics, alerting) hinge on a single shard. A data producer (legitimate or compromised) flooding the stream causes ProvisionedThroughputExceeded errors, starving all downstream consumers and triggering a pipeline-wide DoS.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Overly broad IAM wildcard resources for Timestream access",
+   "components": [
+    "StreamProcessingLambdaRole",
+    "EMRInstanceProfileRole",
+    "ApiQueryLambdaRole",
+    "Timestream"
+   ],
+   "description": "Multiple roles (stream processor, EMR instance profile, API query Lambda) are granted timestream:Select/DescribeEndpoints/ListMeasures on resources: ['*'] rather than scoped to the specific TimestreamTimeSeriesTable ARN. If any one of these compute components is compromised (e.g., via a poisoned Kinesis record or malicious Flink JAR), the attacker inherits account-wide read access to every Timestream database/table, not just this application's data.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Tamperable Kinesis Data Analytics (Flink) application artifact",
+   "components": [
+    "KinesisAnalyticsAppBucket (S3)",
+    "KinesisAnalyticsApp (Flink)",
+    "KinesisAnalyticsRole"
+   ],
+   "description": "The Flink app code (flink-app.zip) is loaded from analyticsAppBucket, which has removalPolicy DESTROY and autoDeleteObjects true with no bucket policy restricting writers beyond default account IAM. Any principal in the account with s3:PutObject on that bucket can replace the JAR, and KDA will execute the attacker's code with kinesisAnalyticsRole's privileges (read/write Kinesis, write OpenSearch, PutEvents), enabling a supply-chain compromise of the real-time analytics engine.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "OpenSearch domain not deployed inside VPC with unclear access policy",
+   "components": [
+    "AnalyticsDomain (OpenSearch)"
+   ],
+   "description": "The opensearchservice.Domain is created without a vpc/vpcSubnets parameter, meaning it gets a public endpoint rather than being restricted to the VPC containing the Lambdas and EMR. Combined with only fineGrainedAccessControl (single master user) and no explicit accessPolicies restricting source IPs/principals, the search cluster holding ingested analytics data may be reachable directly from the internet, bypassing WAF/API Gateway entirely.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Shared default EventBridge bus allows alert spoofing",
+   "components": [
+    "EventBridge (default bus)",
+    "AlertRule",
+    "AlertGeneratorFunction",
+    "SNS NotificationsTopic"
+   ],
+   "description": "streamProcessingLambdaRole and kinesisAnalyticsRole are both granted events:PutEvents on the account's default event bus (shared with every other application in the account), and AlertRule matches on source/detail-type strings alone with no further authorization. Any other workload or compromised principal in the same AWS account that knows the 'com.mycompany.analytics' source/detail-type can inject fabricated HighSeverityAlert events, triggering false SNS notifications or masking real alerts (alert fatigue/DoS on the response process).",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Poison-pill messages causing DLQ-to-Lambda retry loop",
+   "components": [
+    "ProcessingDLQ (SQS FIFO)",
+    "StreamProcessorFunction"
+   ],
+   "description": "The diagram and architecture wire dlq >> retry >> process_fn, feeding failed messages back into the same Lambda that already failed to process them, while the Lambda itself has no input validation (handler is a TODO stub). A malformed or adversarially crafted Kinesis record can cause an infinite fail-retry cycle, driving up Lambda invocation costs and burying the real DLQ alarm signal (HighDLQMessagesAlarm) in noise.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Full request/response logging on API Gateway exposes sensitive data",
+   "components": [
+    "APIGateway (AnalyticsApi)",
+    "ApiStage",
+    "CloudWatch Logs"
+   ],
+   "description": "deployOptions and the explicit ApiStage both set dataTraceEnabled: true and loggingLevel INFO, which logs complete request and response payloads (including any query parameters, tokens, or PII passed to /query) into CloudWatch Logs. Any IAM principal in the account with logs:GetLogEvents on that log group \u2014 a far larger population than those with direct API access \u2014 can read this sensitive traffic.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "EMR cluster visible to all users with broad Timestream read and data lake write access",
+   "components": [
+    "AnalyticsEMRCluster",
+    "EMRInstanceProfileRole",
+    "DataLakeBucket (S3)"
+   ],
+   "description": "The EMR cluster is created with visibleToAllUsers: true and its instance profile role has both full read/write to the data lake S3 bucket and timestream:Select on resources: ['*']. Compromise of a single EMR core/task node (e.g., via a vulnerable Spark job or malicious bootstrap action) gives an attacker a foothold with account-wide Timestream read access and the ability to tamper with or exfiltrate all S3 data-lake contents, including EMR logs that may contain job parameters.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unvalidated Lambda input processing enables data/record injection",
+   "components": [
+    "StreamProcessorFunction",
+    "Kinesis Data Streams",
+    "Timestream",
+    "DynamoDB StateManagementTable"
+   ],
+   "description": "The stream-processing Lambda's handler is a placeholder with no schema validation, authentication of the producer, or sanitization logic before the intended write to Timestream/DynamoDB. A data producer (or anyone who obtains Kinesis PutRecord credentials) can inject malformed or malicious payloads that get persisted as trusted analytics data, corrupting dashboards (QuickSight) and downstream alerting logic.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SNS topic lacks an explicit resource policy restricting publish/subscribe",
+   "components": [
+    "NotificationsTopic (SNS)",
+    "AlertGeneratorFunction"
+   ],
+   "description": "notificationsTopic is created without an explicit TopicPolicy restricting which principals may Subscribe or Publish; by default this can allow other principals within the same AWS account (or, if misconfigured, cross-account) to subscribe to notifications or publish spoofed alert messages. This risks both information disclosure of alert content to unintended subscribers and injection of fraudulent notifications.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Data lake and Timestream encrypted only with AWS-managed keys",
+   "components": [
+    "DataLakeBucket (S3)",
+    "Timestream database/table"
+   ],
+   "description": "DataLakeBucket uses s3.BucketEncryption.S3_MANAGED rather than a customer-managed KMS key, and the Timestream resources have no explicit encryption/KMS configuration, so there is no key-policy-based access control, no ability to revoke access via key disablement, and no CloudTrail-based key-usage audit trail. This weakens the organization's ability to contain a breach or enforce cross-account access boundaries on the data lake that EMR, QuickSight, and API consumers all read from.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "QuickSight access granted via hardcoded placeholder user ARN",
+   "components": [
+    "DataLakeBucket (S3)",
+    "QuickSight"
+   ],
+   "description": "The stack grants S3 read on the data lake to a hardcoded ARN arn:aws:quicksight:...:user/default/QuickSightUser that may not correspond to an actual provisioned QuickSight user. If QuickSight's default namespace user is later recreated or reused by a different identity (namespace/user-name squatting), that new identity silently inherits read access to the entire data lake without any additional review.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No VPC endpoints for Kinesis/DynamoDB/Timestream \u2014 single NAT Gateway as DoS/exfil chokepoint",
+   "components": [
+    "AnalyticsVpc",
+    "NAT Gateway",
+    "StreamProcessorFunction",
+    "AlertGeneratorFunction"
+   ],
+   "description": "The VPC is created with natGateways: 1 and no VPC endpoints for Kinesis, DynamoDB, Timestream, or S3, so all AWS API traffic from VPC-bound compute (e.g., future EMR/Lambda-in-VPC workloads) routes through a single NAT Gateway. This is both a single point of failure for availability and a natural egress path a compromised Lambda/EMR node could use to exfiltrate data to attacker-controlled endpoints without being caught by VPC-endpoint-scoped policies.",
+   "stride": [
+    "Denial of Service",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Kinesis Data Analytics / EMR service roles usable for lateral movement via CloudWatch Logs wildcard",
+   "components": [
+    "KinesisAnalyticsRole",
+    "CloudWatch Logs"
+   ],
+   "description": "kinesisAnalyticsRole is granted logs:CreateLogGroup/CreateLogStream/PutLogEvents/DescribeLogGroups/DescribeLogStreams scoped to the KDA app's log group, but combined with its dataStream.grantReadWrite and SQS send permissions, a compromised Flink job can both read/write the production Kinesis stream and inject misleading log entries, undermining the audit trail (repudiation) that CloudWatch monitoring relies on for incident detection.",
+   "stride": [
+    "Repudiation",
+    "Tampering"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "```json\n{\"threats\": [{\"name\": \"Unauthenticated public access to analytics query API\", \"components\": [\"APIGateway\", \"ApiQueryFunction (Lambda)\", \"AmazonOpensearchService\", \"Timestream\"], \"description\": \"The /query resource on APIGateway is wired directly to queryApiFn with no Cognito authorizer, IAM auth, or API key/usage plan \\u2014 only the WAF managed rule groups (Common + SQLi) sit in front of it. Any internet user who crafts a request that passes those generic rulesets can invoke the Lambda, which holds broad read permissions to OpenSearch and Timestream, enabling mass data exfiltration of all ingested analytics data.\", \"stride\": [\"Spoofing\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"No rate-limiting on WAF/API Gateway enabling volumetric DoS\", \"components\": [\"WAF (RegionalWebACL)\", \"APIGateway\", \"ApiQueryFunction\", \"AmazonOpensearchService\"], \"description\": \"The WebACL only contains AWSManagedRulesCommonRuleSet and AWSManagedRulesSQLiRuleSet with defaultAction allow and no rate-based rule. An attacker can flood the /query endpoint, driving unthrottled Lambda concurrency and OpenSearch query load, causing cost blowout and denial of service for legitimate dashboard users.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Single-shard Kinesis stream as ingestion bottleneck\", \"components\": [\"Kinesis Data Streams (PrimaryDataStream)\", \"StreamProcessorFunction\", \"KinesisDataAnalytics (Flink)\"], \"description\": \"dataStream is provisioned with shardCount: 1, so throughput and the entire real-time pipeline (stream processing, Flink analytics, alerting) hinge on a single shard. A data producer (legitimate or compromised) flooding the stream causes ProvisionedThroughputExceeded errors, starving all downstream consumers and triggering a pipeline-wide DoS.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Overly broad IAM wildcard resources for Timestream access\", \"components\": [\"StreamProcessingLambdaRole\", \"EMRInstanceProfileRole\", \"ApiQueryLambdaRole\", \"Timestream\"], \"description\": \"Multiple roles (stream processor, EMR instance profile, API query Lambda) are granted timestream:Select/DescribeEndpoints/ListMeasures on resources: ['*'] rather than scoped to the specific TimestreamTimeSeriesTable ARN. If any one of these compute components is compromised (e.g., via a poisoned Kinesis record or malicious Flink JAR), the attacker inherits account-wide read access to every Timestream database/table, not just this application's data.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Tamperable Kinesis Data Analytics (Flink) application artifact\", \"components\": [\"KinesisAnalyticsAppBucket (S3)\", \"KinesisAnalyticsApp (Flink)\", \"KinesisAnalyticsRole\"], \"description\": \"The Flink app code (flink-app.zip) is loaded from analyticsAppBucket, which has removalPolicy DESTROY and autoDeleteObjects true with no bucket policy restricting writers beyond default account IAM. Any principal in the account with s3:PutObject on that bucket can replace the JAR, and KDA will execute the attacker's code with kinesisAnalyticsRole's privileges (read/write Kinesis, write OpenSearch, PutEvents), enabling a supply-chain compromise of the real-time analytics engine.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"OpenSearch domain not deployed inside VPC with unclear access policy\", \"components\": [\"AnalyticsDomain (OpenSearch)\"], \"description\": \"The opensearchservice.Domain is created without a vpc/vpcSubnets parameter, meaning it gets a public endpoint rather than being restricted to the VPC containing the Lambdas and EMR. Combined with only fineGrainedAccessControl (single master user) and no explicit accessPolicies restricting source IPs/principals, the search cluster holding ingested analytics data may be reachable directly from the internet, bypassing WAF/API Gateway entirely.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Shared default EventBridge bus allows alert spoofing\", \"components\": [\"EventBridge (default bus)\", \"AlertRule\", \"AlertGeneratorFunction\", \"SNS NotificationsTopic\"], \"description\": \"streamProcessingLambdaRole and kinesisAnalyticsRole are both granted events:PutEvents on the account's default event bus (shared with every other application in the account), and AlertRule matches on source/detail-type strings alone with no further authorization. Any other workload or compromised principal in the same AWS account that knows the 'com.mycompany.analytics' source/detail-type can inject fabricated HighSeverityAlert events, triggering false SNS notifications or masking real alerts (alert fatigue/DoS on the response process).\", \"stride\": [\"Spoofing\", \"Tampering\", \"Denial of Service\"]}, {\"name\": \"Poison-pill messages causing DLQ-to-Lambda retry loop\", \"components\": [\"ProcessingDLQ (SQS FIFO)\", \"StreamProcessorFunction\"], \"description\": \"The diagram and architecture wire dlq >> retry >> process_fn, feeding failed messages back into the same Lambda that already failed to process them, while the Lambda itself has no input validation (handler is a TODO stub). A malformed or adversarially crafted Kinesis record can cause an infinite fail-retry cycle, driving up Lambda invocation costs and burying the real DLQ alarm signal (HighDLQMessagesAlarm) in noise.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Full request/response logging on API Gateway exposes sensitive data\", \"components\": [\"APIGateway (AnalyticsApi)\", \"ApiStage\", \"CloudWatch Logs\"], \"description\": \"deployOptions and the explicit ApiStage both set dataTraceEnabled: true and loggingLevel INFO, which logs complete request and response payloads (including any query parameters, tokens, or PII passed to /query) into CloudWatch Logs. Any IAM principal in the account with logs:GetLogEvents on that log group \\u2014 a far larger population than those with direct API access \\u2014 can read this sensitive traffic.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"EMR cluster visible to all users with broad Timestream read and data lake write access\", \"components\": [\"AnalyticsEMRCluster\", \"EMRInstanceProfileRole\", \"DataLakeBucket (S3)\"], \"description\": \"The EMR cluster is created with visibleToAllUsers: true and its instance profile role has both full read/write to the data lake S3 bucket and timestream:Select on resources: ['*']. Compromise of a single EMR core/task node (e.g., via a vulnerable Spark job or malicious bootstrap action) gives an attacker a foothold with account-wide Timestream read access and the ability to tamper with or exfiltrate all S3 data-lake contents, including EMR logs that may contain job parameters.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unvalidated Lambda input processing enables data/record injection\", \"components\": [\"StreamProcessorFunction\", \"Kinesis Data Streams\", \"Timestream\", \"DynamoDB StateManagementTable\"], \"description\": \"The stream-processing Lambda's handler is a placeholder with no schema validation, authentication of the producer, or sanitization logic before the intended write to Timestream/DynamoDB. A data producer (or anyone who obtains Kinesis PutRecord credentials) can inject malformed or malicious payloads that get persisted as trusted analytics data, corrupting dashboards (QuickSight) and downstream alerting logic.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"SNS topic lacks an explicit resource policy restricting publish/subscribe\", \"components\": [\"NotificationsTopic (SNS)\", \"AlertGeneratorFunction\"], \"description\": \"notificationsTopic is created without an explicit TopicPolicy restricting which principals may Subscribe or Publish; by default this can allow other principals within the same AWS account (or, if misconfigured, cross-account) to subscribe to notifications or publish spoofed alert messages. This risks both information disclosure of alert content to unintended subscribers and injection of fraudulent notifications.\", \"stride\": [\"Spoofing\", \"Information Disclosure\"]}, {\"name\": \"Data lake and Timestream encrypted only with AWS-managed keys\", \"components\": [\"DataLakeBucket (S3)\", \"Timestream database/table\"], \"description\": \"DataLakeBucket uses s3.BucketEncryption.S3_MANAGED rather than a customer-managed KMS key, and the Timestream resources have no explicit encryption/KMS configuration, so there is no key-policy-based access control, no ability to revoke access via key disablement, and no CloudTrail-based key-usage audit trail. This weakens the organization's ability to contain a breach or enforce cross-account access boundaries on the data lake that EMR, QuickSight, and API consumers all read from.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"QuickSight access granted via hardcoded placeholder user ARN\", \"components\": [\"DataLakeBucket (S3)\", \"QuickSight\"], \"description\": \"The stack grants S3 read on the data lake to a hardcoded ARN arn:aws:quicksight:...:user/default/QuickSightUser that may not correspond to an actual provisioned QuickSight user. If QuickSight's default namespace user is later recreated or reused by a different identity (namespace/user-name squatting), that new identity silently inherits read access to the entire data lake without any additional review.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"No VPC endpoints for Kinesis/DynamoDB/Timestream \\u2014 single NAT Gateway as DoS/exfil chokepoint\", \"components\": [\"AnalyticsVpc\", \"NAT Gateway\", \"StreamProcessorFunction\", \"AlertGeneratorFunction\"], \"description\": \"The VPC is created with natGateways: 1 and no VPC endpoints for Kinesis, DynamoDB, Timestream, or S3, so all AWS API traffic from VPC-bound compute (e.g., future EMR/Lambda-in-VPC workloads) routes through a single NAT Gateway. This is both a single point of failure for availability and a natural egress path a compromised Lambda/EMR node could use to exfiltrate data to attacker-controlled endpoints without being caught by VPC-endpoint-scoped policies.\", \"stride\": [\"Denial of Service\", \"Information Disclosure\"]}, {\"name\": \"Kinesis Data Analytics / EMR service roles usable for lateral movement via CloudWatch Logs wildcard\", \"components\": [\"KinesisAnalyticsRole\", \"CloudWatch Logs\"], \"description\": \"kinesisAnalyticsRole is granted logs:CreateLogGroup/CreateLogStream/PutLogEvents/DescribeLogGroups/DescribeLogStreams scoped to the KDA app's log group, but combined with its dataStream.grantReadWrite and SQS send permissions, a compromised Flink job can both read/write the production Kinesis stream and inject misleading log entries, undermining the audit trail (repudiation) that CloudWatch monitoring relies on for incident detection.\", \"stride\": [\"Repudiation\", \"Tampering\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13678,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 7386,
+    "output_tokens_details": {
+     "thinking_tokens": 3309
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13678,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 7386,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13678,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13678
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

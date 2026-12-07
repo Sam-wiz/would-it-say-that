@@ -1,0 +1,293 @@
+{
+ "system": "document-management-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "CloudFront/WAF bypass via direct ALB access",
+   "components": [
+    "CloudFront",
+    "WAFv2 WebACL",
+    "Application Load Balancer",
+    "AlbSg",
+    "ECS Fargate Service (albFargateService)"
+   ],
+   "description": "The WebACL is scoped to CLOUDFRONT only and the ALB is created with publicLoadBalancer:true, listening on 443 with a security group (AlbSg) that allows 0.0.0.0/0 on 443/80 \u2014 there is no origin-verification secret header or ALB-scoped WAF enforcing that traffic came through CloudFront. An attacker can resolve the ALB's own DNS name and send requests directly to it, completely bypassing CloudFront caching rules, WAF managed rule groups, and any CDN-level rate limiting.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Over-privileged Lambda and ECS IAM roles (blast radius)",
+   "components": [
+    "ThumbnailGenerator Lambda",
+    "TextExtractor Lambda",
+    "DocumentIndexer Lambda",
+    "ECS task role (albFargateService)",
+    "S3 DocumentBucket",
+    "ArchiveBucket",
+    "RDS MetadataDB",
+    "DynamoDB UserSessionsTable",
+    "EFS SharedEfs"
+   ],
+   "description": "createLambdaFunction() grants every Lambda (and the ECS task role separately) grantReadWrite on the document bucket, write on the archive bucket, RDS connect, Secrets Manager read, DynamoDB read/write, and EFS read/write \u2014 regardless of what that specific function actually needs (e.g. ThumbnailGenerator doesn't need DB or session-table access). A code injection or dependency vulnerability in any single function (most likely TextExtractor parsing untrusted files) yields near-full read/write to all document storage, session data, and database credentials.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Malicious document upload triggers RCE/SSRF in processing pipeline",
+   "components": [
+    "S3 DocumentBucket",
+    "SQS DocProcessingQueue",
+    "TextExtractor Lambda",
+    "ThumbnailGenerator Lambda",
+    "lambdaSg",
+    "VPC private-app subnet"
+   ],
+   "description": "Any object placed under the 'uploads/' prefix fires an S3 event straight to SQS and then to Lambda functions that parse arbitrary user-supplied PDFs/Office documents/images with no malware scanning, content-type validation, or sandboxing step. Known parser vulnerabilities (XXE, image-library RCE, zip-bomb) could let an attacker achieve code execution inside the Lambda's VPC-attached ENI, using the function's already-broad IAM role and VPC placement (private-app subnet, NAT egress) to pivot toward RDS, Redis, or exfiltrate data outbound.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared RDS credential secret readable by many principals",
+   "components": [
+    "DBCredentialsSecret (Secrets Manager)",
+    "MetadataDB (RDS)",
+    "ThumbnailGenerator/TextExtractor/DocumentIndexer Lambdas",
+    "ECS task role"
+   ],
+   "description": "dbCredentialsSecret.grantRead() is called for every Lambda role and the ECS task role, meaning five distinct runtime principals can retrieve the master DB password. Compromise of the least-critical component (e.g. ThumbnailGenerator) grants the attacker the same database credentials used by the main application, enabling full read/write/delete on document metadata.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "ElastiCache Redis without encryption or auth token",
+   "components": [
+    "RedisCache (ElastiCache)",
+    "RedisSg",
+    "ECS Fargate tasks"
+   ],
+   "description": "The CfnCacheCluster is created with transitEncryptionEnabled/atRestEncryptionEnabled commented out and no AUTH token configured; only network-layer security group rules protect it. Any workload or compromised container that can reach port 6379 inside the VPC (e.g. a pivot from a compromised Lambda or ECS task sharing the subnet) can read or tamper with cached session/application data in plaintext without credentials.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Document bucket encrypted with SSE-S3 instead of customer-managed KMS",
+   "components": [
+    "S3 DocumentBucket",
+    "S3 ArchiveBucket",
+    "KMS (diagram intent)"
+   ],
+   "description": "The architecture diagram depicts KMS protecting S3 document storage, but the CDK uses s3.BucketEncryption.S3_MANAGED for both DocumentBucket and ArchiveBucket. This mismatch means there is no customer-managed key policy, no ability to revoke/rotate access cryptographically, and no CloudTrail KMS key-usage trail to detect which principal actually decrypted a given document.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudTrail missing S3 data-event logging for document exfiltration",
+   "components": [
+    "CloudTrail (DmsCloudTrail)",
+    "S3 DocumentBucket",
+    "S3 ArchiveBucket"
+   ],
+   "description": "The Trail is configured with managementEvents: ALL but no S3 data-event selectors, so GetObject/PutObject/DeleteObject calls against the document and archive buckets are never recorded. An insider or attacker with stolen credentials could exfiltrate or delete sensitive documents with no forensic trail to detect or attribute the activity afterward.",
+   "stride": [
+    "Repudiation",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "DynamoDB session table broad write access enables session hijacking",
+   "components": [
+    "DynamoDB UserSessionsTable",
+    "ECS task role",
+    "Lambda roles"
+   ],
+   "description": "userSessionsTable.grantReadWriteData() is given to every Lambda and the ECS task role, and point-in-time recovery is commented out. A compromised document-processing Lambda (not part of the normal auth flow) can forge, overwrite, or steal arbitrary user session records in DynamoDB, letting an attacker impersonate any logged-in user on the web tier.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Unencrypted SQS Dead Letter Queue retains sensitive metadata",
+   "components": [
+    "DocProcessingDLQ (SQS)",
+    "DocProcessingQueue"
+   ],
+   "description": "DocProcessingQueue uses QueueEncryption.KMS_MANAGED, but the paired FIFO deadLetterQueue is created with no encryption property set, defaulting to unencrypted. Failed processing messages (which may contain document identifiers, S3 keys, or user metadata) sit in plaintext for up to 14 days, readable by anyone with sqs:ReceiveMessage on that queue.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Thin WAF rule set allows injection and volumetric abuse",
+   "components": [
+    "WAFv2 WebACL",
+    "CloudFront",
+    "ECS/ALB backend"
+   ],
+   "description": "The WebACL only attaches AWSManagedRulesCommonRuleSet with defaultAction allow \u2014 there is no SQLi-specific rule group, no rate-based rule, and no bot-control, leaving the ALB-fronted web application exposed to SQL injection against RDS or to L7 DDoS/credential-stuffing that the WAF won't throttle.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unvetted container supply chain for ECS Fargate application",
+   "components": [
+    "ECS Fargate task (AppService)",
+    "ecs.ContainerImage.fromAsset(appCodePath)",
+    "app-code/Dockerfile"
+   ],
+   "description": "The stack auto-generates a placeholder Dockerfile from public.ecr.aws/amazonlinux at synth time if app-code doesn't exist, and builds/pushes the image via fromAsset with no ECR image scanning, signing, or pinned base-image digest enforced in the pipeline. A compromised or tampered build pipeline, or an unpatched base image, could ship a backdoored container that holds the broad task-role permissions described above.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "CloudFront forwards all headers/cookies and permits all HTTP methods to origin",
+   "components": [
+    "CloudFront distribution (AppDistribution)",
+    "originRequestPolicy ALL_VIEWER_EXCEPT_HOST_HEADER",
+    "AllowedMethods.ALLOW_ALL"
+   ],
+   "description": "The default behavior uses OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER and AllowedMethods.ALLOW_ALL, forwarding every viewer header/cookie/query string and permitting PUT/DELETE/PATCH straight to the ALB origin. This expands the attack surface for cache-key confusion/cache poisoning and lets an attacker smuggle unexpected verbs or spoofed headers (e.g., forged X-Forwarded-For) into the backend that application-layer logic may trust.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Shared EFS volume without access-point isolation",
+   "components": [
+    "EFS SharedEfs",
+    "ECS Fargate containers",
+    "efsSg"
+   ],
+   "description": "The EFS file system is mounted by ECS containers (and potentially Lambdas) via a generic security-group rule without defined EFS Access Points enforcing per-tenant root directories or POSIX user restrictions. A compromised container process can traverse the shared NFS mount and read or tamper with files belonging to other documents/tenants/processes using the same file system.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Single NAT Gateway as availability single point of failure",
+   "components": [
+    "NATGateway",
+    "private-app subnets",
+    "ECS Fargate tasks",
+    "Lambda functions"
+   ],
+   "description": "The VPC is configured with natGateways:1 regardless of environment, so all egress traffic from ECS tasks and VPC-attached Lambdas (S3 access outside the gateway endpoint, external API calls, patch downloads) funnels through one NAT Gateway. An availability-zone outage or a deliberate resource-exhaustion attack against that single NAT path can take down document processing and the web application simultaneously.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Non-prod removal policies risk destroying forensic/security data",
+   "components": [
+    "CloudWatch Log Group (DmsTrailLogGroup)",
+    "S3 DocumentBucket",
+    "CfLogsBucket"
+   ],
+   "description": "For non-prod environments, CloudTrail's log group, the document bucket, and the CloudFront logs bucket are all set to RemovalPolicy.DESTROY with autoDeleteObjects true and a 1-year/short retention. If 'envName' is misconfigured or a non-prod stack is accidentally pointed at a production-like account, audit logs and documents could be irrecoverably deleted during stack teardown, destroying incident-response evidence.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Dual authentication paths to RDS increase credential sprawl",
+   "components": [
+    "MetadataDB (RDS)",
+    "dbCredentialsSecret",
+    "IAM database authentication"
+   ],
+   "description": "The RDS instance has iamAuthentication:true enabled while simultaneously relying on a Secrets Manager master password shared across five service principals. The two parallel auth mechanisms mean a compromised secret bypasses the benefit of IAM-based short-lived tokens, and rotating one credential path does not revoke access granted via the other.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Route53 alias/subdomain takeover risk",
+   "components": [
+    "Route53 ARecord/AaaaRecord",
+    "CloudFront distribution",
+    "hosted zone (fromLookup)"
+   ],
+   "description": "The A/AAAA records are configured as aliases to a specific CloudFront distribution found via route53Targets.CloudFrontTarget. If the CloudFront distribution or stack is ever deleted/recreated without removing the DNS alias first, the dangling record can be claimed by an attacker who stands up their own CloudFront distribution, enabling domain/subdomain takeover for docs.<domain>.",
+   "stride": [
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "SNS notification topic lacks an explicit restrictive resource policy",
+   "components": [
+    "NotificationTopic (SNS)",
+    "Lambda functions",
+    "ECS task role"
+   ],
+   "description": "The SNS topic is created with default access policy (grantPublish calls add specific principals, but no explicit DenyIfNotPrincipal baseline is set), so if additional subscriptions or cross-account access are later added without tightening the topic policy, arbitrary AWS principals in the account (or subscribed externally) could publish forged notification messages or subscribe to receive sensitive processing notifications.",
+   "stride": [
+    "Spoofing",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\":[{\"name\":\"CloudFront/WAF bypass via direct ALB access\",\"components\":[\"CloudFront\",\"WAFv2 WebACL\",\"Application Load Balancer\",\"AlbSg\",\"ECS Fargate Service (albFargateService)\"],\"description\":\"The WebACL is scoped to CLOUDFRONT only and the ALB is created with publicLoadBalancer:true, listening on 443 with a security group (AlbSg) that allows 0.0.0.0/0 on 443/80 \u2014 there is no origin-verification secret header or ALB-scoped WAF enforcing that traffic came through CloudFront. An attacker can resolve the ALB's own DNS name and send requests directly to it, completely bypassing CloudFront caching rules, WAF managed rule groups, and any CDN-level rate limiting.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Denial of Service\"]},{\"name\":\"Over-privileged Lambda and ECS IAM roles (blast radius)\",\"components\":[\"ThumbnailGenerator Lambda\",\"TextExtractor Lambda\",\"DocumentIndexer Lambda\",\"ECS task role (albFargateService)\",\"S3 DocumentBucket\",\"ArchiveBucket\",\"RDS MetadataDB\",\"DynamoDB UserSessionsTable\",\"EFS SharedEfs\"],\"description\":\"createLambdaFunction() grants every Lambda (and the ECS task role separately) grantReadWrite on the document bucket, write on the archive bucket, RDS connect, Secrets Manager read, DynamoDB read/write, and EFS read/write \u2014 regardless of what that specific function actually needs (e.g. ThumbnailGenerator doesn't need DB or session-table access). A code injection or dependency vulnerability in any single function (most likely TextExtractor parsing untrusted files) yields near-full read/write to all document storage, session data, and database credentials.\",\"stride\":[\"Elevation of Privilege\",\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Malicious document upload triggers RCE/SSRF in processing pipeline\",\"components\":[\"S3 DocumentBucket\",\"SQS DocProcessingQueue\",\"TextExtractor Lambda\",\"ThumbnailGenerator Lambda\",\"lambdaSg\",\"VPC private-app subnet\"],\"description\":\"Any object placed under the 'uploads/' prefix fires an S3 event straight to SQS and then to Lambda functions that parse arbitrary user-supplied PDFs/Office documents/images with no malware scanning, content-type validation, or sandboxing step. Known parser vulnerabilities (XXE, image-library RCE, zip-bomb) could let an attacker achieve code execution inside the Lambda's VPC-attached ENI, using the function's already-broad IAM role and VPC placement (private-app subnet, NAT egress) to pivot toward RDS, Redis, or exfiltrate data outbound.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\",\"Information Disclosure\"]},{\"name\":\"Shared RDS credential secret readable by many principals\",\"components\":[\"DBCredentialsSecret (Secrets Manager)\",\"MetadataDB (RDS)\",\"ThumbnailGenerator/TextExtractor/DocumentIndexer Lambdas\",\"ECS task role\"],\"description\":\"dbCredentialsSecret.grantRead() is called for every Lambda role and the ECS task role, meaning five distinct runtime principals can retrieve the master DB password. Compromise of the least-critical component (e.g. ThumbnailGenerator) grants the attacker the same database credentials used by the main application, enabling full read/write/delete on document metadata.\",\"stride\":[\"Information Disclosure\",\"Elevation of Privilege\"]},{\"name\":\"ElastiCache Redis without encryption or auth token\",\"components\":[\"RedisCache (ElastiCache)\",\"RedisSg\",\"ECS Fargate tasks\"],\"description\":\"The CfnCacheCluster is created with transitEncryptionEnabled/atRestEncryptionEnabled commented out and no AUTH token configured; only network-layer security group rules protect it. Any workload or compromised container that can reach port 6379 inside the VPC (e.g. a pivot from a compromised Lambda or ECS task sharing the subnet) can read or tamper with cached session/application data in plaintext without credentials.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Document bucket encrypted with SSE-S3 instead of customer-managed KMS\",\"components\":[\"S3 DocumentBucket\",\"S3 ArchiveBucket\",\"KMS (diagram intent)\"],\"description\":\"The architecture diagram depicts KMS protecting S3 document storage, but the CDK uses s3.BucketEncryption.S3_MANAGED for both DocumentBucket and ArchiveBucket. This mismatch means there is no customer-managed key policy, no ability to revoke/rotate access cryptographically, and no CloudTrail KMS key-usage trail to detect which principal actually decrypted a given document.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"CloudTrail missing S3 data-event logging for document exfiltration\",\"components\":[\"CloudTrail (DmsCloudTrail)\",\"S3 DocumentBucket\",\"S3 ArchiveBucket\"],\"description\":\"The Trail is configured with managementEvents: ALL but no S3 data-event selectors, so GetObject/PutObject/DeleteObject calls against the document and archive buckets are never recorded. An insider or attacker with stolen credentials could exfiltrate or delete sensitive documents with no forensic trail to detect or attribute the activity afterward.\",\"stride\":[\"Repudiation\",\"Information Disclosure\"]},{\"name\":\"DynamoDB session table broad write access enables session hijacking\",\"components\":[\"DynamoDB UserSessionsTable\",\"ECS task role\",\"Lambda roles\"],\"description\":\"userSessionsTable.grantReadWriteData() is given to every Lambda and the ECS task role, and point-in-time recovery is commented out. A compromised document-processing Lambda (not part of the normal auth flow) can forge, overwrite, or steal arbitrary user session records in DynamoDB, letting an attacker impersonate any logged-in user on the web tier.\",\"stride\":[\"Spoofing\",\"Elevation of Privilege\",\"Tampering\"]},{\"name\":\"Unencrypted SQS Dead Letter Queue retains sensitive metadata\",\"components\":[\"DocProcessingDLQ (SQS)\",\"DocProcessingQueue\"],\"description\":\"DocProcessingQueue uses QueueEncryption.KMS_MANAGED, but the paired FIFO deadLetterQueue is created with no encryption property set, defaulting to unencrypted. Failed processing messages (which may contain document identifiers, S3 keys, or user metadata) sit in plaintext for up to 14 days, readable by anyone with sqs:ReceiveMessage on that queue.\",\"stride\":[\"Information Disclosure\"]},{\"name\":\"Thin WAF rule set allows injection and volumetric abuse\",\"components\":[\"WAFv2 WebACL\",\"CloudFront\",\"ECS/ALB backend\"],\"description\":\"The WebACL only attaches AWSManagedRulesCommonRuleSet with defaultAction allow \u2014 there is no SQLi-specific rule group, no rate-based rule, and no bot-control, leaving the ALB-fronted web application exposed to SQL injection against RDS or to L7 DDoS/credential-stuffing that the WAF won't throttle.\",\"stride\":[\"Tampering\",\"Denial of Service\"]},{\"name\":\"Unvetted container supply chain for ECS Fargate application\",\"components\":[\"ECS Fargate task (AppService)\",\"ecs.ContainerImage.fromAsset(appCodePath)\",\"app-code/Dockerfile\"],\"description\":\"The stack auto-generates a placeholder Dockerfile from public.ecr.aws/amazonlinux at synth time if app-code doesn't exist, and builds/pushes the image via fromAsset with no ECR image scanning, signing, or pinned base-image digest enforced in the pipeline. A compromised or tampered build pipeline, or an unpatched base image, could ship a backdoored container that holds the broad task-role permissions described above.\",\"stride\":[\"Tampering\",\"Elevation of Privilege\"]},{\"name\":\"CloudFront forwards all headers/cookies and permits all HTTP methods to origin\",\"components\":[\"CloudFront distribution (AppDistribution)\",\"originRequestPolicy ALL_VIEWER_EXCEPT_HOST_HEADER\",\"AllowedMethods.ALLOW_ALL\"],\"description\":\"The default behavior uses OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER and AllowedMethods.ALLOW_ALL, forwarding every viewer header/cookie/query string and permitting PUT/DELETE/PATCH straight to the ALB origin. This expands the attack surface for cache-key confusion/cache poisoning and lets an attacker smuggle unexpected verbs or spoofed headers (e.g., forged X-Forwarded-For) into the backend that application-layer logic may trust.\",\"stride\":[\"Tampering\",\"Spoofing\"]},{\"name\":\"Shared EFS volume without access-point isolation\",\"components\":[\"EFS SharedEfs\",\"ECS Fargate containers\",\"efsSg\"],\"description\":\"The EFS file system is mounted by ECS containers (and potentially Lambdas) via a generic security-group rule without defined EFS Access Points enforcing per-tenant root directories or POSIX user restrictions. A compromised container process can traverse the shared NFS mount and read or tamper with files belonging to other documents/tenants/processes using the same file system.\",\"stride\":[\"Information Disclosure\",\"Tampering\"]},{\"name\":\"Single NAT Gateway as availability single point of failure\",\"components\":[\"NATGateway\",\"private-app subnets\",\"ECS Fargate tasks\",\"Lambda functions\"],\"description\":\"The VPC is configured with natGateways:1 regardless of environment, so all egress traffic from ECS tasks and VPC-attached Lambdas (S3 access outside the gateway endpoint, external API calls, patch downloads) funnels through one NAT Gateway. An availability-zone outage or a deliberate resource-exhaustion attack against that single NAT path can take down document processing and the web application simultaneously.\",\"stride\":[\"Denial of Service\"]},{\"name\":\"Non-prod removal policies risk destroying forensic/security data\",\"components\":[\"CloudWatch Log Group (DmsTrailLogGroup)\",\"S3 DocumentBucket\",\"CfLogsBucket\"],\"description\":\"For non-prod environments, CloudTrail's log group, the document bucket, and the CloudFront logs bucket are all set to RemovalPolicy.DESTROY with autoDeleteObjects true and a 1-year/short retention. If 'envName' is misconfigured or a non-prod stack is accidentally pointed at a production-like account, audit logs and documents could be irrecoverably deleted during stack teardown, destroying incident-response evidence.\",\"stride\":[\"Repudiation\"]},{\"name\":\"Dual authentication paths to RDS increase credential sprawl\",\"components\":[\"MetadataDB (RDS)\",\"dbCredentialsSecret\",\"IAM database authentication\"],\"description\":\"The RDS instance has iamAuthentication:true enabled while simultaneously relying on a Secrets Manager master password shared across five service principals. The two parallel auth mechanisms mean a compromised secret bypasses the benefit of IAM-based short-lived tokens, and rotating one credential path does not revoke access granted via the other.\",\"stride\":[\"Elevation of Privilege\"]},{\"name\":\"Route53 alias/subdomain takeover risk\",\"components\":[\"Route53 ARecord/AaaaRecord\",\"CloudFront distribution\",\"hosted zone (fromLookup)\"],\"description\":\"The A/AAAA records are configured as aliases to a specific CloudFront distribution found via route53Targets.CloudFrontTarget. If the CloudFront distribution or stack is ever deleted/recreated without removing the DNS alias first, the dangling record can be claimed by an attacker who stands up their own CloudFront distribution, enabling domain/subdomain takeover for docs.<domain>.\",\"stride\":[\"Spoofing\"]},{\"name\":\"SNS notification topic lacks an explicit restrictive resource policy\",\"components\":[\"NotificationTopic (SNS)\",\"Lambda functions\",\"ECS task role\"],\"description\":\"The SNS topic is created with default access policy (grantPublish calls add specific principals, but no explicit DenyIfNotPrincipal baseline is set), so if additional subscriptions or cross-account access are later added without tightening the topic policy, arbitrary AWS principals in the account (or subscribed externally) could publish forged notification messages or subscribe to receive sensitive processing notifications.\",\"stride\":[\"Spoofing\",\"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 18015,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 9017,
+    "output_tokens_details": {
+     "thinking_tokens": 4670
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 18015,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 9017,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 18015,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 18015
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

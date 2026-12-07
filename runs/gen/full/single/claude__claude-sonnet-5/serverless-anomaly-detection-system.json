@@ -1,0 +1,242 @@
+{
+ "system": "serverless-anomaly-detection-system",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly broad shared Lambda execution role",
+   "components": [
+    "BaseLambdaRole (IAM)",
+    "DataPreprocessingLambda",
+    "AnomalyDetectionLambda",
+    "AlertNotificationLambda"
+   ],
+   "description": "All three Lambda functions share a single IAM role (baseLambdaRole) and grants (DynamoDB RW, SNS publish, SageMaker InvokeEndpoint, Kinesis read) are accumulated onto that one role rather than scoped per-function. Compromising any single Lambda (e.g. via a vulnerable npm dependency in the preprocessing function) gives the attacker the combined permissions of all three functions, enabling lateral movement to tamper with DynamoDB thresholds, invoke the SageMaker endpoint, or spam SNS alerts.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "SageMaker execution role reused from Lambda role",
+   "components": [
+    "AnomalyDetectionModel (SageMaker CfnModel)",
+    "BaseLambdaRole (IAM)"
+   ],
+   "description": "The SageMaker CfnModel's executionRoleArn is set to baseLambdaRole instead of a dedicated SageMaker execution role. If the inference container is compromised or a malicious model artifact executes code, it inherits all permissions granted to the Lambda role (DynamoDB, SNS, Kinesis), turning a model-serving compromise into full pipeline compromise.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Untrusted/hardcoded ML container image supply chain",
+   "components": [
+    "AnomalyDetectionModel (SageMaker CfnModel)",
+    "SageMaker Endpoint",
+    "ModelArtifactsBucket (S3)"
+   ],
+   "description": "The SageMaker model references a hardcoded container image URI in an arbitrary external AWS account's ECR registry rather than a verified, account-owned, signed image. An attacker who controls or typosquats that registry/account could supply a backdoored inference container that manipulates anomaly scores (suppressing real incidents) or exfiltrates streamed data passed to the endpoint.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Confused-deputy S3 access for SageMaker service principal",
+   "components": [
+    "ModelArtifactsBucket (S3)",
+    "SageMaker service"
+   ],
+   "description": "modelArtifactsBucket.grantRead(new ServicePrincipal('sagemaker.amazonaws.com')) grants read access to the bucket for the SageMaker service principal account-wide, without aws:SourceArn/SourceAccount conditions. Any SageMaker job or endpoint in the account (or potentially a misconfigured cross-account SageMaker resource) could read the proprietary model artifacts, enabling model theft/extraction.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated/unvalidated data ingestion into Kinesis",
+   "components": [
+    "RealtimeDataStream (Kinesis)",
+    "DataPreprocessingLambda"
+   ],
+   "description": "No producer-side authentication, schema validation, or anomaly-source verification is shown for records entering the Kinesis stream. An attacker who obtains any PutRecord-capable credential (or exploits a weakly-authenticated upstream device/API) can inject forged telemetry to poison the anomaly model's training/threshold history in DynamoDB or flood the pipeline with fabricated events to mask real anomalies.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Missing authorization boundary between web UI and backend",
+   "components": [
+    "Web UI (Amplify)",
+    "CloudFront",
+    "DynamoDB",
+    "Kinesis"
+   ],
+   "description": "The architecture shows the UI served via CloudFront/Amplify but no API Gateway, Cognito identity pool, or backend API is defined to mediate access to DynamoDB/Kinesis. If the client application embeds AWS credentials or calls backend resources directly, any browser-side compromise (XSS, token leakage) could grant direct unauthorized read/write to historical data and thresholds.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Weak CloudFront access control and no WAF",
+   "components": [
+    "CloudFront Distribution",
+    "WebAppBucket (S3)",
+    "WebAppOAI"
+   ],
+   "description": "The distribution uses a legacy Origin Access Identity (OAI) instead of Origin Access Control (OAC) and has no AWS WAF association. This leaves the web app exposed to common L7 attacks (XSS, credential stuffing, bot scraping) and relies on an older access-control mechanism with known limitations for restricting S3 origin access.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unrestricted SNS topic access policy",
+   "components": [
+    "SnsAlertsTopic (SNS)"
+   ],
+   "description": "No explicit topic resource policy is defined beyond default account-owner access; publish/subscribe permissions rely only on the grantPublish() calls to specific Lambdas. If the topic policy or account boundary is misconfigured, an external principal could subscribe to receive confidential anomaly alerts or publish spoofed alert messages to confuse responders (alert fatigue or suppression).",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lack of customer-managed KMS keys for data at rest",
+   "components": [
+    "HistoricalDataTable (DynamoDB)",
+    "RealtimeDataStream (Kinesis)"
+   ],
+   "description": "DynamoDB uses default AWS-owned encryption (no KMS CMK specified) while Kinesis uses the default AWS-managed KMS key rather than a customer-managed key with a scoped key policy. This removes fine-grained control over who can decrypt historical anomaly data and streamed events, weakening defense-in-depth if IAM policies are later misconfigured.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Sensitive data exposure via CloudWatch Logs",
+   "components": [
+    "CloudWatch Metrics & Logs",
+    "DataPreprocessingLambda",
+    "AnomalyDetectionLambda"
+   ],
+   "description": "LOG_LEVEL can be set to DEBUG and Lambda functions log event payloads/environment context to CloudWatch with no mention of redaction or log encryption with a CMK. Anyone with logs:GetLogEvents on the account (including over-privileged roles from the shared IAM role issue) could read raw historical data, thresholds, or SageMaker responses.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No throttling/DLQ for Kinesis-triggered Lambda, enabling pipeline stall",
+   "components": [
+    "RealtimeDataStream (Kinesis)",
+    "DataPreprocessingLambda"
+   ],
+   "description": "The KinesisEventSource has a large batch size/window but no bisectBatchOnFunctionError, DLQ, or reserved concurrency configured. A single malformed 'poison pill' record (crafted by an attacker with stream write access) can cause the Lambda to repeatedly fail, stalling the shard and halting real-time anomaly detection for all tenants sharing that shard.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Single-shard Kinesis stream as cheap DoS vector",
+   "components": [
+    "RealtimeDataStream (Kinesis)"
+   ],
+   "description": "shardCount is fixed at 1 with no auto-scaling, so an attacker able to send high-volume PutRecord traffic (e.g., from a compromised IoT device or leaked producer credential) can quickly exceed the 1MB/s-1000rec/s shard limit, causing ProvisionedThroughputExceededException and starving legitimate anomaly events from being processed.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Inverted/confused Lambda invoke trust relationships",
+   "components": [
+    "DataPreprocessingLambda",
+    "AnomalyDetectionLambda",
+    "AlertNotificationLambda"
+   ],
+   "description": "The code grants preprocessingLambda.grantInvoke(anomalyDetectionLambda) and anomalyDetectionLambda.grantInvoke(alertNotificationLambda) \u2014 backwards from the intended data flow \u2014 while no actual invoke call wires the functions together. This leaves unclear, unused invoke permissions that increase the attack surface: if any one function is compromised, it can directly invoke an upstream function out of its intended trust direction.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No network isolation (VPC/PrivateLink) for compute and ML endpoint",
+   "components": [
+    "DataPreprocessingLambda",
+    "AnomalyDetectionLambda",
+    "SageMaker Endpoint"
+   ],
+   "description": "Lambdas and the SageMaker endpoint run with default internet egress and no VPC/PrivateLink/security-group restriction. If a Lambda or the inference container is compromised (e.g., via a malicious dependency or the untrusted container image noted above), unrestricted outbound access makes exfiltrating DynamoDB data or model weights to an attacker-controlled endpoint straightforward.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No MFA delete/Object Lock on versioned artifact buckets",
+   "components": [
+    "ModelArtifactsBucket (S3)",
+    "WebAppBucket (S3)"
+   ],
+   "description": "Both buckets are versioned but lack MFA Delete or S3 Object Lock. An attacker who obtains write/delete credentials to these buckets (e.g., via the over-privileged shared IAM role or a compromised CI/CD pipeline) could silently overwrite or delete the production ML model or web app assets, planting a malicious model/version or causing an outage.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Plaintext, pipeline-controlled configuration enabling silent reconfiguration",
+   "components": [
+    "cdk.json context (EnvironmentConfig)",
+    "SnsAlertsTopic",
+    "featureFlags"
+   ],
+   "description": "notificationEmail, feature flags, and account/region are sourced from CDK context (cdk.json) with no mention of signing or approval gates. An attacker with CI/CD or repo write access could redirect alert emails to an external address, silently disable SageMaker integration, or alter retention/backup flags, undermining detection and response without touching application code.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overly broad shared Lambda execution role\", \"components\": [\"BaseLambdaRole (IAM)\", \"DataPreprocessingLambda\", \"AnomalyDetectionLambda\", \"AlertNotificationLambda\"], \"description\": \"All three Lambda functions share a single IAM role (baseLambdaRole) and grants (DynamoDB RW, SNS publish, SageMaker InvokeEndpoint, Kinesis read) are accumulated onto that one role rather than scoped per-function. Compromising any single Lambda (e.g. via a vulnerable npm dependency in the preprocessing function) gives the attacker the combined permissions of all three functions, enabling lateral movement to tamper with DynamoDB thresholds, invoke the SageMaker endpoint, or spam SNS alerts.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"SageMaker execution role reused from Lambda role\", \"components\": [\"AnomalyDetectionModel (SageMaker CfnModel)\", \"BaseLambdaRole (IAM)\"], \"description\": \"The SageMaker CfnModel's executionRoleArn is set to baseLambdaRole instead of a dedicated SageMaker execution role. If the inference container is compromised or a malicious model artifact executes code, it inherits all permissions granted to the Lambda role (DynamoDB, SNS, Kinesis), turning a model-serving compromise into full pipeline compromise.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Untrusted/hardcoded ML container image supply chain\", \"components\": [\"AnomalyDetectionModel (SageMaker CfnModel)\", \"SageMaker Endpoint\", \"ModelArtifactsBucket (S3)\"], \"description\": \"The SageMaker model references a hardcoded container image URI in an arbitrary external AWS account's ECR registry rather than a verified, account-owned, signed image. An attacker who controls or typosquats that registry/account could supply a backdoored inference container that manipulates anomaly scores (suppressing real incidents) or exfiltrates streamed data passed to the endpoint.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Confused-deputy S3 access for SageMaker service principal\", \"components\": [\"ModelArtifactsBucket (S3)\", \"SageMaker service\"], \"description\": \"modelArtifactsBucket.grantRead(new ServicePrincipal('sagemaker.amazonaws.com')) grants read access to the bucket for the SageMaker service principal account-wide, without aws:SourceArn/SourceAccount conditions. Any SageMaker job or endpoint in the account (or potentially a misconfigured cross-account SageMaker resource) could read the proprietary model artifacts, enabling model theft/extraction.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unauthenticated/unvalidated data ingestion into Kinesis\", \"components\": [\"RealtimeDataStream (Kinesis)\", \"DataPreprocessingLambda\"], \"description\": \"No producer-side authentication, schema validation, or anomaly-source verification is shown for records entering the Kinesis stream. An attacker who obtains any PutRecord-capable credential (or exploits a weakly-authenticated upstream device/API) can inject forged telemetry to poison the anomaly model's training/threshold history in DynamoDB or flood the pipeline with fabricated events to mask real anomalies.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Missing authorization boundary between web UI and backend\", \"components\": [\"Web UI (Amplify)\", \"CloudFront\", \"DynamoDB\", \"Kinesis\"], \"description\": \"The architecture shows the UI served via CloudFront/Amplify but no API Gateway, Cognito identity pool, or backend API is defined to mediate access to DynamoDB/Kinesis. If the client application embeds AWS credentials or calls backend resources directly, any browser-side compromise (XSS, token leakage) could grant direct unauthorized read/write to historical data and thresholds.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Weak CloudFront access control and no WAF\", \"components\": [\"CloudFront Distribution\", \"WebAppBucket (S3)\", \"WebAppOAI\"], \"description\": \"The distribution uses a legacy Origin Access Identity (OAI) instead of Origin Access Control (OAC) and has no AWS WAF association. This leaves the web app exposed to common L7 attacks (XSS, credential stuffing, bot scraping) and relies on an older access-control mechanism with known limitations for restricting S3 origin access.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unrestricted SNS topic access policy\", \"components\": [\"SnsAlertsTopic (SNS)\"], \"description\": \"No explicit topic resource policy is defined beyond default account-owner access; publish/subscribe permissions rely only on the grantPublish() calls to specific Lambdas. If the topic policy or account boundary is misconfigured, an external principal could subscribe to receive confidential anomaly alerts or publish spoofed alert messages to confuse responders (alert fatigue or suppression).\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Lack of customer-managed KMS keys for data at rest\", \"components\": [\"HistoricalDataTable (DynamoDB)\", \"RealtimeDataStream (Kinesis)\"], \"description\": \"DynamoDB uses default AWS-owned encryption (no KMS CMK specified) while Kinesis uses the default AWS-managed KMS key rather than a customer-managed key with a scoped key policy. This removes fine-grained control over who can decrypt historical anomaly data and streamed events, weakening defense-in-depth if IAM policies are later misconfigured.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Sensitive data exposure via CloudWatch Logs\", \"components\": [\"CloudWatch Metrics & Logs\", \"DataPreprocessingLambda\", \"AnomalyDetectionLambda\"], \"description\": \"LOG_LEVEL can be set to DEBUG and Lambda functions log event payloads/environment context to CloudWatch with no mention of redaction or log encryption with a CMK. Anyone with logs:GetLogEvents on the account (including over-privileged roles from the shared IAM role issue) could read raw historical data, thresholds, or SageMaker responses.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No throttling/DLQ for Kinesis-triggered Lambda, enabling pipeline stall\", \"components\": [\"RealtimeDataStream (Kinesis)\", \"DataPreprocessingLambda\"], \"description\": \"The KinesisEventSource has a large batch size/window but no bisectBatchOnFunctionError, DLQ, or reserved concurrency configured. A single malformed 'poison pill' record (crafted by an attacker with stream write access) can cause the Lambda to repeatedly fail, stalling the shard and halting real-time anomaly detection for all tenants sharing that shard.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Single-shard Kinesis stream as cheap DoS vector\", \"components\": [\"RealtimeDataStream (Kinesis)\"], \"description\": \"shardCount is fixed at 1 with no auto-scaling, so an attacker able to send high-volume PutRecord traffic (e.g., from a compromised IoT device or leaked producer credential) can quickly exceed the 1MB/s-1000rec/s shard limit, causing ProvisionedThroughputExceededException and starving legitimate anomaly events from being processed.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Inverted/confused Lambda invoke trust relationships\", \"components\": [\"DataPreprocessingLambda\", \"AnomalyDetectionLambda\", \"AlertNotificationLambda\"], \"description\": \"The code grants preprocessingLambda.grantInvoke(anomalyDetectionLambda) and anomalyDetectionLambda.grantInvoke(alertNotificationLambda) \u2014 backwards from the intended data flow \u2014 while no actual invoke call wires the functions together. This leaves unclear, unused invoke permissions that increase the attack surface: if any one function is compromised, it can directly invoke an upstream function out of its intended trust direction.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"No network isolation (VPC/PrivateLink) for compute and ML endpoint\", \"components\": [\"DataPreprocessingLambda\", \"AnomalyDetectionLambda\", \"SageMaker Endpoint\"], \"description\": \"Lambdas and the SageMaker endpoint run with default internet egress and no VPC/PrivateLink/security-group restriction. If a Lambda or the inference container is compromised (e.g., via a malicious dependency or the untrusted container image noted above), unrestricted outbound access makes exfiltrating DynamoDB data or model weights to an attacker-controlled endpoint straightforward.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No MFA delete/Object Lock on versioned artifact buckets\", \"components\": [\"ModelArtifactsBucket (S3)\", \"WebAppBucket (S3)\"], \"description\": \"Both buckets are versioned but lack MFA Delete or S3 Object Lock. An attacker who obtains write/delete credentials to these buckets (e.g., via the over-privileged shared IAM role or a compromised CI/CD pipeline) could silently overwrite or delete the production ML model or web app assets, planting a malicious model/version or causing an outage.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Plaintext, pipeline-controlled configuration enabling silent reconfiguration\", \"components\": [\"cdk.json context (EnvironmentConfig)\", \"SnsAlertsTopic\", \"featureFlags\"], \"description\": \"notificationEmail, feature flags, and account/region are sourced from CDK context (cdk.json) with no mention of signing or approval gates. An attacker with CI/CD or repo write access could redirect alert emails to an external address, silently disable SageMaker integration, or alter retention/backup flags, undermining detection and response without touching application code.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 12363,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 9177,
+    "output_tokens_details": {
+     "thinking_tokens": 5621
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 12363,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 9177,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 12363,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 12363
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

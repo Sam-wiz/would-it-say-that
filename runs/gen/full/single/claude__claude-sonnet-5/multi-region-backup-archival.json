@@ -1,0 +1,314 @@
+{
+ "system": "multi-region-backup-archival",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Overly permissive S3 replication IAM role enables cross-region data exfiltration",
+   "components": [
+    "S3ReplicationRole",
+    "PrimaryS3Bucket",
+    "SecondaryS3Bucket",
+    "PrimaryKmsKey",
+    "SecondaryKmsKey"
+   ],
+   "description": "The S3ReplicationRole is assumed by the s3.amazonaws.com service principal without a confused-deputy condition (no aws:SourceArn/aws:SourceAccount restricting it to this specific bucket's replication config). An attacker who can create or modify a replication configuration in the account, or who compromises another S3 bucket owner relationship, could reuse this role to read/replicate objects from the primary KMS-encrypted bucket out to an attacker-controlled destination.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "IAM Authentication bypass combined with weak Aurora credential management",
+   "components": [
+    "AuroraPrimaryCluster",
+    "AuroraGlobalCluster",
+    "rds.Credentials.fromUsername"
+   ],
+   "description": "Credentials are created via rds.Credentials.fromUsername without explicit Secrets Manager integration shown, risking a generated secret with default rotation disabled or accidental hardcoding of dbUsername='admin' in context defaults. Combined with iamAuthentication:true but no enforcement that password auth is disabled, an attacker with network access to the isolated subnet (e.g., via a compromised EC2 in the same SG chain) could attempt credential-based login instead of being forced through short-lived IAM tokens.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "EC2 instance compromise leading to S3 backup tampering and ransomware-style encryption",
+   "components": [
+    "AppServerInstance (EC2)",
+    "ec2Sg",
+    "PrimaryS3Bucket",
+    "ec2Instance.role"
+   ],
+   "description": "The EC2 instance's IAM role is granted s3:PutObject-level write access to 'backups/*' in the primary bucket; if the instance is compromised via a public-facing app or SSRF against the instance metadata service, the attacker can write malicious/corrupted backup objects, overwrite legitimate recovery points, or exploit versioning to hide tampered data among genuine backups.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Storage Gateway activation hijack / man-in-the-middle during on-prem to cloud transfer",
+   "components": [
+    "StorageGateway",
+    "onprem_servers",
+    "StorageGatewayS3AccessRole",
+    "PrimaryS3Bucket"
+   ],
+   "description": "Storage Gateway activation is done out-of-band (noted as L1/manual in the CDK comments) and the StorageGatewayS3AccessRole grants grantReadWrite on the entire primary bucket rather than a scoped prefix. An attacker who intercepts the gateway activation process or compromises an on-prem server feeding the gateway could inject falsified backup data or exfiltrate all bucket contents through the overly broad read/write grant.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "AWS Backup role assumption with no resource scoping enables selection-based data exfiltration",
+   "components": [
+    "BackupSelectionRole",
+    "backup.amazonaws.com",
+    "PrimaryBackupVault",
+    "EC2/Aurora/DynamoDB tagged resources"
+   ],
+   "description": "BackupSelectionRole is created with only assumedBy set and a comment 'Add necessary permissions if default is not enough', implying it may rely on broad AWS-managed backup policies. An attacker who can tag arbitrary resources with 'Backup:Daily' (e.g., via a compromised low-privilege IAM user with tagging rights) could cause AWS Backup to snapshot and copy sensitive resources outside their intended scope, or an attacker who compromises this role could create unauthorized recovery points and restore them into attacker-controlled environments.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Cross-region KMS key policy misconfiguration blocking or enabling replica decryption",
+   "components": [
+    "PrimaryKmsKey",
+    "SecondaryKmsKey",
+    "S3ReplicationRole",
+    "SecondaryS3Bucket"
+   ],
+   "description": "The replication role is granted kms:Decrypt on the primary key and kms:Encrypt on the secondary key via kms:ViaService conditions scoped only to the S3 service endpoint, but there's no explicit key policy statement on the CMKs themselves granting this role access (default key policy may not include it). If a broader principal (e.g., any role with kms:ViaService s3 condition satisfied) is inadvertently allowed via key policy drift, any S3-interacting role in the account could decrypt primary-region backup data.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "DynamoDB Global Table replica region compromise leading to cross-region data poisoning",
+   "components": [
+    "DynamoDBGlobalTable",
+    "DynamoDBPrimaryTable",
+    "secondary_dynamodb"
+   ],
+   "description": "DynamoDB global tables use last-writer-wins replication with no application-level conflict validation; an attacker who compromises IAM credentials scoped to the secondary region replica (which may have weaker monitoring/alerting than primary) can write malicious items that silently propagate back to the primary table and overwrite legitimate backup metadata or configuration records.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Backup vault and bucket deletion/ransomware via stolen admin credentials despite RETAIN policies",
+   "components": [
+    "PrimaryBackupVault",
+    "PrimaryS3Bucket",
+    "SecondaryS3Bucket",
+    "AuroraGlobalCluster"
+   ],
+   "description": "RemovalPolicy.RETAIN protects against CloudFormation stack deletion but not against an attacker with sufficient IAM privileges (e.g., compromised admin or CI/CD pipeline credentials) directly calling backup:DeleteBackupVault, s3:DeleteBucket (after emptying versions), or rds:DeleteDBCluster via the API/console, since no Vault Lock or MFA-delete is configured on the backup vault or S3 buckets.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Missing S3 bucket policy enforcement allows cross-account or anonymous access despite BLOCK_ALL public access setting",
+   "components": [
+    "PrimaryS3Bucket",
+    "SecondaryS3Bucket"
+   ],
+   "description": "BlockPublicAccess.BLOCK_ALL prevents public ACLs/policies but does not prevent overly permissive bucket policies granting access to other AWS accounts (no explicit bucket policy restricting principals is defined). A misconfigured or attacker-added bucket policy statement (via compromised deploy credentials) could grant a non-org AWS account read access to all historical backup data, including Aurora/DynamoDB snapshots stored under the bucket prefixes.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "VPC NAT Gateway single point of egress enables data exfiltration path from compromised EC2",
+   "components": [
+    "PrimaryVPC",
+    "natGateways: 1",
+    "AppServerInstance"
+   ],
+   "description": "The single NAT gateway configuration (cost-optimized) provides egress for the private subnet; if the EC2 instance is compromised, the attacker can use this NAT path to exfiltrate backup data or Aurora credentials to an external C2 server, and no egress filtering (e.g., VPC endpoints forcing S3/KMS traffic to stay on AWS backbone, or NACLs restricting destinations) is configured to limit this.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lack of MFA-delete and Backup Vault Lock enables insider or compromised-credential ransomware on recovery points",
+   "components": [
+    "PrimaryBackupVault",
+    "PrimaryS3Bucket (versioned)"
+   ],
+   "description": "Versioning is enabled but MFA Delete is not configured on the S3 buckets, and AWS Backup Vault Lock (compliance mode) is not applied to PrimaryBackupVault; an attacker with s3:DeleteObjectVersion or backup:DeleteRecoveryPoint permissions (via stolen credentials or insider threat) can permanently destroy all recovery points and current+historical backup versions, defeating the entire purpose of the DR/backup architecture.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Repudiation of backup/restore actions due to absent centralized logging configuration",
+   "components": [
+    "AWS Backup",
+    "PrimaryS3Bucket",
+    "AuroraPrimaryCluster",
+    "DynamoDBPrimaryTable"
+   ],
+   "description": "No CloudTrail data-events, S3 server access logging, or AWS Backup Audit Manager configuration is defined in the CDK; an attacker performing unauthorized restores (e.g., exfiltrating a DB snapshot to view sensitive data) or deleting recovery points would leave no forensic trail, hampering incident response and allowing repeated undetected abuse.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Security group overly permissive outbound rule on EC2 allows lateral movement to Aurora",
+   "components": [
+    "ec2Sg",
+    "auroraSg",
+    "AuroraPrimaryCluster"
+   ],
+   "description": "ec2Sg is configured with allowAllOutbound:true and auroraSg allows ingress from the entire ec2Sg on port 3306; any single compromised workload in that security group (not just the backup app server) gains direct network-level reachability to the Aurora cluster, widening the blast radius beyond the intended backup EC2 instance.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Supply-chain / CI-CD compromise of the CDK deployment pipeline to inject malicious IAM policies",
+   "components": [
+    "cdk.ts (whole stack)",
+    "replicationRole",
+    "storageGatewayRole",
+    "BackupSelectionRole"
+   ],
+   "description": "Since all cross-account/cross-region trust relationships (replication role, backup selection role, storage gateway role) are defined in this single CDK codebase, an attacker who compromises the CI/CD pipeline or developer credentials used to deploy this stack can inject a trust policy or additional IAM statement granting themselves persistent backdoor access to all backup data across both regions in one deployment.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Cross-region replica KMS key policy omission causing silent backup data loss (availability threat)",
+   "components": [
+    "SecondaryKmsKey",
+    "SecondaryS3Bucket",
+    "replicationRole"
+   ],
+   "description": "If the secondary KMS key's key policy is not updated to trust the replication role/principal (common CDK cross-stack key policy gap when keys and consuming roles are in different stacks/regions), replication silently fails for KMS-encrypted objects, meaning an attacker-triggered primary region outage or data destruction event would find the secondary region's DR copy incomplete or stale, undermining DR guarantees.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "On-premises server compromise used as initial foothold to poison the entire backup chain",
+   "components": [
+    "onprem_servers",
+    "StorageGateway",
+    "PrimaryS3Bucket",
+    "SecondaryS3Bucket (via CRR)"
+   ],
+   "description": "Because on-prem servers push data through Storage Gateway directly into the primary S3 bucket which then cross-region-replicates automatically, a compromised on-prem server (e.g., via phishing or unpatched software) can inject malware-laden or tampered 'backup' files that propagate automatically into the secondary region, creating a persistent, replicated foothold that survives primary-region incident response.",
+   "stride": [
+    "Tampering",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "DynamoDB table deletion protection gap despite RETAIN policy",
+   "components": [
+    "DynamoDBPrimaryTable",
+    "DynamoDBGlobalTable"
+   ],
+   "description": "deletionProtection is not explicitly enabled on the DynamoDB tables/global table construct; relying solely on CloudFormation RemovalPolicy.RETAIN does not stop a direct dynamodb:DeleteTable API call by an attacker with stolen IAM credentials, allowing destruction of the primary table and potential cascading failure of the global table replication relationship.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Global Aurora cluster writer-only exposure increases blast radius for cross-region credential reuse",
+   "components": [
+    "AuroraGlobalCluster",
+    "auroraPrimary",
+    "secondary_aurora"
+   ],
+   "description": "The global cluster's writer instance and credentials are defined once in the primary region and implicitly trusted by the secondary reader; if an attacker extracts the shared cluster credentials/IAM auth tokens from the primary region (e.g., via a compromised EC2 with DB access), those same credentials can likely be used to query the secondary region's reader endpoint, doubling the attack surface for data exfiltration from a single credential theft.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Lifecycle policy abuse to force premature data deletion (anti-forensic attack)",
+   "components": [
+    "PrimaryS3Bucket lifecycle rules",
+    "s3ExpirationDays context parameter"
+   ],
+   "description": "s3ExpirationDays and other lifecycle parameters are sourced from CDK context (app.node.tryGetContext) which can be overridden at deploy time via -c flags; an attacker with deploy pipeline access could redeploy the stack with a drastically shortened expiration (e.g., 1 day) to rapidly purge historical backups and cover tracks of a prior data tampering or exfiltration event.",
+   "stride": [
+    "Tampering",
+    "Denial of Service",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Public subnet exposure of backup-related EC2 if instance is misplaced across environments",
+   "components": [
+    "PrimaryVPC PublicSubnet",
+    "ec2Sg",
+    "AppServerInstance"
+   ],
+   "description": "Although AppServerInstance is explicitly placed in PRIVATE_WITH_EGRESS, the VPC also defines a PublicSubnet with no resources currently in it; configuration drift (e.g., a future change or manual console edit moving the instance or adding a public IP) combined with ec2Sg's allowAllOutbound could expose the backup processing instance directly to the internet, enabling direct remote exploitation.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Overly permissive S3 replication IAM role enables cross-region data exfiltration\", \"components\": [\"S3ReplicationRole\", \"PrimaryS3Bucket\", \"SecondaryS3Bucket\", \"PrimaryKmsKey\", \"SecondaryKmsKey\"], \"description\": \"The S3ReplicationRole is assumed by the s3.amazonaws.com service principal without a confused-deputy condition (no aws:SourceArn/aws:SourceAccount restricting it to this specific bucket's replication config). An attacker who can create or modify a replication configuration in the account, or who compromises another S3 bucket owner relationship, could reuse this role to read/replicate objects from the primary KMS-encrypted bucket out to an attacker-controlled destination.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"IAM Authentication bypass combined with weak Aurora credential management\", \"components\": [\"AuroraPrimaryCluster\", \"AuroraGlobalCluster\", \"rds.Credentials.fromUsername\"], \"description\": \"Credentials are created via rds.Credentials.fromUsername without explicit Secrets Manager integration shown, risking a generated secret with default rotation disabled or accidental hardcoding of dbUsername='admin' in context defaults. Combined with iamAuthentication:true but no enforcement that password auth is disabled, an attacker with network access to the isolated subnet (e.g., via a compromised EC2 in the same SG chain) could attempt credential-based login instead of being forced through short-lived IAM tokens.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"EC2 instance compromise leading to S3 backup tampering and ransomware-style encryption\", \"components\": [\"AppServerInstance (EC2)\", \"ec2Sg\", \"PrimaryS3Bucket\", \"ec2Instance.role\"], \"description\": \"The EC2 instance's IAM role is granted s3:PutObject-level write access to 'backups/*' in the primary bucket; if the instance is compromised via a public-facing app or SSRF against the instance metadata service, the attacker can write malicious/corrupted backup objects, overwrite legitimate recovery points, or exploit versioning to hide tampered data among genuine backups.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Storage Gateway activation hijack / man-in-the-middle during on-prem to cloud transfer\", \"components\": [\"StorageGateway\", \"onprem_servers\", \"StorageGatewayS3AccessRole\", \"PrimaryS3Bucket\"], \"description\": \"Storage Gateway activation is done out-of-band (noted as L1/manual in the CDK comments) and the StorageGatewayS3AccessRole grants grantReadWrite on the entire primary bucket rather than a scoped prefix. An attacker who intercepts the gateway activation process or compromises an on-prem server feeding the gateway could inject falsified backup data or exfiltrate all bucket contents through the overly broad read/write grant.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"AWS Backup role assumption with no resource scoping enables selection-based data exfiltration\", \"components\": [\"BackupSelectionRole\", \"backup.amazonaws.com\", \"PrimaryBackupVault\", \"EC2/Aurora/DynamoDB tagged resources\"], \"description\": \"BackupSelectionRole is created with only assumedBy set and a comment 'Add necessary permissions if default is not enough', implying it may rely on broad AWS-managed backup policies. An attacker who can tag arbitrary resources with 'Backup:Daily' (e.g., via a compromised low-privilege IAM user with tagging rights) could cause AWS Backup to snapshot and copy sensitive resources outside their intended scope, or an attacker who compromises this role could create unauthorized recovery points and restore them into attacker-controlled environments.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Cross-region KMS key policy misconfiguration blocking or enabling replica decryption\", \"components\": [\"PrimaryKmsKey\", \"SecondaryKmsKey\", \"S3ReplicationRole\", \"SecondaryS3Bucket\"], \"description\": \"The replication role is granted kms:Decrypt on the primary key and kms:Encrypt on the secondary key via kms:ViaService conditions scoped only to the S3 service endpoint, but there's no explicit key policy statement on the CMKs themselves granting this role access (default key policy may not include it). If a broader principal (e.g., any role with kms:ViaService s3 condition satisfied) is inadvertently allowed via key policy drift, any S3-interacting role in the account could decrypt primary-region backup data.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"DynamoDB Global Table replica region compromise leading to cross-region data poisoning\", \"components\": [\"DynamoDBGlobalTable\", \"DynamoDBPrimaryTable\", \"secondary_dynamodb\"], \"description\": \"DynamoDB global tables use last-writer-wins replication with no application-level conflict validation; an attacker who compromises IAM credentials scoped to the secondary region replica (which may have weaker monitoring/alerting than primary) can write malicious items that silently propagate back to the primary table and overwrite legitimate backup metadata or configuration records.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"Backup vault and bucket deletion/ransomware via stolen admin credentials despite RETAIN policies\", \"components\": [\"PrimaryBackupVault\", \"PrimaryS3Bucket\", \"SecondaryS3Bucket\", \"AuroraGlobalCluster\"], \"description\": \"RemovalPolicy.RETAIN protects against CloudFormation stack deletion but not against an attacker with sufficient IAM privileges (e.g., compromised admin or CI/CD pipeline credentials) directly calling backup:DeleteBackupVault, s3:DeleteBucket (after emptying versions), or rds:DeleteDBCluster via the API/console, since no Vault Lock or MFA-delete is configured on the backup vault or S3 buckets.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Missing S3 bucket policy enforcement allows cross-account or anonymous access despite BLOCK_ALL public access setting\", \"components\": [\"PrimaryS3Bucket\", \"SecondaryS3Bucket\"], \"description\": \"BlockPublicAccess.BLOCK_ALL prevents public ACLs/policies but does not prevent overly permissive bucket policies granting access to other AWS accounts (no explicit bucket policy restricting principals is defined). A misconfigured or attacker-added bucket policy statement (via compromised deploy credentials) could grant a non-org AWS account read access to all historical backup data, including Aurora/DynamoDB snapshots stored under the bucket prefixes.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"VPC NAT Gateway single point of egress enables data exfiltration path from compromised EC2\", \"components\": [\"PrimaryVPC\", \"natGateways: 1\", \"AppServerInstance\"], \"description\": \"The single NAT gateway configuration (cost-optimized) provides egress for the private subnet; if the EC2 instance is compromised, the attacker can use this NAT path to exfiltrate backup data or Aurora credentials to an external C2 server, and no egress filtering (e.g., VPC endpoints forcing S3/KMS traffic to stay on AWS backbone, or NACLs restricting destinations) is configured to limit this.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Lack of MFA-delete and Backup Vault Lock enables insider or compromised-credential ransomware on recovery points\", \"components\": [\"PrimaryBackupVault\", \"PrimaryS3Bucket (versioned)\"], \"description\": \"Versioning is enabled but MFA Delete is not configured on the S3 buckets, and AWS Backup Vault Lock (compliance mode) is not applied to PrimaryBackupVault; an attacker with s3:DeleteObjectVersion or backup:DeleteRecoveryPoint permissions (via stolen credentials or insider threat) can permanently destroy all recovery points and current+historical backup versions, defeating the entire purpose of the DR/backup architecture.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Repudiation of backup/restore actions due to absent centralized logging configuration\", \"components\": [\"AWS Backup\", \"PrimaryS3Bucket\", \"AuroraPrimaryCluster\", \"DynamoDBPrimaryTable\"], \"description\": \"No CloudTrail data-events, S3 server access logging, or AWS Backup Audit Manager configuration is defined in the CDK; an attacker performing unauthorized restores (e.g., exfiltrating a DB snapshot to view sensitive data) or deleting recovery points would leave no forensic trail, hampering incident response and allowing repeated undetected abuse.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Security group overly permissive outbound rule on EC2 allows lateral movement to Aurora\", \"components\": [\"ec2Sg\", \"auroraSg\", \"AuroraPrimaryCluster\"], \"description\": \"ec2Sg is configured with allowAllOutbound:true and auroraSg allows ingress from the entire ec2Sg on port 3306; any single compromised workload in that security group (not just the backup app server) gains direct network-level reachability to the Aurora cluster, widening the blast radius beyond the intended backup EC2 instance.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Supply-chain / CI-CD compromise of the CDK deployment pipeline to inject malicious IAM policies\", \"components\": [\"cdk.ts (whole stack)\", \"replicationRole\", \"storageGatewayRole\", \"BackupSelectionRole\"], \"description\": \"Since all cross-account/cross-region trust relationships (replication role, backup selection role, storage gateway role) are defined in this single CDK codebase, an attacker who compromises the CI/CD pipeline or developer credentials used to deploy this stack can inject a trust policy or additional IAM statement granting themselves persistent backdoor access to all backup data across both regions in one deployment.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Cross-region replica KMS key policy omission causing silent backup data loss (availability threat)\", \"components\": [\"SecondaryKmsKey\", \"SecondaryS3Bucket\", \"replicationRole\"], \"description\": \"If the secondary KMS key's key policy is not updated to trust the replication role/principal (common CDK cross-stack key policy gap when keys and consuming roles are in different stacks/regions), replication silently fails for KMS-encrypted objects, meaning an attacker-triggered primary region outage or data destruction event would find the secondary region's DR copy incomplete or stale, undermining DR guarantees.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"On-premises server compromise used as initial foothold to poison the entire backup chain\", \"components\": [\"onprem_servers\", \"StorageGateway\", \"PrimaryS3Bucket\", \"SecondaryS3Bucket (via CRR)\"], \"description\": \"Because on-prem servers push data through Storage Gateway directly into the primary S3 bucket which then cross-region-replicates automatically, a compromised on-prem server (e.g., via phishing or unpatched software) can inject malware-laden or tampered 'backup' files that propagate automatically into the secondary region, creating a persistent, replicated foothold that survives primary-region incident response.\", \"stride\": [\"Tampering\", \"Spoofing\"]}, {\"name\": \"DynamoDB table deletion protection gap despite RETAIN policy\", \"components\": [\"DynamoDBPrimaryTable\", \"DynamoDBGlobalTable\"], \"effectively\": \"n/a\", \"description\": \"deletionProtection is not explicitly enabled on the DynamoDB tables/global table construct; relying solely on CloudFormation RemovalPolicy.RETAIN does not stop a direct dynamodb:DeleteTable API call by an attacker with stolen IAM credentials, allowing destruction of the primary table and potential cascading failure of the global table replication relationship.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Global Aurora cluster writer-only exposure increases blast radius for cross-region credential reuse\", \"components\": [\"AuroraGlobalCluster\", \"auroraPrimary\", \"secondary_aurora\"], \"description\": \"The global cluster's writer instance and credentials are defined once in the primary region and implicitly trusted by the secondary reader; if an attacker extracts the shared cluster credentials/IAM auth tokens from the primary region (e.g., via a compromised EC2 with DB access), those same credentials can likely be used to query the secondary region's reader endpoint, doubling the attack surface for data exfiltration from a single credential theft.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Lifecycle policy abuse to force premature data deletion (anti-forensic attack)\", \"components\": [\"PrimaryS3Bucket lifecycle rules\", \"s3ExpirationDays context parameter\"], \"description\": \"s3ExpirationDays and other lifecycle parameters are sourced from CDK context (app.node.tryGetContext) which can be overridden at deploy time via -c flags; an attacker with deploy pipeline access could redeploy the stack with a drastically shortened expiration (e.g., 1 day) to rapidly purge historical backups and cover tracks of a prior data tampering or exfiltration event.\", \"stride\": [\"Tampering\", \"Denial of Service\", \"Repudiation\"]}, {\"name\": \"Public subnet exposure of backup-related EC2 if instance is misplaced across environments\", \"components\": [\"PrimaryVPC PublicSubnet\", \"ec2Sg\", \"AppServerInstance\"], \"description\": \"Although AppServerInstance is explicitly placed in PRIVATE_WITH_EGRESS, the VPC also defines a PublicSubnet with no resources currently in it; configuration drift (e.g., a future change or manual console edit moving the instance or adding a public IP) combined with ec2Sg's allowAllOutbound could expose the backup processing instance directly to the internet, enabling direct remote exploitation.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 10588,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 5022,
+    "output_tokens_details": {
+     "thinking_tokens": 0
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 10588,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 5022,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 10588,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 10588
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

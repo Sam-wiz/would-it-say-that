@@ -1,0 +1,243 @@
+{
+ "system": "iot-predictive-maintenance",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "IoT device spoofing via weak/shared X.509 identity and overly broad topic rule",
+   "components": [
+    "IoT Core",
+    "CfnTopicRule (ToKinesis)",
+    "Kinesis Data Streams",
+    "Lambda Processor",
+    "DynamoDB DeviceStateTable"
+   ],
+   "description": "The IoT rule subscribes with a wildcard 'iot/data/#' and no per-device IoT policy or payload-to-certificate binding is enforced, so any device (or cloned/leaked certificate) can publish telemetry tagged with an arbitrary deviceId. This lets an attacker inject fabricated sensor readings that overwrite another device's state in DynamoDB and pollute Timestream history used for predictive models.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly permissive IoT Core execution role enables cross-topic command injection",
+   "components": [
+    "iotCoreRole (IAM)",
+    "IoT Core",
+    "Kinesis Data Streams"
+   ],
+   "description": "iotCoreRole is granted iot:Publish on arn:aws:iot:*:*:topic/* instead of being scoped to the ingestion topics it needs. If the rule's role credentials or the rule definition itself is compromised/modified, it can publish to command/actuation topics (e.g. Greengrass control topics), effectively injecting malicious commands to edge devices.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Greengrass core IAM role over-privilege leads to cloud pivot from edge compromise",
+   "components": [
+    "GreengrassCoreRole (IAM)",
+    "IoT Greengrass",
+    "SageMaker",
+    "IoT Core"
+   ],
+   "description": "The Greengrass core role has sagemaker:InvokeEndpoint on Resources:'*' plus broad iot:Publish/Subscribe and shadow permissions across all things. A compromised edge gateway (physically accessible, common in OT environments) can use these credentials to invoke any SageMaker endpoint in the account or manipulate shadows/topics belonging to other device fleets, far beyond its own scope.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "ML model supply-chain tampering on edge deployment path",
+   "components": [
+    "SageMaker",
+    "IoT Greengrass",
+    "S3 model artifacts (implicit)"
+   ],
+   "description": "The 'Model Deployment' edge (SageMaker -> Greengrass) relies on model artifacts pulled from S3/SageMaker without any signing or integrity verification shown in the IaC. An attacker able to write to the model artifact location or intercept the deployment channel can substitute a malicious model that causes false negative predictions, masking real equipment failures or triggering unnecessary (costly/unsafe) maintenance actions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthenticated/under-validated payload processing in Lambda enables data/stream poisoning",
+   "components": [
+    "Lambda Processor",
+    "Kinesis Data Streams",
+    "Timestream",
+    "DynamoDB DeviceStateTable"
+   ],
+   "description": "The Kinesis-triggered Lambda has no visible schema/authorization validation on incoming records beyond basic parsing; combined with the wildcard IoT rule, an attacker who can publish to the ingestion topic can inject malformed or oversized records that corrupt Timestream time-series data, poisoning the dataset later used to train/retrain SageMaker predictive models (model poisoning via upstream data tampering).",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Excessive QuickSight service role permissions enable broad data disclosure",
+   "components": [
+    "quicksightServiceRole (IAM)",
+    "QuickSight",
+    "Timestream",
+    "CloudWatch Logs"
+   ],
+   "description": "The QuickSight role is granted cloudwatch:GetMetricData/logs:GetLogEvents on Resources:'*' and Timestream wildcard database/table access (arn:...:database/*, table/*/*) rather than being scoped to the single predictive-maintenance database/table. If a QuickSight dashboard/analysis is misconfigured for public/embedded sharing, this over-scoped role lets viewers query or infer data from any Timestream database or CloudWatch log group in the account.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "CloudWatch custom metric injection and alert masking",
+   "components": [
+    "CfnTopicRule (ToCloudWatch)",
+    "iotCoreRole",
+    "CloudWatch Dashboard"
+   ],
+   "description": "The cloudwatchMetric IoT action publishes attacker-influenced metric names/values (derived directly from device topic/payload fields like temperature) into a shared namespace with PutMetricData scoped to Resources:'*'. A malicious or compromised device can flood the namespace with bogus metrics or overwrite legitimate device metrics, hiding real equipment degradation signals from operators relying on the CloudWatch/QuickSight dashboards.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Unencrypted-at-rest sensitive telemetry in Kinesis stream and DLQ",
+   "components": [
+    "Kinesis Data Streams (IoTRawDataStream)",
+    "SQS ProcessorLambdaDLQ"
+   ],
+   "description": "The Kinesis stream's KMS encryption option is commented out (default server-side encryption only) and the dead-letter SQS queue has no explicit encryption or restrictive resource policy. Failed/raw sensor payloads (potentially containing facility, location, or operational security details) sitting in these stores for up to 14 days are exposed to any principal with generic stream/queue read permissions in the account.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Single-shard Kinesis stream as a denial-of-service choke point",
+   "components": [
+    "Kinesis Data Streams",
+    "IoT Core",
+    "Lambda Processor"
+   ],
+   "description": "The stream is provisioned with shardCount:1 with no auto-scaling, and the wildcard IoT rule accepts traffic from any authenticated device on 'iot/data/#'. A botnet of cloned/compromised device certificates (enabled by weak per-device policy scoping) can easily exceed the single shard's throughput, causing ProvisionedThroughputExceeded errors, backpressure into IoT Core, and loss of legitimate predictive-maintenance telemetry.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lambda lacks network egress restriction, enabling data exfiltration on compromise",
+   "components": [
+    "Lambda Processor",
+    "DynamoDB DeviceStateTable",
+    "Timestream"
+   ],
+   "description": "The NodejsFunction is not deployed into a VPC and has no egress controls, and its role has broad read/write to DeviceStateTable and the Timestream table. If an attacker achieves code execution in the Lambda (e.g., via a crafted payload triggering a dependency vulnerability), it can freely call out to the internet to exfiltrate device state and historical sensor data with no network-layer containment.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Insufficient audit trail for device-state and model-affecting actions",
+   "components": [
+    "DynamoDB DeviceStateTable",
+    "Timestream",
+    "IoT Core topic rules",
+    "Lambda Processor"
+   ],
+   "description": "No CloudTrail data-events, Timestream query logging, or DynamoDB Streams-based audit mechanism is configured in the IaC for who/what wrote device-state or time-series records. An insider or attacker who tampers with maintenance data (e.g., suppressing failure signals) can do so without a reliable forensic trail tying the write back to a specific IoT rule invocation or device.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "SageMaker endpoint invocation abuse for model extraction or inference flooding",
+   "components": [
+    "SageMaker",
+    "IoT Greengrass",
+    "GreengrassCoreRole"
+   ],
+   "description": "Because sagemaker:InvokeEndpoint is granted on Resources:'*' to the Greengrass role (and any entity assuming it), a compromised or rogue edge device can repeatedly query the predictive maintenance model with crafted inputs to extract model behavior/boundaries (model extraction) or flood the endpoint to exhaust capacity/cost, degrading inference availability for legitimate fleets.",
+   "stride": [
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Full-payload MQTT capture exposes device secrets/PII into analytics pipeline",
+   "components": [
+    "IoT Core topic rule (SELECT *)",
+    "Kinesis Data Streams",
+    "Timestream",
+    "QuickSight"
+   ],
+   "description": "The ingestion rule uses 'SELECT *' with no field-level filtering, so any sensitive fields accidentally included in device payloads (firmware tokens, location/PII, internal diagnostic data) flow unfiltered into Kinesis, Timestream, and ultimately QuickSight dashboards, widening the blast radius of any downstream compromise or over-shared dashboard.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Greengrass deployment construct complexity creates unmanaged trust boundary",
+   "components": [
+    "CfnGreengrassV2Deployment (referenced)",
+    "IoT Greengrass",
+    "GreengrassCoreDevice (CfnThing)"
+   ],
+   "description": "The CDK leaves full Greengrass V2 component/deployment management largely outside IaC ('managed separately'), meaning component versions, signing, and deployment targeting are likely done via console/CLI outside of code review and change control. This creates an unaudited pathway for deploying unreviewed or malicious components directly to production edge fleets.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing device provisioning lifecycle controls (no deprovisioning/cert revocation visible)",
+   "components": [
+    "IoT Core",
+    "GreengrassCoreDevice (CfnThing)",
+    "IAM Roles"
+   ],
+   "description": "The IaC provisions IoT Things and roles but shows no automated certificate rotation, revocation, or just-in-time provisioning (e.g., fleet provisioning templates) for decommissioned or stolen devices. A stolen/decommissioned physical sensor or gateway retains valid long-lived credentials indefinitely, allowing continued spoofed telemetry submission long after it should be trusted.",
+   "stride": [
+    "Spoofing"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"IoT device spoofing via weak/shared X.509 identity and overly broad topic rule\", \"components\": [\"IoT Core\", \"CfnTopicRule (ToKinesis)\", \"Kinesis Data Streams\", \"Lambda Processor\", \"DynamoDB DeviceStateTable\"], \"description\": \"The IoT rule subscribes with a wildcard 'iot/data/#' and no per-device IoT policy or payload-to-certificate binding is enforced, so any device (or cloned/leaked certificate) can publish telemetry tagged with an arbitrary deviceId. This lets an attacker inject fabricated sensor readings that overwrite another device's state in DynamoDB and pollute Timestream history used for predictive models.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"Overly permissive IoT Core execution role enables cross-topic command injection\", \"components\": [\"iotCoreRole (IAM)\", \"IoT Core\", \"Kinesis Data Streams\"], \"description\": \"iotCoreRole is granted iot:Publish on arn:aws:iot:*:*:topic/* instead of being scoped to the ingestion topics it needs. If the rule's role credentials or the rule definition itself is compromised/modified, it can publish to command/actuation topics (e.g. Greengrass control topics), effectively injecting malicious commands to edge devices.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Greengrass core IAM role over-privilege leads to cloud pivot from edge compromise\", \"components\": [\"GreengrassCoreRole (IAM)\", \"IoT Greengrass\", \"SageMaker\", \"IoT Core\"], \"description\": \"The Greengrass core role has sagemaker:InvokeEndpoint on Resources:'*' plus broad iot:Publish/Subscribe and shadow permissions across all things. A compromised edge gateway (physically accessible, common in OT environments) can use these credentials to invoke any SageMaker endpoint in the account or manipulate shadows/topics belonging to other device fleets, far beyond its own scope.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"ML model supply-chain tampering on edge deployment path\", \"components\": [\"SageMaker\", \"IoT Greengrass\", \"S3 model artifacts (implicit)\"], \"description\": \"The 'Model Deployment' edge (SageMaker -> Greengrass) relies on model artifacts pulled from S3/SageMaker without any signing or integrity verification shown in the IaC. An attacker able to write to the model artifact location or intercept the deployment channel can substitute a malicious model that causes false negative predictions, masking real equipment failures or triggering unnecessary (costly/unsafe) maintenance actions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Unauthenticated/under-validated payload processing in Lambda enables data/stream poisoning\", \"components\": [\"Lambda Processor\", \"Kinesis Data Streams\", \"Timestream\", \"DynamoDB DeviceStateTable\"], \"description\": \"The Kinesis-triggered Lambda has no visible schema/authorization validation on incoming records beyond basic parsing; combined with the wildcard IoT rule, an attacker who can publish to the ingestion topic can inject malformed or oversized records that corrupt Timestream time-series data, poisoning the dataset later used to train/retrain SageMaker predictive models (model poisoning via upstream data tampering).\", \"stride\": [\"Tampering\"]}, {\"name\": \"Excessive QuickSight service role permissions enable broad data disclosure\", \"components\": [\"quicksightServiceRole (IAM)\", \"QuickSight\", \"Timestream\", \"CloudWatch Logs\"], \"description\": \"The QuickSight role is granted cloudwatch:GetMetricData/logs:GetLogEvents on Resources:'*' and Timestream wildcard database/table access (arn:...:database/*, table/*/*) rather than being scoped to the single predictive-maintenance database/table. If a QuickSight dashboard/analysis is misconfigured for public/embedded sharing, this over-scoped role lets viewers query or infer data from any Timestream database or CloudWatch log group in the account.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"CloudWatch custom metric injection and alert masking\", \"components\": [\"CfnTopicRule (ToCloudWatch)\", \"iotCoreRole\", \"CloudWatch Dashboard\"], \"description\": \"The cloudwatchMetric IoT action publishes attacker-influenced metric names/values (derived directly from device topic/payload fields like temperature) into a shared namespace with PutMetricData scoped to Resources:'*'. A malicious or compromised device can flood the namespace with bogus metrics or overwrite legitimate device metrics, hiding real equipment degradation signals from operators relying on the CloudWatch/QuickSight dashboards.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"Unencrypted-at-rest sensitive telemetry in Kinesis stream and DLQ\", \"components\": [\"Kinesis Data Streams (IoTRawDataStream)\", \"SQS ProcessorLambdaDLQ\"], \"description\": \"The Kinesis stream's KMS encryption option is commented out (default server-side encryption only) and the dead-letter SQS queue has no explicit encryption or restrictive resource policy. Failed/raw sensor payloads (potentially containing facility, location, or operational security details) sitting in these stores for up to 14 days are exposed to any principal with generic stream/queue read permissions in the account.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Single-shard Kinesis stream as a denial-of-service choke point\", \"components\": [\"Kinesis Data Streams\", \"IoT Core\", \"Lambda Processor\"], \"description\": \"The stream is provisioned with shardCount:1 with no auto-scaling, and the wildcard IoT rule accepts traffic from any authenticated device on 'iot/data/#'. A botnet of cloned/compromised device certificates (enabled by weak per-device policy scoping) can easily exceed the single shard's throughput, causing ProvisionedThroughputExceeded errors, backpressure into IoT Core, and loss of legitimate predictive-maintenance telemetry.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Lambda lacks network egress restriction, enabling data exfiltration on compromise\", \"components\": [\"Lambda Processor\", \"DynamoDB DeviceStateTable\", \"Timestream\"], \"description\": \"The NodejsFunction is not deployed into a VPC and has no egress controls, and its role has broad read/write to DeviceStateTable and the Timestream table. If an attacker achieves code execution in the Lambda (e.g., via a crafted payload triggering a dependency vulnerability), it can freely call out to the internet to exfiltrate device state and historical sensor data with no network-layer containment.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Insufficient audit trail for device-state and model-affecting actions\", \"components\": [\"DynamoDB DeviceStateTable\", \"Timestream\", \"IoT Core topic rules\", \"Lambda Processor\"], \"description\": \"No CloudTrail data-events, Timestream query logging, or DynamoDB Streams-based audit mechanism is configured in the IaC for who/what wrote device-state or time-series records. An insider or attacker who tampers with maintenance data (e.g., suppressing failure signals) can do so without a reliable forensic trail tying the write back to a specific IoT rule invocation or device.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"SageMaker endpoint invocation abuse for model extraction or inference flooding\", \"components\": [\"SageMaker\", \"IoT Greengrass\", \"GreengrassCoreRole\"], \"description\": \"Because sagemaker:InvokeEndpoint is granted on Resources:'*' to the Greengrass role (and any entity assuming it), a compromised or rogue edge device can repeatedly query the predictive maintenance model with crafted inputs to extract model behavior/boundaries (model extraction) or flood the endpoint to exhaust capacity/cost, degrading inference availability for legitimate fleets.\", \"stride\": [\"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Full-payload MQTT capture exposes device secrets/PII into analytics pipeline\", \"components\": [\"IoT Core topic rule (SELECT *)\", \"Kinesis Data Streams\", \"Timestream\", \"QuickSight\"], \"description\": \"The ingestion rule uses 'SELECT *' with no field-level filtering, so any sensitive fields accidentally included in device payloads (firmware tokens, location/PII, internal diagnostic data) flow unfiltered into Kinesis, Timestream, and ultimately QuickSight dashboards, widening the blast radius of any downstream compromise or over-shared dashboard.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Greengrass deployment construct complexity creates unmanaged trust boundary\", \"components\": [\"CfnGreengrassV2Deployment (referenced)\", \"IoT Greengrass\", \"GreengrassCoreDevice (CfnThing)\"], \"description\": \"The CDK leaves full Greengrass V2 component/deployment management largely outside IaC ('managed separately'), meaning component versions, signing, and deployment targeting are likely done via console/CLI outside of code review and change control. This creates an unaudited pathway for deploying unreviewed or malicious components directly to production edge fleets.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Missing device provisioning lifecycle controls (no deprovisioning/cert revocation visible)\", \"components\": [\"IoT Core\", \"GreengrassCoreDevice (CfnThing)\", \"IAM Roles\"], \"description\": \"The IaC provisions IoT Things and roles but shows no automated certificate rotation, revocation, or just-in-time provisioning (e.g., fleet provisioning templates) for decommissioned or stolen devices. A stolen/decommissioned physical sensor or gateway retains valid long-lived credentials indefinitely, allowing continued spoofed telemetry submission long after it should be trusted.\", \"stride\": [\"Spoofing\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 13618,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6123,
+    "output_tokens_details": {
+     "thinking_tokens": 2570
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 13618,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6123,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 13618,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 13618
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

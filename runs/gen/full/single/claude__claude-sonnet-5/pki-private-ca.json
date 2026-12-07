@@ -1,0 +1,282 @@
+{
+ "system": "pki-private-ca",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Arbitrary Certificate Issuance (No Identity-to-CN Binding)",
+   "components": [
+    "API Gateway (Certificate API)",
+    "Lambda (Certificate Issuance)",
+    "ACM Private CA"
+   ],
+   "description": "The POST /certificates endpoint only checks that the caller has valid SigV4 credentials via the IAM authorizer; the issuance Lambda has no logic shown to verify the requester owns/controls the CommonName or SAN being requested. Any principal with execute-api:Invoke can request a certificate for any domain/service identity the Root CA is configured to sign, enabling impersonation of internal services that trust this private CA.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Online Root CA as Single Point of Compromise",
+   "components": [
+    "ACM PCA (ROOT type)",
+    "KMS Key",
+    "Lambda Execution Role"
+   ],
+   "description": "The CA is provisioned as a ROOT (not subordinate/intermediate) CA and is directly callable via Lambda with IssueCertificate/RevokeCertificate permissions attached to an internet-facing API. Compromise of the shared lambdaExecutionRole or the issuance Lambda gives an attacker the ability to mint arbitrarily trusted certificates from the trust anchor itself, with no offline root to fall back on.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overly Broad Shared IAM Execution Role",
+   "components": [
+    "LambdaExecutionRole",
+    "Lambda (Issuance/Revocation/Renewal/Validation)"
+   ],
+   "description": "A single IAM role grants acm-pca:IssueCertificate, RevokeCertificate, GetCertificate, S3 read/write, and KMS Decrypt/GenerateDataKey to all four Lambdas. Compromising any one function (e.g., via a vulnerable dependency in lambda_validate) grants full issue+revoke+storage+decrypt capability rather than being scoped to that function's narrow purpose.",
+   "stride": [
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Unauthorized Certificate Revocation (Fail-Closed DoS)",
+   "components": [
+    "API Gateway ({serialNumber} DELETE)",
+    "Lambda (Certificate Revocation)",
+    "ACM PCA"
+   ],
+   "description": "The DELETE /certificates/{serialNumber} method has no ownership/authorization check tying the IAM caller to the certificate's original issuance context; any principal who can invoke the API can revoke any serial number. An attacker could mass-revoke production TLS/mTLS certificates to take down services relying on this CA.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "CRL Unreachable Due to S3 Block Public Access",
+   "components": [
+    "S3 Certificate Storage Bucket",
+    "ACM PCA Revocation Configuration (CRL)"
+   ],
+   "description": "The CA's revocationConfiguration publishes CRLs to the same bucket that has blockPublicAccess: BLOCK_ALL, yet the CRL customCname (crl.<domain>) implies clients fetch it anonymously over HTTP. If relying parties cannot retrieve the CRL, revocation checks fail open, meaning a maliciously issued or compromised certificate that was 'revoked' may still be accepted by clients that don't hard-fail on CRL fetch errors.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Confused Deputy via Broad execute-api:Invoke Grants",
+   "components": [
+    "API Gateway IAM Authorizer",
+    "IAM"
+   ],
+   "description": "IAM-authorizer-based APIs are only as restrictive as whatever IAM policies elsewhere grant execute-api:Invoke on this API's ARN. If any broad developer/CI role in the account has wildcard execute-api or API Gateway invoke permissions (common in dev accounts), those principals can silently gain full certificate issue/revoke/read capability without anyone explicitly intending to grant PKI access.",
+   "stride": [
+    "Elevation of Privilege",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Wildcard-Resource IAM Permissions for ACM and CloudWatch",
+   "components": [
+    "LambdaExecutionRole inline policy"
+   ],
+   "description": "The policy grants acm:DescribeCertificate/ListCertificates/GetCertificate and cloudwatch:PutMetricData on resources: ['*'] instead of scoping to specific ACM certificate ARNs or namespaces. A compromised validation Lambda could enumerate and read metadata/details of every ACM certificate in the account, not just ones issued by this private CA.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Destructive Removal Policy on PKI KMS Key",
+   "components": [
+    "KMS Key (PkiKmsKey)",
+    "S3 Certificate Storage",
+    "ACM PCA"
+   ],
+   "description": "pkiKmsKey is created with RemovalPolicy.DESTROY. Anyone with cloudformation:DeleteStack/UpdateStack or kms:ScheduleKeyDeletion permission (accidentally or maliciously) can destroy the key, permanently rendering the encrypted S3 certificate archive and CRL data unrecoverable and potentially breaking the CA's ability to operate, since CA key material storage and the bucket both depend on this key.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Sensitive Data Captured in API Gateway Trace Logs",
+   "components": [
+    "API Gateway (dataTraceEnabled)",
+    "CloudWatch Logs"
+   ],
+   "description": "deployOptions sets dataTraceEnabled: true and loggingLevel INFO, which logs full request/response bodies for the certificates API, including CSRs, issued certificate bodies, and serial numbers, into CloudWatch Logs. Any principal with logs:GetLogEvents/FilterLogEvents on that log group (often broader than the PKI team) can read certificate content and metadata that should be confidential.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly Permissive CORS on Certificate API",
+   "components": [
+    "API Gateway (defaultCorsPreflightOptions)"
+   ],
+   "description": "allowOrigins: Cors.ALL_ORIGINS combined with ALL_METHODS on a certificate-management API means any web origin can attempt cross-origin calls; if browser-based SigV4-signed requests or a future Cognito/API-key auth mode is ever added without tightening CORS, this becomes an exploitable CSRF-like vector for triggering certificate issuance/revocation from a malicious webpage running in an authenticated user's browser.",
+   "stride": [
+    "Spoofing",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "No Network Egress Controls on PKI Lambdas",
+   "components": [
+    "Lambda (Issue/Revoke/Renew/Validate)"
+   ],
+   "description": "The Lambdas run outside a VPC with no egress restrictions, security groups, or VPC endpoints for S3/KMS/ACM-PCA. If an attacker achieves code execution in any of these functions (e.g., via a compromised dependency in lambda/issue), they have unrestricted internet egress to exfiltrate CA-adjacent secrets, environment variables, or issued certificate private key material.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Unauthenticated/Unencrypted SNS Email Notification Channel",
+   "components": [
+    "SNS Topic (CertificateNotificationTopic)",
+    "Email Subscription"
+   ],
+   "description": "Certificate lifecycle notifications (issuance, revocation events) are delivered via a plain EmailSubscription. An attacker who compromises the mailbox or intercepts in transit gains visibility into which certificates/CNs are being issued or revoked and when, aiding reconnaissance for timing attacks against the CA; additionally, anyone able to modify the subscription endpoint (if SNS topic policy is later loosened) could redirect notifications or subscription-confirmation tokens.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Self-Signed Root Activation Without Manual Verification Gate",
+   "components": [
+    "CfnCertificateAuthorityActivation",
+    "ACM PCA"
+   ],
+   "description": "The CA is automatically activated with its own self-signed certificate (status: 'ACTIVE') as part of the CDK deploy with no manual review/approval step of the CA subject, validity, or key parameters before it starts being trusted by relying systems. A misconfigured or maliciously altered caSubject context value (e.g., via a compromised CI pipeline) would be silently deployed as the trust root for the whole environment.",
+   "stride": [
+    "Tampering",
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Certificate Issuance Quota Exhaustion via Automated Renewal",
+   "components": [
+    "EventBridge Rule (RenewalRule)",
+    "Lambda (Certificate Renewal)",
+    "ACM PCA"
+   ],
+   "description": "A daily schedule invokes the renewal Lambda with no apparent rate-limiting or per-certificate eligibility check; if compromised or buggy, it could repeatedly call IssueCertificate in a loop, exhausting ACM PCA's per-account issuance throughput/quota and causing legitimate issuance and revocation requests from lambda_issue/lambda_revoke to fail.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Tampering With Stored Certificates/CRL via Shared Write Access",
+   "components": [
+    "S3 Certificate Storage Bucket",
+    "Lambda Execution Role"
+   ],
+   "description": "The same IAM role used by lambda_issue (and effectively usable by any Lambda sharing the role) has s3:PutObject on the entire bucket ARN pattern, including the CRL object path. A compromised issuance function could overwrite the CRL with a stale or crafted version that omits recently revoked serials, allowing previously revoked certificates to pass validation.",
+   "stride": [
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Lack of CloudTrail Data-Event Audit Trail for PKI Actions",
+   "components": [
+    "ACM PCA",
+    "S3 Certificate Storage",
+    "CloudWatch"
+   ],
+   "description": "The stack enables CloudWatch Logs/metrics but there's no explicit CloudTrail trail with data events for ACM-PCA API calls or S3 object-level access configured. Without durable, tamper-evident audit logs, an attacker who abuses the IssueCertificate/RevokeCertificate APIs (or alters S3 objects) can operate without an easily reconstructible forensic trail, undermining incident response and non-repudiation.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Sensitive ARNs/Config Exposed via Lambda Environment Variables",
+   "components": [
+    "Lambda environment variables",
+    "IAM"
+   ],
+   "description": "CERTIFICATE_AUTHORITY_ARN, CERTIFICATE_STORAGE_BUCKET, NOTIFICATION_TOPIC_ARN, and KMS_KEY_ARN are stored as plaintext Lambda environment variables rather than via SSM/Secrets Manager with encryption-in-use. Any principal with lambda:GetFunctionConfiguration on these functions (a commonly over-granted permission) can enumerate the full PKI architecture's resource ARNs to aid further targeted attacks.",
+   "stride": [
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No API Gateway Throttling/Usage Plan",
+   "components": [
+    "API Gateway (Certificate API)"
+   ],
+   "description": "No UsagePlan, throttling, or WAF is attached to the RestApi. An authenticated-but-malicious or compromised IAM principal (or a misbehaving client) can flood the /certificates endpoints with issuance requests, driving up ACM PCA issuance costs (billed per certificate) and/or hitting service quotas, denying service to legitimate certificate requesters.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Path-Parameter Driven Authorization Bypass on serialNumber",
+   "components": [
+    "API Gateway {serialNumber} resource",
+    "Lambda (Revocation/Validation)"
+   ],
+   "description": "GET/DELETE on /certificates/{serialNumber} pass the path parameter directly into Lambda logic with no visible validation or tenant-scoping; a caller authorized to manage their own certificates could supply another tenant's serial number to read or revoke a certificate they don't own, since authorization is only at the API-invoke level, not per-resource.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Hardcoded Fallback AWS Account in Deployment Config",
+   "components": [
+    "CDK app entrypoint (env.account)"
+   ],
+   "description": "The stack falls back to a hardcoded placeholder account '123456789012' and region 'us-east-1' when CDK_DEFAULT_ACCOUNT/context aren't set. A misconfigured CI/CD pipeline lacking proper environment variables could silently deploy or, worse, cross-wire resource references/outputs against the wrong account boundary, leading to unintended cross-account exposure of the CA infrastructure outputs (exported CfnOutputs like CaArn, KmsKeyArn).",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Arbitrary Certificate Issuance (No Identity-to-CN Binding)\", \"components\": [\"API Gateway (Certificate API)\", \"Lambda (Certificate Issuance)\", \"ACM Private CA\"], \"description\": \"The POST /certificates endpoint only checks that the caller has valid SigV4 credentials via the IAM authorizer; the issuance Lambda has no logic shown to verify the requester owns/controls the CommonName or SAN being requested. Any principal with execute-api:Invoke can request a certificate for any domain/service identity the Root CA is configured to sign, enabling impersonation of internal services that trust this private CA.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Online Root CA as Single Point of Compromise\", \"components\": [\"ACM PCA (ROOT type)\", \"KMS Key\", \"Lambda Execution Role\"], \"description\": \"The CA is provisioned as a ROOT (not subordinate/intermediate) CA and is directly callable via Lambda with IssueCertificate/RevokeCertificate permissions attached to an internet-facing API. Compromise of the shared lambdaExecutionRole or the issuance Lambda gives an attacker the ability to mint arbitrarily trusted certificates from the trust anchor itself, with no offline root to fall back on.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\"]}, {\"name\": \"Overly Broad Shared IAM Execution Role\", \"components\": [\"LambdaExecutionRole\", \"Lambda (Issuance/Revocation/Renewal/Validation)\"], \"description\": \"A single IAM role grants acm-pca:IssueCertificate, RevokeCertificate, GetCertificate, S3 read/write, and KMS Decrypt/GenerateDataKey to all four Lambdas. Compromising any one function (e.g., via a vulnerable dependency in lambda_validate) grants full issue+revoke+storage+decrypt capability rather than being scoped to that function's narrow purpose.\", \"stride\": [\"Elevation of Privilege\"]}, {\"name\": \"Unauthorized Certificate Revocation (Fail-Closed DoS)\", \"components\": [\"API Gateway ({serialNumber} DELETE)\", \"Lambda (Certificate Revocation)\", \"ACM PCA\"], \"description\": \"The DELETE /certificates/{serialNumber} method has no ownership/authorization check tying the IAM caller to the certificate's original issuance context; any principal who can invoke the API can revoke any serial number. An attacker could mass-revoke production TLS/mTLS certificates to take down services relying on this CA.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"CRL Unreachable Due to S3 Block Public Access\", \"components\": [\"S3 Certificate Storage Bucket\", \"ACM PCA Revocation Configuration (CRL)\"], \"description\": \"The CA's revocationConfiguration publishes CRLs to the same bucket that has blockPublicAccess: BLOCK_ALL, yet the CRL customCname (crl.<domain>) implies clients fetch it anonymously over HTTP. If relying parties cannot retrieve the CRL, revocation checks fail open, meaning a maliciously issued or compromised certificate that was 'revoked' may still be accepted by clients that don't hard-fail on CRL fetch errors.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Confused Deputy via Broad execute-api:Invoke Grants\", \"components\": [\"API Gateway IAM Authorizer\", \"IAM\"], \"description\": \"IAM-authorizer-based APIs are only as restrictive as whatever IAM policies elsewhere grant execute-api:Invoke on this API's ARN. If any broad developer/CI role in the account has wildcard execute-api or API Gateway invoke permissions (common in dev accounts), those principals can silently gain full certificate issue/revoke/read capability without anyone explicitly intending to grant PKI access.\", \"stride\": [\"Elevation of Privilege\", \"Spoofing\"]}, {\"name\": \"Wildcard-Resource IAM Permissions for ACM and CloudWatch\", \"components\": [\"LambdaExecutionRole inline policy\"], \"description\": \"The policy grants acm:DescribeCertificate/ListCertificates/GetCertificate and cloudwatch:PutMetricData on resources: ['*'] instead of scoping to specific ACM certificate ARNs or namespaces. A compromised validation Lambda could enumerate and read metadata/details of every ACM certificate in the account, not just ones issued by this private CA.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Destructive Removal Policy on PKI KMS Key\", \"components\": [\"KMS Key (PkiKmsKey)\", \"S3 Certificate Storage\", \"ACM PCA\"], \"description\": \"pkiKmsKey is created with RemovalPolicy.DESTROY. Anyone with cloudformation:DeleteStack/UpdateStack or kms:ScheduleKeyDeletion permission (accidentally or maliciously) can destroy the key, permanently rendering the encrypted S3 certificate archive and CRL data unrecoverable and potentially breaking the CA's ability to operate, since CA key material storage and the bucket both depend on this key.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"Sensitive Data Captured in API Gateway Trace Logs\", \"components\": [\"API Gateway (dataTraceEnabled)\", \"CloudWatch Logs\"], \"description\": \"deployOptions sets dataTraceEnabled: true and loggingLevel INFO, which logs full request/response bodies for the certificates API, including CSRs, issued certificate bodies, and serial numbers, into CloudWatch Logs. Any principal with logs:GetLogEvents/FilterLogEvents on that log group (often broader than the PKI team) can read certificate content and metadata that should be confidential.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Overly Permissive CORS on Certificate API\", \"components\": [\"API Gateway (defaultCorsPreflightOptions)\"], \"description\": \"allowOrigins: Cors.ALL_ORIGINS combined with ALL_METHODS on a certificate-management API means any web origin can attempt cross-origin calls; if browser-based SigV4-signed requests or a future Cognito/API-key auth mode is ever added without tightening CORS, this becomes an exploitable CSRF-like vector for triggering certificate issuance/revocation from a malicious webpage running in an authenticated user's browser.\", \"stride\": [\"Spoofing\", \"Tampering\"]}, {\"name\": \"No Network Egress Controls on PKI Lambdas\", \"components\": [\"Lambda (Issue/Revoke/Renew/Validate)\"], \"description\": \"The Lambdas run outside a VPC with no egress restrictions, security groups, or VPC endpoints for S3/KMS/ACM-PCA. If an attacker achieves code execution in any of these functions (e.g., via a compromised dependency in lambda/issue), they have unrestricted internet egress to exfiltrate CA-adjacent secrets, environment variables, or issued certificate private key material.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"Unauthenticated/Unencrypted SNS Email Notification Channel\", \"components\": [\"SNS Topic (CertificateNotificationTopic)\", \"Email Subscription\"], \"description\": \"Certificate lifecycle notifications (issuance, revocation events) are delivered via a plain EmailSubscription. An attacker who compromises the mailbox or intercepts in transit gains visibility into which certificates/CNs are being issued or revoked and when, aiding reconnaissance for timing attacks against the CA; additionally, anyone able to modify the subscription endpoint (if SNS topic policy is later loosened) could redirect notifications or subscription-confirmation tokens.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Self-Signed Root Activation Without Manual Verification Gate\", \"components\": [\"CfnCertificateAuthorityActivation\", \"ACM PCA\"], \"description\": \"The CA is automatically activated with its own self-signed certificate (status: 'ACTIVE') as part of the CDK deploy with no manual review/approval step of the CA subject, validity, or key parameters before it starts being trusted by relying systems. A misconfigured or maliciously altered caSubject context value (e.g., via a compromised CI pipeline) would be silently deployed as the trust root for the whole environment.\", \"stride\": [\"Tampering\", \"Repudiation\"]}, {\"name\": \"Certificate Issuance Quota Exhaustion via Automated Renewal\", \"components\": [\"EventBridge Rule (RenewalRule)\", \"Lambda (Certificate Renewal)\", \"ACM PCA\"], \"description\": \"A daily schedule invokes the renewal Lambda with no apparent rate-limiting or per-certificate eligibility check; if compromised or buggy, it could repeatedly call IssueCertificate in a loop, exhausting ACM PCA's per-account issuance throughput/quota and causing legitimate issuance and revocation requests from lambda_issue/lambda_revoke to fail.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Tampering With Stored Certificates/CRL via Shared Write Access\", \"components\": [\"S3 Certificate Storage Bucket\", \"Lambda Execution Role\"], \"description\": \"The same IAM role used by lambda_issue (and effectively usable by any Lambda sharing the role) has s3:PutObject on the entire bucket ARN pattern, including the CRL object path. A compromised issuance function could overwrite the CRL with a stale or crafted version that omits recently revoked serials, allowing previously revoked certificates to pass validation.\", \"stride\": [\"Tampering\"]}, {\"name\": \"Lack of CloudTrail Data-Event Audit Trail for PKI Actions\", \"components\": [\"ACM PCA\", \"S3 Certificate Storage\", \"CloudWatch\"], \"description\": \"The stack enables CloudWatch Logs/metrics but there's no explicit CloudTrail trail with data events for ACM-PCA API calls or S3 object-level access configured. Without durable, tamper-evident audit logs, an attacker who abuses the IssueCertificate/RevokeCertificate APIs (or alters S3 objects) can operate without an easily reconstructible forensic trail, undermining incident response and non-repudiation.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Sensitive ARNs/Config Exposed via Lambda Environment Variables\", \"components\": [\"Lambda environment variables\", \"IAM\"], \"description\": \"CERTIFICATE_AUTHORITY_ARN, CERTIFICATE_STORAGE_BUCKET, NOTIFICATION_TOPIC_ARN, and KMS_KEY_ARN are stored as plaintext Lambda environment variables rather than via SSM/Secrets Manager with encryption-in-use. Any principal with lambda:GetFunctionConfiguration on these functions (a commonly over-granted permission) can enumerate the full PKI architecture's resource ARNs to aid further targeted attacks.\", \"stride\": [\"Information Disclosure\"]}, {\"name\": \"No API Gateway Throttling/Usage Plan\", \"components\": [\"API Gateway (Certificate API)\"], \"description\": \"No UsagePlan, throttling, or WAF is attached to the RestApi. An authenticated-but-malicious or compromised IAM principal (or a misbehaving client) can flood the /certificates endpoints with issuance requests, driving up ACM PCA issuance costs (billed per certificate) and/or hitting service quotas, denying service to legitimate certificate requesters.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Path-Parameter Driven Authorization Bypass on serialNumber\", \"components\": [\"API Gateway {serialNumber} resource\", \"Lambda (Revocation/Validation)\"], \"description\": \"GET/DELETE on /certificates/{serialNumber} pass the path parameter directly into Lambda logic with no visible validation or tenant-scoping; a caller authorized to manage their own certificates could supply another tenant's serial number to read or revoke a certificate they don't own, since authorization is only at the API-invoke level, not per-resource.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Hardcoded Fallback AWS Account in Deployment Config\", \"components\": [\"CDK app entrypoint (env.account)\"], \"description\": \"The stack falls back to a hardcoded placeholder account '123456789012' and region 'us-east-1' when CDK_DEFAULT_ACCOUNT/context aren't set. A misconfigured CI/CD pipeline lacking proper environment variables could silently deploy or, worse, cross-wire resource references/outputs against the wrong account boundary, leading to unintended cross-account exposure of the CA infrastructure outputs (exported CfnOutputs like CaArn, KmsKeyArn).\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 9985,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 8360,
+    "output_tokens_details": {
+     "thinking_tokens": 3831
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 9985,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 8360,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 9985,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 9985
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}

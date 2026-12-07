@@ -1,0 +1,301 @@
+{
+ "system": "efs-filesystem",
+ "setup": "single",
+ "input": "full",
+ "model": "claude:claude-sonnet-5",
+ "threats": [
+  {
+   "name": "Path traversal via File Manager Lambda into EFS Access Point",
+   "components": [
+    "Lambda File Manager Function",
+    "EFS Access Point",
+    "EFS Service"
+   ],
+   "description": "The file-manager handler builds filesystem paths under /mnt/efs directly from request input (as seen in the placeholder fs.writeFileSync/readFileSync logic) without path normalization or allow-listing. An attacker who reaches the API (authenticated or via the broken-auth fallback) can supply '../' sequences or absolute paths to read, overwrite, or delete files outside the intended access-point root, affecting other tenants' data on the shared EFS file system.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Missing/weak authorization on API Gateway methods",
+   "components": [
+    "API Gateway REST API",
+    "Cognito User Pool Authorizer",
+    "API Handler Lambda"
+   ],
+   "description": "The CDK explicitly includes an else-branch that deploys the /files GET method with no authorizer at all when Cognito is disabled, and only the single documented method is protected when enabled ('add more methods as needed' is left undone). Any future or misconfigured deployment path exposes the file-manager API to unauthenticated callers, allowing full read/write access to EFS-backed files.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Overly permissive CORS configuration",
+   "components": [
+    "API Gateway REST API"
+   ],
+   "description": "defaultCorsPreflightOptions allows Cors.ALL_ORIGINS and Cors.ALL_METHODS on the REST API. A malicious website can make cross-origin requests using a victim's browser-stored Cognito/API credentials (if cookies or implicit tokens are used) to invoke file operations on their behalf (CSRF-like abuse), or simply probe the API from any origin for reconnaissance.",
+   "stride": [
+    "Spoofing",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Shared POSIX identity on EFS Access Point enables cross-tenant file access",
+   "components": [
+    "EFS Access Point",
+    "EFS File System",
+    "File Manager Lambda"
+   ],
+   "description": "The single EfsAccessPoint is created with a fixed posixUser uid/gid 1001 and a single root path (/efs-fm) shared by all application users rather than per-user access points or IAM-condition-scoped paths. Any authenticated user of the file manager can therefore read or modify any other user's files stored under that access point because there is no OS-level or IAM-level tenant isolation.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Overly broad IAM policy on Cognito authenticated role",
+   "components": [
+    "Cognito Identity Pool",
+    "CognitoAuthRole (IAM Role)"
+   ],
+   "description": "The authenticatedRole policy grants 'cognito-sync:*' and 'mobileanalytics:PutEvents' on resources '*'. A compromised or malicious authenticated identity can abuse the wildcard cognito-sync permissions to read/write sync data across the account's Cognito datasets, going beyond the intended analytics/sync use case.",
+   "stride": [
+    "Elevation of Privilege",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "No MFA and self-service signup on Cognito User Pool",
+   "components": [
+    "Cognito User Pool"
+   ],
+   "description": "selfSignUpEnabled is true with only email verification and no MFA requirement in the UserPool construct. Attackers can perform credential stuffing or register throwaway accounts to obtain valid JWTs, then use the Identity Pool to assume the authenticated IAM role and invoke the file-manager API against EFS data.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Lambda compromise leads to unrestricted outbound exfiltration",
+   "components": [
+    "LambdaSecurityGroup",
+    "File Manager Lambda",
+    "VPC Private Subnet / NAT Gateway"
+   ],
+   "description": "The lambdaSecurityGroup is created with allowAllOutbound: true and the Lambda runs in a private subnet with egress via NAT. If an attacker achieves code execution in the File Manager Lambda (e.g., via a dependency vulnerability or the path-traversal bug), they can exfiltrate EFS file contents to any external endpoint over the internet with no egress filtering.",
+   "stride": [
+    "Information Disclosure",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "Overprivileged IAM role for File Manager Lambda",
+   "components": [
+    "FileManagerLambdaRole (IAM Role)",
+    "EFS File System",
+    "EFS Access Point"
+   ],
+   "description": "The Lambda execution role is granted ClientMount, ClientWrite, ClientRead, and DescribeMountTargets on the entire file system and access point ARNs with no further least-privilege scoping (e.g., per-path IAM conditions). Any code-execution vulnerability in this single function grants full read/write capability over all data in the EFS file system, not just the intended subtree.",
+   "stride": [
+    "Elevation of Privilege",
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Absence of WAF on CloudFront and API Gateway",
+   "components": [
+    "CloudFront Distribution",
+    "API Gateway REST API"
+   ],
+   "description": "No AWS WAFv2 WebACL is attached to either the CloudFront distribution or the API Gateway stage. This leaves the public-facing endpoints unprotected against common web exploits (SQLi-style payloads, bot scraping, credential-stuffing bursts) and volumetric/application-layer DoS attempts targeting the Lambda/EFS backend.",
+   "stride": [
+    "Denial of Service",
+    "Tampering"
+   ]
+  },
+  {
+   "name": "EFS throughput/burst-credit exhaustion causing shared-tenant DoS",
+   "components": [
+    "EFS File System",
+    "File Manager Lambda"
+   ],
+   "description": "The file system uses ThroughputMode.BURSTING with a single shared access point servicing all users. A single abusive or compromised client issuing many large read/write operations (easily triggered through the unauthenticated or path-traversal-exploitable file API) can exhaust burst credits, degrading or denying file I/O performance for every other legitimate tenant.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Lack of input validation / request schema enforcement on API Gateway",
+   "components": [
+    "API Gateway REST API",
+    "API Handler Lambda"
+   ],
+   "description": "No request validators, models, or payload size limits are configured on the /files resource. Oversized or malformed payloads can reach the Lambda handlers unchecked, enabling injection of unexpected parameters (e.g., crafted file paths or command-like strings) that the File Manager Lambda later uses in filesystem calls.",
+   "stride": [
+    "Tampering",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "S3 bucket lacks enforced encryption-in-transit and is configured for easy destruction",
+   "components": [
+    "Web Source S3 Bucket",
+    "CloudFront OAI"
+   ],
+   "description": "The bucket policy has no aws:SecureTransport deny condition, and the bucket is created with RemovalPolicy.DESTROY and autoDeleteObjects: true. An on-path attacker could attempt HTTP access to bypass TLS protections, and an operator mistake or compromised deploy pipeline could trivially and irreversibly wipe the production frontend content.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure",
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Use of legacy Origin Access Identity instead of Origin Access Control",
+   "components": [
+    "CloudFront Distribution",
+    "CloudFront OAI",
+    "Web Source S3 Bucket"
+   ],
+   "description": "The stack uses the deprecated CloudFront OriginAccessIdentity mechanism rather than the modern Origin Access Control (OAC), which has known weaker request-signing (SigV2-style) and is more prone to misconfiguration that leaves the S3 bucket directly reachable, allowing bypass of CloudFront-level protections and direct S3 object enumeration/download.",
+   "stride": [
+    "Information Disclosure",
+    "Spoofing"
+   ]
+  },
+  {
+   "name": "Confused-deputy risk in Cognito Identity Pool trust policy",
+   "components": [
+    "CognitoAuthRole",
+    "Cognito Identity Pool",
+    "Cognito User Pool"
+   ],
+   "description": "The FederatedPrincipal condition only checks cognito-identity.amazonaws.com:aud against this identity pool and amr=authenticated, without further restricting sourceIdentity or custom role mapping rules. If the account later provisions multiple identity pools or federated providers sharing this role, a token from an unrelated pool/application could be used to assume the same authenticated role and reach EFS data via the API.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "No API Gateway usage plan, throttling, or WAF rate limiting",
+   "components": [
+    "API Gateway REST API"
+   ],
+   "description": "The RestApi is deployed without a UsagePlan, API key requirement, or stage-level throttling configured. An attacker (or a buggy authenticated client) can send unlimited requests to invoke the File Manager Lambda repeatedly, driving up EFS I/O costs and Lambda invocation costs (denial-of-wallet) or saturating concurrency limits to deny service to legitimate users.",
+   "stride": [
+    "Denial of Service"
+   ]
+  },
+  {
+   "name": "Insufficient logging and monitoring across the data path",
+   "components": [
+    "API Gateway REST API",
+    "File Manager Lambda",
+    "EFS File System",
+    "CloudTrail (absent)"
+   ],
+   "description": "No API Gateway access logging, CloudTrail trail, or VPC Flow Logs are provisioned in the CDK stack. File reads/writes/deletes performed through the file manager leave no durable audit trail, making it impossible to detect or attribute unauthorized access or the path-traversal exploitation described above after the fact.",
+   "stride": [
+    "Repudiation"
+   ]
+  },
+  {
+   "name": "Hardcoded shared test file enables cross-invocation tampering/race conditions",
+   "components": [
+    "File Manager Lambda",
+    "EFS File System"
+   ],
+   "description": "The placeholder handler always writes to the same fixed path ($EFS_MOUNT_PATH/test-file.txt) on every invocation with no locking. Concurrent Lambda executions (which AWS Lambda runs in parallel) can race on this shared file, and any production logic built on this pattern without per-request unique paths could let one user's request overwrite or read another user's in-flight data.",
+   "stride": [
+    "Tampering",
+    "Information Disclosure"
+   ]
+  },
+  {
+   "name": "Lambda-to-Lambda invocation trust without re-authentication",
+   "components": [
+    "API Handler Lambda",
+    "File Manager Lambda",
+    "ApiHandlerLambdaRole"
+   ],
+   "description": "The ApiHandlerLambdaRole is granted lambda:InvokeFunction on the File Manager Lambda, and the design intends the API handler to forward caller-supplied data downstream. Because the File Manager Lambda has no independent verification of the original caller's identity/claims, a compromised or logic-flawed API Handler Lambda becomes a direct path to unrestricted EFS file operations.",
+   "stride": [
+    "Spoofing",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "VPC default security group and broad private-subnet egress",
+   "components": [
+    "EfsVpc",
+    "EfsSecurityGroup",
+    "LambdaSecurityGroup"
+   ],
+   "description": "Security groups permit allowAllOutbound by default on both the EFS and Lambda security groups, and the VPC provisions NAT gateways for all private subnets. This flat network design gives compromised Lambda functions unrestricted lateral network reach to the internet and to other VPC resources, instead of being scoped only to the EFS NFS port and required AWS service endpoints.",
+   "stride": [
+    "Information Disclosure",
+    "Elevation of Privilege"
+   ]
+  },
+  {
+   "name": "Dependency/supply-chain risk in Lambda bundling (NodejsFunction)",
+   "components": [
+    "API Handler Lambda",
+    "File Manager Lambda",
+    "esbuild bundling pipeline"
+   ],
+   "description": "NodejsFunction bundles npm dependencies at deploy time with externalModules limited only to aws-sdk; no SBOM, lockfile integrity check, or dependency scanning is configured in the pipeline shown. A malicious or compromised transitive npm package pulled in during bundling could execute arbitrary code inside the Lambda that already holds EFS read/write IAM permissions.",
+   "stride": [
+    "Tampering",
+    "Elevation of Privilege"
+   ]
+  }
+ ],
+ "trace": [
+  {
+   "step": "single",
+   "text": "{\"threats\": [{\"name\": \"Path traversal via File Manager Lambda into EFS Access Point\", \"components\": [\"Lambda File Manager Function\", \"EFS Access Point\", \"EFS Service\"], \"description\": \"The file-manager handler builds filesystem paths under /mnt/efs directly from request input (as seen in the placeholder fs.writeFileSync/readFileSync logic) without path normalization or allow-listing. An attacker who reaches the API (authenticated or via the broken-auth fallback) can supply '../' sequences or absolute paths to read, overwrite, or delete files outside the intended access-point root, affecting other tenants' data on the shared EFS file system.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Missing/weak authorization on API Gateway methods\", \"components\": [\"API Gateway REST API\", \"Cognito User Pool Authorizer\", \"API Handler Lambda\"], \"description\": \"The CDK explicitly includes an else-branch that deploys the /files GET method with no authorizer at all when Cognito is disabled, and only the single documented method is protected when enabled ('add more methods as needed' is left undone). Any future or misconfigured deployment path exposes the file-manager API to unauthenticated callers, allowing full read/write access to EFS-backed files.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"Overly permissive CORS configuration\", \"components\": [\"API Gateway REST API\"], \"description\": \"defaultCorsPreflightOptions allows Cors.ALL_ORIGINS and Cors.ALL_METHODS on the REST API. A malicious website can make cross-origin requests using a victim's browser-stored Cognito/API credentials (if cookies or implicit tokens are used) to invoke file operations on their behalf (CSRF-like abuse), or simply probe the API from any origin for reconnaissance.\", \"stride\": [\"Spoofing\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Shared POSIX identity on EFS Access Point enables cross-tenant file access\", \"components\": [\"EFS Access Point\", \"EFS File System\", \"File Manager Lambda\"], \"description\": \"The single EfsAccessPoint is created with a fixed posixUser uid/gid 1001 and a single root path (/efs-fm) shared by all application users rather than per-user access points or IAM-condition-scoped paths. Any authenticated user of the file manager can therefore read or modify any other user's files stored under that access point because there is no OS-level or IAM-level tenant isolation.\", \"stride\": [\"Information Disclosure\", \"Tampering\", \"Elevation of Privilege\"]}, {\"name\": \"Overly broad IAM policy on Cognito authenticated role\", \"components\": [\"Cognito Identity Pool\", \"CognitoAuthRole (IAM Role)\"], \"description\": \"The authenticatedRole policy grants 'cognito-sync:*' and 'mobileanalytics:PutEvents' on resources '*'. A compromised or malicious authenticated identity can abuse the wildcard cognito-sync permissions to read/write sync data across the account's Cognito datasets, going beyond the intended analytics/sync use case.\", \"stride\": [\"Elevation of Privilege\", \"Information Disclosure\"]}, {\"name\": \"No MFA and self-service signup on Cognito User Pool\", \"components\": [\"Cognito User Pool\"], \"description\": \"selfSignUpEnabled is true with only email verification and no MFA requirement in the UserPool construct. Attackers can perform credential stuffing or register throwaway accounts to obtain valid JWTs, then use the Identity Pool to assume the authenticated IAM role and invoke the file-manager API against EFS data.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"Lambda compromise leads to unrestricted outbound exfiltration\", \"components\": [\"LambdaSecurityGroup\", \"File Manager Lambda\", \"VPC Private Subnet / NAT Gateway\"], \"description\": \"The lambdaSecurityGroup is created with allowAllOutbound: true and the Lambda runs in a private subnet with egress via NAT. If an attacker achieves code execution in the File Manager Lambda (e.g., via a dependency vulnerability or the path-traversal bug), they can exfiltrate EFS file contents to any external endpoint over the internet with no egress filtering.\", \"stride\": [\"Information Disclosure\", \"Tampering\"]}, {\"name\": \"Overprivileged IAM role for File Manager Lambda\", \"components\": [\"FileManagerLambdaRole (IAM Role)\", \"EFS File System\", \"EFS Access Point\"], \"description\": \"The Lambda execution role is granted ClientMount, ClientWrite, ClientRead, and DescribeMountTargets on the entire file system and access point ARNs with no further least-privilege scoping (e.g., per-path IAM conditions). Any code-execution vulnerability in this single function grants full read/write capability over all data in the EFS file system, not just the intended subtree.\", \"stride\": [\"Elevation of Privilege\", \"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Absence of WAF on CloudFront and API Gateway\", \"components\": [\"CloudFront Distribution\", \"API Gateway REST API\"], \"description\": \"No AWS WAFv2 WebACL is attached to either the CloudFront distribution or the API Gateway stage. This leaves the public-facing endpoints unprotected against common web exploits (SQLi-style payloads, bot scraping, credential-stuffing bursts) and volumetric/application-layer DoS attempts targeting the Lambda/EFS backend.\", \"stride\": [\"Denial of Service\", \"Tampering\"]}, {\"name\": \"EFS throughput/burst-credit exhaustion causing shared-tenant DoS\", \"components\": [\"EFS File System\", \"File Manager Lambda\"], \"description\": \"The file system uses ThroughputMode.BURSTING with a single shared access point servicing all users. A single abusive or compromised client issuing many large read/write operations (easily triggered through the unauthenticated or path-traversal-exploitable file API) can exhaust burst credits, degrading or denying file I/O performance for every other legitimate tenant.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Lack of input validation / request schema enforcement on API Gateway\", \"components\": [\"API Gateway REST API\", \"API Handler Lambda\"], \"description\": \"No request validators, models, or payload size limits are configured on the /files resource. Oversized or malformed payloads can reach the Lambda handlers unchecked, enabling injection of unexpected parameters (e.g., crafted file paths or command-like strings) that the File Manager Lambda later uses in filesystem calls.\", \"stride\": [\"Tampering\", \"Denial of Service\"]}, {\"name\": \"S3 bucket lacks enforced encryption-in-transit and is configured for easy destruction\", \"components\": [\"Web Source S3 Bucket\", \"CloudFront OAI\"], \"description\": \"The bucket policy has no aws:SecureTransport deny condition, and the bucket is created with RemovalPolicy.DESTROY and autoDeleteObjects: true. An on-path attacker could attempt HTTP access to bypass TLS protections, and an operator mistake or compromised deploy pipeline could trivially and irreversibly wipe the production frontend content.\", \"stride\": [\"Tampering\", \"Information Disclosure\", \"Denial of Service\"]}, {\"name\": \"Use of legacy Origin Access Identity instead of Origin Access Control\", \"components\": [\"CloudFront Distribution\", \"CloudFront OAI\", \"Web Source S3 Bucket\"], \"description\": \"The stack uses the deprecated CloudFront OriginAccessIdentity mechanism rather than the modern Origin Access Control (OAC), which has known weaker request-signing (SigV2-style) and is more prone to misconfiguration that leaves the S3 bucket directly reachable, allowing bypass of CloudFront-level protections and direct S3 object enumeration/download.\", \"stride\": [\"Information Disclosure\", \"Spoofing\"]}, {\"name\": \"Confused-deputy risk in Cognito Identity Pool trust policy\", \"components\": [\"CognitoAuthRole\", \"Cognito Identity Pool\", \"Cognito User Pool\"], \"description\": \"The FederatedPrincipal condition only checks cognito-identity.amazonaws.com:aud against this identity pool and amr=authenticated, without further restricting sourceIdentity or custom role mapping rules. If the account later provisions multiple identity pools or federated providers sharing this role, a token from an unrelated pool/application could be used to assume the same authenticated role and reach EFS data via the API.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"No API Gateway usage plan, throttling, or WAF rate limiting\", \"components\": [\"API Gateway REST API\"], \"description\": \"The RestApi is deployed without a UsagePlan, API key requirement, or stage-level throttling configured. An attacker (or a buggy authenticated client) can send unlimited requests to invoke the File Manager Lambda repeatedly, driving up EFS I/O costs and Lambda invocation costs (denial-of-wallet) or saturating concurrency limits to deny service to legitimate users.\", \"stride\": [\"Denial of Service\"]}, {\"name\": \"Insufficient logging and monitoring across the data path\", \"components\": [\"API Gateway REST API\", \"File Manager Lambda\", \"EFS File System\", \"CloudTrail (absent)\"], \"description\": \"No API Gateway access logging, CloudTrail trail, or VPC Flow Logs are provisioned in the CDK stack. File reads/writes/deletes performed through the file manager leave no durable audit trail, making it impossible to detect or attribute unauthorized access or the path-traversal exploitation described above after the fact.\", \"stride\": [\"Repudiation\"]}, {\"name\": \"Hardcoded shared test file enables cross-invocation tampering/race conditions\", \"components\": [\"File Manager Lambda\", \"EFS File System\"], \"description\": \"The placeholder handler always writes to the same fixed path ($EFS_MOUNT_PATH/test-file.txt) on every invocation with no locking. Concurrent Lambda executions (which AWS Lambda runs in parallel) can race on this shared file, and any production logic built on this pattern without per-request unique paths could let one user's request overwrite or read another user's in-flight data.\", \"stride\": [\"Tampering\", \"Information Disclosure\"]}, {\"name\": \"Lambda-to-Lambda invocation trust without re-authentication\", \"components\": [\"API Handler Lambda\", \"File Manager Lambda\", \"ApiHandlerLambdaRole\"], \"description\": \"The ApiHandlerLambdaRole is granted lambda:InvokeFunction on the File Manager Lambda, and the design intends the API handler to forward caller-supplied data downstream. Because the File Manager Lambda has no independent verification of the original caller's identity/claims, a compromised or logic-flawed API Handler Lambda becomes a direct path to unrestricted EFS file operations.\", \"stride\": [\"Spoofing\", \"Elevation of Privilege\"]}, {\"name\": \"VPC default security group and broad private-subnet egress\", \"components\": [\"EfsVpc\", \"EfsSecurityGroup\", \"LambdaSecurityGroup\"], \"description\": \"Security groups permit allowAllOutbound by default on both the EFS and Lambda security groups, and the VPC provisions NAT gateways for all private subnets. This flat network design gives compromised Lambda functions unrestricted lateral network reach to the internet and to other VPC resources, instead of being scoped only to the EFS NFS port and required AWS service endpoints.\", \"stride\": [\"Information Disclosure\", \"Elevation of Privilege\"]}, {\"name\": \"Dependency/supply-chain risk in Lambda bundling (NodejsFunction)\", \"components\": [\"API Handler Lambda\", \"File Manager Lambda\", \"esbuild bundling pipeline\"], \"description\": \"NodejsFunction bundles npm dependencies at deploy time with externalModules limited only to aws-sdk; no SBOM, lockfile integrity check, or dependency scanning is configured in the pipeline shown. A malicious or compromised transitive npm package pulled in during bundling could execute arbitrary code inside the Lambda that already holds EFS read/write IAM permissions.\", \"stride\": [\"Tampering\", \"Elevation of Privilege\"]}]}",
+   "usage": {
+    "input_tokens": 2,
+    "cache_creation_input_tokens": 9900,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 6614,
+    "output_tokens_details": {
+     "thinking_tokens": 2352
+    },
+    "server_tool_use": {
+     "web_search_requests": 0,
+     "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+     "ephemeral_1h_input_tokens": 9900,
+     "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "global",
+    "iterations": [
+     {
+      "input_tokens": 2,
+      "output_tokens": 6614,
+      "cache_read_input_tokens": 0,
+      "cache_creation_input_tokens": 9900,
+      "cache_creation": {
+       "ephemeral_5m_input_tokens": 0,
+       "ephemeral_1h_input_tokens": 9900
+      },
+      "type": "message"
+     }
+    ],
+    "speed": "standard",
+    "fallback_credit": null
+   },
+   "finish": "stop"
+  }
+ ]
+}
