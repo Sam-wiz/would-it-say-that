@@ -35,4 +35,9 @@ python3 src/validation_report.py > out/validation.md
   TM_DATASET=cncf python3 src/judge_agreement.py --a $K --b $G           # CNCF
 } > out/judge_agreement.md
 python3 src/label_report.py > out/labels.md
+echo "Baselines, per-service library, review analyses, swap-seed robustness"
+python3 src/exp1_report.py > out/exp1.md
+python3 src/b3_report.py > out/b3.md
+python3 src/review_stats.py > out/review_stats.md
+python3 src/swap_seeds.py report --seeds 0,1,2,3 > out/swap_seeds.md
 echo "done -> out/"

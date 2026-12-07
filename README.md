@@ -25,6 +25,10 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/validation.md` | Judge validation on paraphrases and near-miss decoys |
 | `out/judge_agreement.md` | Judge-agreement table and related kappas |
 | `out/labels.md` | Human labels: annotator agreement, judges vs adjudicated labels (Appendix: Human labels) |
+| `out/exp1.md` | Mined baselines (library, nearest-system transfer) vs the six 100-system model rows |
+| `out/b3.md` | Hand-written per-service threat library vs models and other baselines |
+| `out/review_stats.md` | H3 as a paired contrast; within-rule Kendall tau |
+| `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
 
 ## Layout
 

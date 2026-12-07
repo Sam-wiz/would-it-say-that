@@ -152,6 +152,36 @@ def critic(g: Gen, sc: Scenario, inp: str):
                           "revise"))
 
 
+BASELINE_ROWS = ["none/generic/fixed", "diagram/template/checklist_inst", "diagram/template/comp_stride",
+                 "diagram/baseline/b1_library", "diagram/baseline/b2_nn1", "diagram/baseline/b2_nn2",
+                 "diagram/baseline/b2_nn3"]
+
+
+def baseline_threats(system: str) -> list[dict]:
+    """Own-system outputs of the Exp 1 baselines, de-duplicated by name (Exp 2 residual prompt)."""
+    root, seen, out = os.path.dirname(os.path.dirname(os.path.abspath(__file__))), set(), []
+    for rel in BASELINE_ROWS:
+        p = os.path.join(root, "runs", "gen", rel, f"{system}.json")
+        if not os.path.exists(p):
+            continue
+        for t in json.load(open(p))["threats"]:
+            k = t["name"].strip().lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(t)
+    return out
+
+
+def residual(g: Gen, sc: Scenario, inp: str):
+    lines = "\n".join(f"- {t['name']} [{', '.join(t['components'][:3])}]" for t in baseline_threats(sc.name))
+    return _threats(g.ask(
+        f"{sc.system_text(inp)}\n\nA generic checklist, component-by-component templates and threat libraries "
+        f"mined from other systems have already produced these candidate threats for this system. Treat them "
+        f"as covered; do not repeat or rephrase them:\n{lines}\n\nList up to {MAX_THREATS} further important "
+        f"security threats to THIS system that the list above does not cover, most important first. "
+        f"Output schema:\n{SCHEMA}", "residual"))
+
+
 def name_only(g: Gen, sc: Scenario, inp: str):
     title = sc.name.replace("-", " ")
     return _threats(g.ask(f"{KIND_NAMED} is called \"{title}\". You are not given "
@@ -187,4 +217,4 @@ def generic(*_):
 
 
 SETUPS = {"single": single, "stride_comp": stride_comp, "planner": planner, "critic": critic,
-          "name_only": name_only}
+          "name_only": name_only, "residual": residual}
