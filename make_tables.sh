@@ -43,4 +43,8 @@ python3 src/swap_seeds.py report --seeds 0,1,2,3 > out/swap_seeds.md
 python3 src/budget_curves.py > out/budget_curves.md
 python3 src/cdk_report.py > out/cdk.md
 python3 src/checklist_cached.py > out/checklist_cached.md
+TM_DATASET=cncf python3 src/cncf_baselines_report.py > out/cncf_baselines.md
+python3 src/pytm_report.py > out/pytm.md
+python3 src/perturb.py report --model codex:gpt-6.1-sol > out/perturb.md
+python3 src/twostep_labels.py report | sed -n '/Two-step judge vs/,$p' > out/twostep_labels.md
 echo "done -> out/"

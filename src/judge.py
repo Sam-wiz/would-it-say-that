@@ -55,10 +55,71 @@ def prompt(ref, cand, mode) -> str:
 NO_THINK = {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}}
 
 
+# Two-step judge (2026-12-07, review follow-up): strict_v2's two checks as two separate calls.
+# Step 1 sees both lists and decides TARGET only; step 2 sees, for each reference, only the candidates
+# that passed step 1 and decides MECHANISM only. Covered = passed both calls.
+TARGET_RULE = ("A candidate TARGETS a reference threat if it names at least one of the reference's components "
+               "(or the same cloud service or component playing the same role). Ignore what attack or weakness "
+               "either describes; judge the component only. If the reference's components are vague (e.g. 'All "
+               "services'), a candidate targets it only if it is equally system-wide.")
+
+
+def mech_prompt(ref, cand, subsets) -> str:
+    blocks = []
+    for i, cs in enumerate(subsets):
+        if cs:
+            t = ref[i]
+            blocks.append(f"R{i + 1}. {t.name} | {t.how}\n" + "\n".join(
+                f"  C{c + 1}. {cand[c]['name']} | {cand[c]['description']}" for c in cs))
+    return ("Each reference threat below is followed by candidate threats about the same component.\n\n"
+            + "\n\n".join(blocks) + "\n\nFor each reference, list the candidates that describe the same attack "
+            "or weakness, not just the same broad category (e.g. 'access control', 'denial of service', "
+            "'logging'). Give a reason of at most 15 words. Output: "
+            '{"matches": [{"ref": "R1", "cands": ["C3"], "why": str}, ...]} with one entry per reference shown.')
+
+
+def _ask(client, model, ref, cand, text, max_tokens, retries, extra):
+    msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": text}]
+    last = None
+    for k in range(retries + 1):
+        r = client.chat(model, msgs, max_tokens=max_tokens, **(extra or {}), **({"seed": k} if k else {}))
+        try:
+            obj = parse_json(r["text"])
+            rows = obj.get("matches", []) if isinstance(obj, dict) else obj
+            out = [[] for _ in ref]
+            for row in rows:
+                m = re.search(r"\d+", str(row.get("ref", "")))
+                if not m:
+                    continue
+                i = int(m.group()) - 1
+                cs = [int(d) - 1 for c in row.get("cands") or [] for d in re.findall(r"\d+", str(c))[:1]]
+                if 0 <= i < len(ref):
+                    out[i] = sorted(set(out[i]) | {c for c in cs if 0 <= c < len(cand)})
+            return out, rows, r["usage"]
+        except (ValueError, TypeError, AttributeError) as e:
+            last = e
+    raise ValueError(f"judge {model}: unparseable ({last})")
+
+
+def match_twostep(client, model, ref, cand, max_tokens=16000, retries=2, extra=None) -> dict:
+    text1 = (f"REFERENCE threats:\n{fmt_ref(ref)}\n\nCANDIDATE threats:\n{fmt_cand(cand)}\n\n{TARGET_RULE}\n\n"
+             "For every reference threat, list the candidate ids that target it (empty list if none) and give a "
+             'reason of at most 15 words. Output: {"matches": [{"ref": "R1", "cands": ["C3"], "why": str}, ...]} '
+             "with one entry per reference threat, in order.")
+    target, raw1, u1 = _ask(client, model, ref, cand, text1, max_tokens, retries, extra)
+    if not any(target):
+        return {"ref_cands": target, "target": target, "n_cand": len(cand), "raw": [raw1, []], "usage": [u1]}
+    mech, raw2, u2 = _ask(client, model, ref, cand, mech_prompt(ref, cand, target), max_tokens, retries, extra)
+    both = [sorted(set(t) & set(m)) for t, m in zip(target, mech)]
+    return {"ref_cands": both, "target": target, "n_cand": len(cand), "raw": [raw1, raw2], "usage": [u1, u2]}
+
+
 def match(client, model, ref, cand, mode, max_tokens=16000, retries=2, extra=None) -> dict:
     """Returns {"ref_cands": [[candidate indices covering ref i], ...], "n_cand", "raw"}."""
     if not cand:
         return {"ref_cands": [[] for _ in ref], "n_cand": 0, "raw": []}
+    if mode == "twostep":
+        return match_twostep(client, model, ref, cand, max_tokens, retries, extra)
     msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": prompt(ref, cand, mode)}]
     last = None
     for k in range(retries + 1):

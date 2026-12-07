@@ -32,6 +32,11 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats |
 | `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only |
 | `out/checklist_cached.md` | Fixed checklist with one cached judgment per reference list (own = swap by construction) |
+| `out/cncf_baselines.md` | CNCF: cloud-native checklist, component-named checklist and per-component templates vs the models (both judges) |
+| `out/pytm.md` | OWASP pytm 1.4.1 run on each diagram (no model) vs the models and baselines, 100 systems |
+| `out/perturb.md` | Perturbation test: one component removed or added, GPT-6.1 Sol (Codex), 20 pilot systems |
+| `out/twostep_labels.md` | Two-step judge (component call, then mechanism call) vs the adjudicated human labels |
+| `out/postcutoff_search.md` | Search for further post-cutoff CNCF threat models (none found) |
 
 ## Layout
 
