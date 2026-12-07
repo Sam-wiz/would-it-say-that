@@ -31,6 +31,7 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
 | `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats |
 | `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only |
+| `out/checklist_cached.md` | Fixed checklist with one cached judgment per reference list (own = swap by construction) |
 
 ## Layout
 

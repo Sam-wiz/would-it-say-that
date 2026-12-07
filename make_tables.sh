@@ -42,4 +42,5 @@ python3 src/review_stats.py > out/review_stats.md
 python3 src/swap_seeds.py report --seeds 0,1,2,3 > out/swap_seeds.md
 python3 src/budget_curves.py > out/budget_curves.md
 python3 src/cdk_report.py > out/cdk.md
+python3 src/checklist_cached.py > out/checklist_cached.md
 echo "done -> out/"
