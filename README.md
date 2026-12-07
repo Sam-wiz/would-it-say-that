@@ -58,3 +58,5 @@ appendix.
 - ACSE-Eval data and everything derived from it (`data/acse-eval/`, `runs/`): CC BY-SA 4.0, as
   required by ACSE-Eval's licence (`LICENSE-DATA`).
 - CNCF material (`data/cncf/`, `runs_cncf/`): CC BY 4.0, after the CNCF TAG-Security documentation.
+
+Note: run directories name a model or judge by its id with `:` written as `__` (for example `droid:gpt-5.4-mini` is stored as `droid__gpt-5.4-mini`), so the repository clones on Windows. Pass ids with `:` to `src/run.py`; the code converts them.
