@@ -20,4 +20,7 @@
 | moonshotai__Kimi-K3.1-Pro__nothink | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.00 (n=51) | 0.02 (n=54) |
 | ndif__Qwen__Qwen3-32B | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.31 (n=51) | 0.37 (n=54) |
 | ndif__google__gemma-4-26B-A4B-it | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.10 (n=51) | 0.13 (n=54) |
+| nvidia__minimaxai__minimax-m3.1-flash__nothink | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.24 (n=51) | 0.13 (n=54) |
 | nvidia__moonshotai__kimi-k3.1-pro__nothink | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.00 (n=51) | 0.02 (n=54) |
+| nvidia__moonshotai__kimi-k3.1-pro__nothink | twostep | GLM-5.3 | 30 | 1.00 (n=87) | 0.04 (n=51) | 0.04 (n=54) |
+| nvidia__nvidia__nemotron-3-ultra-550b-a55b__nothink | strict_v2 | GLM-5.3 | 30 | 1.00 (n=87) | 0.10 (n=51) | 0.30 (n=54) |

@@ -30,18 +30,20 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/review_stats.md` | H3 as a paired contrast; within-rule Kendall tau |
 | `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
 | `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats |
-| `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only |
+| `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only, and what changed in the outputs (Appendix: CDK code) |
 | `out/checklist_cached.md` | Fixed checklist with one cached judgment per reference list (own = swap by construction) |
 | `out/cncf_baselines.md` | CNCF: cloud-native checklist, component-named checklist and per-component templates vs the models (both judges) |
 | `out/pytm.md` | OWASP pytm 1.4.1 run on each diagram (no model) vs the models and baselines, 100 systems |
-| `out/perturb.md` | Perturbation test: one component removed or added, GPT-6.1 Sol (Codex), 20 pilot systems |
+| `out/perturb.md` | Perturbation test: one component removed or added, GPT-6.1 Sol (Codex), 20 pilot systems, with comp_stride as a no-model control |
 | `out/twostep_labels.md` | Two-step judge (component call, then mechanism call) vs the adjudicated human labels |
-| `out/postcutoff_search.md` | Search for further post-cutoff CNCF threat models (none found) |
+| `out/postcutoff_search.md` | Hand-written note, not produced by `make_tables.sh`: search for further post-cutoff CNCF threat models (none found) |
 
 ## Layout
 
 - `src/`: generation (`run.py gen`), judging (`run.py judge`), judge validation, analysis scripts, the
-  blind labelling tool.
+  blind labelling tool. Model-free baselines (paper Table: model-free baselines): `template_baseline.py`
+  (checklist_inst, comp_stride), `mined_baselines.py` (B1, B2; 5-fold, own list excluded),
+  `service_library.py` (B3), `pytm_baseline.py`, `cncf_baselines.py`.
 - `data/acse-eval/`: ACSE-Eval (100 AWS systems with expert threat models). `data/cncf/`: CNCF
   TAG-Security assessments.
 - `runs/gen/<input>/<setup>/<model>/<system>.json`: generated threat lists.

@@ -11,7 +11,8 @@ Two perturbations per system, both deterministic and made without looking at exp
         data store, so an extra ingestion path exists that the original does not have.
 Generation is the paper's single prompt with the perturbed diagram, same wrapper as the original row.
 Scoring is string matching on the component's label (no judge): share of threats naming it, and whether
-any threat names it, original vs perturbed. The rest of the list is compared by the overlap of the
+any threat names it, original vs perturbed. The report also runs comp_stride (src/template_baseline.py, no model)
+on the original and perturbed diagrams as a control: a list that only names components passes this test too. The rest of the list is compared by the overlap of the
 component labels it names.
 """
 import argparse
@@ -168,9 +169,38 @@ def cmd_report(a):
           f"{st.mean(r['a_new'] for r in rows):.3f} after adding it; systems with any {sum(r['a_any'] for r in rows)}/{n}.")
     print(f"- List lengths (orig / drop / add): {st.mean(r['n'][0] for r in rows):.1f} / "
           f"{st.mean(r['n'][1] for r in rows):.1f} / {st.mean(r['n'][2] for r in rows):.1f}\n")
+    ctl = comp_stride_control([r["s"] for r in rows])
+    print(f"- **Control: comp_stride** (no model) on the same diagrams. Drop: {ctl['o_drop']:.3f} -> {ctl['d_drop']:.3f}, "
+          f"systems with any {ctl['o_any']}/{n} -> {ctl['d_any']}/{n}. Add: {ctl['a_new']:.3f}, systems with any "
+          f"{ctl['a_any']}/{n} (its service map has no template for AWS Transfer Family, so it ignores the new node). "
+          "A naming-only list follows any component it has a template for, so this test rules out a remembered list, "
+          "not naming without analysis.\n")
     print("| System | removed component | share orig -> drop | added share |\n|---|---|---|---|")
     for r in rows:
         print(f"| {r['s']} | {r['lab']} | {r['o_drop']:.2f} -> {r['d_drop']:.2f} | {r['a_new']:.2f} |")
+
+
+def comp_stride_control(S):
+    import tempfile
+    import template_baseline as TB
+    sc, out = load(), []
+    for s in S:
+        spec = json.loads((PDIR / f"{s}.json").read_text())
+        lists = {}
+        for kind, text in (("o", sc[s].diagram), ("a", spec["add"])):
+            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+                f.write(text)
+            nodes = TB.parse_nodes(f.name)
+            Path(f.name).unlink()
+            lists[kind] = TB.comp_stride(nodes)
+            if kind == "o":  # drop: the original nodes minus the removed one (2 of 20 dropped diagrams no longer parse)
+                lists["d"] = TB.comp_stride([x for x in nodes if x["label"].lower() != spec["drop_label"].lower()])
+        share = lambda ts, l: sum(mentions(t, l) for t in ts) / len(ts) if ts else 0
+        lab, new = spec["drop_label"], spec["add_label"]
+        out.append({"o_drop": share(lists["o"], lab), "d_drop": share(lists["d"], lab),
+                    "o_any": any(mentions(t, lab) for t in lists["o"]), "d_any": any(mentions(t, lab) for t in lists["d"]),
+                    "a_new": share(lists["a"], new), "a_any": any(mentions(t, new) for t in lists["a"])})
+    return {k: (sum(r[k] for r in out) if k.endswith("any") else st.mean(r[k] for r in out)) for k in out[0]}
 
 
 if __name__ == "__main__":

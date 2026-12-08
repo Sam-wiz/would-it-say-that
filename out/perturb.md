@@ -4,6 +4,8 @@
 - **Add.** Threats naming the added Partner SFTP Server: 0.000 originally vs 0.224 after adding it; systems with any 20/20.
 - List lengths (orig / drop / add): 16.4 / 15.4 / 16.4
 
+- **Control: comp_stride** (no model) on the same diagrams. Drop: 0.082 -> 0.000, systems with any 19/20 -> 0/20. Add: 0.000, systems with any 0/20 (its service map has no template for AWS Transfer Family, so it ignores the new node). A naming-only list follows any component it has a template for, so this test rules out a remembered list, not naming without analysis.
+
 | System | removed component | share orig -> drop | added share |
 |---|---|---|---|
 | biological-compute-platform | S3 Encrypted Data | 0.71 -> 0.00 | 0.22 |

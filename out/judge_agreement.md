@@ -35,14 +35,14 @@
   nearest  n=  323 kappa=0.85 agree=0.94  coverage A=0.30 B=0.30
   all      n=  932 kappa=0.91 agree=0.96
 
-[lenient] nvidia__moonshotai__kimi-k3.1-pro__nothink vs kaggle__openai__gpt-5.4-mini-2026-03-17__r-low: 231 shared outputs, 11616 decisions
-  own      n= 3943 kappa=0.49 agree=0.84  coverage A=0.84 B=0.78
-  random   n= 4019 kappa=0.55 agree=0.77  coverage A=0.61 B=0.50
-  nearest  n= 3654 kappa=0.52 agree=0.78  coverage A=0.77 B=0.59
-  all      n=11616 kappa=0.55 agree=0.80
+[lenient] nvidia__moonshotai__kimi-k3.1-pro__nothink vs kaggle__openai__gpt-5.4-mini-2026-03-17__r-low: 261 shared outputs, 13131 decisions
+  own      n= 4462 kappa=0.51 agree=0.84  coverage A=0.84 B=0.77
+  random   n= 4538 kappa=0.57 agree=0.79  coverage A=0.62 B=0.52
+  nearest  n= 4131 kappa=0.53 agree=0.79  coverage A=0.78 B=0.60
+  all      n=13131 kappa=0.56 agree=0.81
 
-[strict_v2] nvidia__moonshotai__kimi-k3.1-pro__nothink vs kaggle__openai__gpt-5.4-mini-2026-03-17__r-low: 231 shared outputs, 11616 decisions
-  own      n= 3943 kappa=0.61 agree=0.81  coverage A=0.55 B=0.55
-  random   n= 4019 kappa=0.18 agree=0.91  coverage A=0.01 B=0.10
-  nearest  n= 3654 kappa=0.43 agree=0.92  coverage A=0.05 B=0.11
-  all      n=11616 kappa=0.66 agree=0.88
+[strict_v2] nvidia__moonshotai__kimi-k3.1-pro__nothink vs kaggle__openai__gpt-5.4-mini-2026-03-17__r-low: 261 shared outputs, 13131 decisions
+  own      n= 4462 kappa=0.60 agree=0.80  coverage A=0.51 B=0.53
+  random   n= 4538 kappa=0.23 agree=0.90  coverage A=0.02 B=0.11
+  nearest  n= 4131 kappa=0.42 agree=0.91  coverage A=0.05 B=0.12
+  all      n=13131 kappa=0.63 agree=0.87
