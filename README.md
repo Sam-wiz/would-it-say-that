@@ -23,13 +23,16 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/templates.md` | Component-template table, order test, baseline union |
 | `out/decompose.md` | Coverage decomposition and name-only split |
 | `out/validation.md` | Judge validation on paraphrases and near-miss decoys |
-| `out/judge_agreement.md` | Judge-agreement table and related kappas |
+| `out/judge_agreement.md` | Judge-agreement table (primary judge vs the NVIDIA Kimi endpoint) and related kappas |
 | `out/labels.md` | Human labels: annotator agreement, judges vs adjudicated labels (Appendix: Human labels) |
 | `out/exp1.md` | Mined baselines (library, nearest-system transfer) vs the six 100-system model rows |
 | `out/b3.md` | Hand-written per-service threat library vs models and other baselines |
 | `out/review_stats.md` | H3 as a paired contrast; within-rule Kendall tau |
 | `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
-| `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats |
+| `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats (six 100-system model rows and five baselines) |
+| `out/review2.md` | Equal-budget union, mined-baseline leakage, judge-and-system bootstrap, over-credit by own/swap, CNCF permutation tests (Appendix: robustness analyses after the second review) |
+| `out/fig1.md` | Figure 1 data: own vs swap on all 100 systems, both rules, both judges |
+| `out/missing_decisions.md` | Judge replies that left out reference rows, and how much counting them as matches could change coverage (Appendix: model versions) |
 | `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only, and what changed in the outputs (Appendix: CDK code) |
 | `out/checklist_cached.md` | Fixed checklist with one cached judgment per reference list (own = swap by construction) |
 | `out/cncf_baselines.md` | CNCF: cloud-native checklist, component-named checklist and per-component templates vs the models (both judges) |
@@ -37,6 +40,8 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/perturb.md` | Perturbation test: one component removed or added, GPT-6.1 Sol (Codex), 20 pilot systems, with comp_stride as a no-model control |
 | `out/twostep_labels.md` | Two-step judge (component call, then mechanism call) vs the adjudicated human labels |
 | `out/postcutoff_search.md` | Hand-written note, not produced by `make_tables.sh`: search for further post-cutoff CNCF threat models (none found) |
+
+Corrections made after the 9 December snapshot (commit `220f864f`) are listed in `CHANGES.md`.
 
 ## Layout
 

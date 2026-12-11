@@ -19,6 +19,7 @@ J = RUNS / "judge" / "nvidia__moonshotai__kimi-k3.1-pro__nothink" / "strict_v2"
 S = systems(100)
 ROWS = {"Claude Sonnet 5": "diagram/single/claude__claude-sonnet-5", "Claude Haiku 4.5": "diagram/single/claude__claude-haiku-4-5-20251001",
         "GPT-6.1 Sol": "diagram/single/codex__gpt-6.1-sol", "Gemini 4 Neon": "diagram/single/agy__gemini-4-neon-high",
+        "Gemini 4 Carbon": "diagram/single/agy__gemini-4-carbon-high", "Gemini 4 Argon": "diagram/single/agy__gemini-4-argon-high",
         "Fixed checklist": "none/generic/fixed", "checklist_inst": "diagram/template/checklist_inst",
         "comp_stride": "diagram/template/comp_stride", "B1 mined library": "diagram/baseline/b1_library",
         "B3 per-service library": "diagram/baseline/service_lib"}

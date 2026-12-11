@@ -5,7 +5,7 @@
 | pytm | 100 | 0.06 | 0.01 | +0.06 | 0.92 |
 | fixed | 100 | 0.51 | 0.52 | -0.01 | -0.01 |
 | checklist_inst | 100 | 0.48 | 0.15 | +0.33 | 0.68 |
-| comp_stride | 99 | 0.44 | 0.09 | +0.35 | 0.80 |
+| comp_stride | 100 | 0.43 | 0.09 | +0.35 | 0.80 |
 | B1 library | 100 | 0.39 | 0.11 | +0.28 | 0.72 |
 | B2 nn1 | 100 | 0.18 | 0.05 | +0.12 | 0.69 |
 | B2 nn2 | 100 | 0.30 | 0.09 | +0.21 | 0.70 |
@@ -22,7 +22,7 @@
 
 - pytm minus fixed: +0.06 [-0.02,+0.14] (n=100)
 - pytm minus checklist_inst: -0.27 [-0.34,-0.21] (n=100)
-- pytm minus comp_stride: -0.29 [-0.35,-0.24] (n=99)
+- pytm minus comp_stride: -0.29 [-0.34,-0.24] (n=100)
 - pytm minus B3 service library: -0.36 [-0.41,-0.30] (n=100)
 - claude__claude-sonnet-5 minus pytm: specificity +0.51 [+0.45,+0.57]; own +0.67 [+0.63,+0.72]
 - claude__claude-haiku-4-5-20251001 minus pytm: specificity +0.47 [+0.40,+0.53]; own +0.64 [+0.60,+0.68]
@@ -33,13 +33,13 @@
 
 ### pytm and the baseline union (fixed, checklist_inst, comp_stride, B1 library, B2 nn1, B2 nn2, B2 nn3, B3 service library)
 
-- n=99: union without pytm 0.783; with pytm 0.789; pytm alone adds 0.006
-- claude__claude-sonnet-5: beyond 0.102 -> 0.096 with pytm (n=99)
-- claude__claude-haiku-4-5-20251001: beyond 0.095 -> 0.089 with pytm (n=99)
-- codex__gpt-6.1-sol: beyond 0.108 -> 0.104 with pytm (n=99)
-- agy__gemini-4-neon-high: beyond 0.106 -> 0.100 with pytm (n=99)
-- agy__gemini-4-carbon-high: beyond 0.119 -> 0.113 with pytm (n=99)
-- agy__gemini-4-argon-high: beyond 0.120 -> 0.114 with pytm (n=99)
+- n=100: union without pytm 0.782; with pytm 0.788; pytm alone adds 0.006
+- claude__claude-sonnet-5: beyond 0.103 -> 0.097 with pytm (n=100)
+- claude__claude-haiku-4-5-20251001: beyond 0.094 -> 0.088 with pytm (n=100)
+- codex__gpt-6.1-sol: beyond 0.108 -> 0.104 with pytm (n=100)
+- agy__gemini-4-neon-high: beyond 0.109 -> 0.103 with pytm (n=100)
+- agy__gemini-4-carbon-high: beyond 0.119 -> 0.113 with pytm (n=100)
+- agy__gemini-4-argon-high: beyond 0.122 -> 0.116 with pytm (n=100)
 
 ## GPT-5.4 mini, direct API, strict_v2 (pytm judged on 100 of 100 systems)
 

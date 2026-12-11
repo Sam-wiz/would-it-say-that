@@ -1,4 +1,16 @@
 
+[lenient] droid__gpt-5.4-mini__r-low vs nvidia__moonshotai__kimi-k3.1-pro__nothink: 793 shared outputs, 14798 decisions
+  own      n= 4925 kappa=0.72 agree=0.91  coverage A=0.77 B=0.84
+  random   n= 4760 kappa=0.52 agree=0.75  coverage A=0.47 B=0.70
+  nearest  n= 5113 kappa=0.53 agree=0.78  coverage A=0.54 B=0.74
+  all      n=14798 kappa=0.59 agree=0.81
+
+[strict_v2] droid__gpt-5.4-mini__r-low vs nvidia__moonshotai__kimi-k3.1-pro__nothink: 790 shared outputs, 14733 decisions
+  own      n= 4902 kappa=0.74 agree=0.88  coverage A=0.63 B=0.65
+  random   n= 4741 kappa=0.63 agree=0.88  coverage A=0.23 B=0.19
+  nearest  n= 5090 kappa=0.66 agree=0.85  coverage A=0.34 B=0.32
+  all      n=14733 kappa=0.73 agree=0.87
+
 [lenient] droid__gpt-5.4-mini__r-low vs moonshotai__Kimi-K3.1-Pro__nothink: 310 shared outputs, 5791 decisions
   own      n= 1931 kappa=0.73 agree=0.92  coverage A=0.80 B=0.84
   random   n= 1869 kappa=0.54 agree=0.77  coverage A=0.51 B=0.71

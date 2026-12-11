@@ -43,7 +43,7 @@ for name, rel in ARMS.items():
             continue
         o, n = cov(d, "own")
         u = set().union(*[cov(x, "own")[0] for x in b])
-        R[name][s] = {"own": len(o) / n, "rand": len(cov(d, "random")[0]) / n, "beyond": len(o - u) / n,
+        R[name][s] = {"own": len(o) / n, "rand": len(cov(d, "random")[0]) / cov(d, "random")[1], "beyond": len(o - u) / n,
                       "ncand": d["own"]["n_cand"]}
 both = sorted(set(R["diagram"]) & set(R["diagram + CDK"]))
 print(f"n = {len(both)} systems with both arms\n")

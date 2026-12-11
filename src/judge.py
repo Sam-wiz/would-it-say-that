@@ -127,7 +127,7 @@ def match(client, model, ref, cand, mode, max_tokens=16000, retries=2, extra=Non
         try:
             obj = parse_json(r["text"])
             rows = obj.get("matches", []) if isinstance(obj, dict) else obj
-            ref_cands = [[] for _ in ref]
+            ref_cands, seen = [[] for _ in ref], set()
             for row in rows:
                 m = re.search(r"\d+", str(row.get("ref", "")))
                 if not m:
@@ -137,7 +137,15 @@ def match(client, model, ref, cand, mode, max_tokens=16000, retries=2, extra=Non
                 cs = [c for c in cs if 0 <= c < len(cand)]
                 if 0 <= i < len(ref):
                     ref_cands[i] = sorted(set(ref_cands[i]) | set(cs))
-            return {"ref_cands": ref_cands, "n_cand": len(cand), "raw": rows, "usage": r["usage"]}
+                    seen.add(i)
+            missing = [i for i in range(len(ref)) if i not in seen]
+            if missing and k < retries:  # incomplete reply: a left-out reference must not silently count as a miss
+                last = ValueError(f"{len(missing)} of {len(ref)} references missing")
+                continue
+            out = {"ref_cands": ref_cands, "n_cand": len(cand), "raw": rows, "usage": r["usage"]}
+            if missing:
+                out["missing"] = missing  # still incomplete after retries; reported by src/missing_report.py
+            return out
         except (ValueError, TypeError, AttributeError) as e:
             last = e
     raise ValueError(f"judge {model}: unparseable ({last})")

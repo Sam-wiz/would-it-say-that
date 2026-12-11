@@ -2,10 +2,14 @@
 
 | Judge | Generator | Setup | n | Δown | Δswap = Δown − Δspec | [95% CI] |
 |---|---|---|---|---|---|---|
+| primary GPT-5.4 mini | droid__claude-haiku-4-5-20251001 | planner | 20 | -0.125 | -0.028 | [-0.105, +0.040] |
 | primary GPT-5.4 mini | droid__claude-sonnet-5 | planner | 20 | -0.014 | -0.033 | [-0.103, +0.035] |
 | primary GPT-5.4 mini | droid__claude-sonnet-5 | critic | 20 | -0.081 | -0.123 | [-0.191, -0.058] |
+| primary GPT-5.4 mini | droid__deepseek-v4.1-flash | planner | 20 | -0.053 | +0.005 | [-0.083, +0.085] |
 | primary GPT-5.4 mini | droid__gemini-3.1-pro-preview | planner | 20 | -0.039 | +0.008 | [-0.040, +0.060] |
 | primary GPT-5.4 mini | droid__gemini-3.1-pro-preview | critic | 17 | -0.161 | -0.082 | [-0.126, -0.041] |
+| primary GPT-5.4 mini | droid__glm-5.3 | planner | 20 | -0.078 | +0.044 | [-0.031, +0.131] |
+| primary GPT-5.4 mini | droid__gpt-5.4-mini | planner | 20 | +0.060 | +0.018 | [-0.054, +0.105] |
 | primary GPT-5.4 mini | droid__gpt-6.1-sol | planner | 20 | +0.069 | +0.062 | [-0.003, +0.131] |
 | primary GPT-5.4 mini | droid__gpt-6.1-sol | critic | 20 | +0.020 | +0.013 | [-0.037, +0.065] |
 | primary GPT-5.4 mini | droid__kimi-k3 | planner | 20 | -0.035 | +0.010 | [-0.058, +0.084] |
@@ -24,10 +28,14 @@
 | second judge (Kimi K3.1 Pro) | claude__claude-sonnet-5 | critic | 20 | -0.014 | -0.105 | [-0.212, -0.023] |
 | second judge (Kimi K3.1 Pro) | codex__gpt-6.1-sol | planner | 20 | -0.005 | +0.066 | [+0.013, +0.121] |
 | second judge (Kimi K3.1 Pro) | codex__gpt-6.1-sol | critic | 20 | +0.018 | +0.000 | [-0.037, +0.038] |
+| second judge (Kimi K3.1 Pro) | droid__claude-haiku-4-5-20251001 | planner | 20 | -0.059 | +0.044 | [-0.048, +0.153] |
 | second judge (Kimi K3.1 Pro) | droid__claude-sonnet-5 | planner | 20 | -0.020 | -0.013 | [-0.068, +0.048] |
 | second judge (Kimi K3.1 Pro) | droid__claude-sonnet-5 | critic | 20 | -0.083 | -0.058 | [-0.152, +0.044] |
+| second judge (Kimi K3.1 Pro) | droid__deepseek-v4.1-flash | planner | 20 | -0.073 | +0.035 | [-0.038, +0.113] |
 | second judge (Kimi K3.1 Pro) | droid__gemini-3.1-pro-preview | planner | 20 | -0.010 | -0.028 | [-0.077, +0.000] |
 | second judge (Kimi K3.1 Pro) | droid__gemini-3.1-pro-preview | critic | 17 | -0.157 | -0.049 | [-0.118, +0.000] |
+| second judge (Kimi K3.1 Pro) | droid__glm-5.3 | planner | 20 | -0.018 | -0.005 | [-0.071, +0.065] |
+| second judge (Kimi K3.1 Pro) | droid__gpt-5.4-mini | planner | 20 | +0.111 | +0.029 | [-0.031, +0.098] |
 | second judge (Kimi K3.1 Pro) | droid__gpt-6.1-sol | planner | 20 | +0.035 | -0.021 | [-0.089, +0.046] |
 | second judge (Kimi K3.1 Pro) | droid__gpt-6.1-sol | critic | 20 | -0.045 | -0.032 | [-0.098, +0.033] |
 | second judge (Kimi K3.1 Pro) | droid__kimi-k3 | planner | 20 | -0.021 | +0.055 | [-0.036, +0.166] |

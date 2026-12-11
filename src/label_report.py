@@ -67,7 +67,8 @@ def kappa(a, b):
     return (po - pe) / (1 - pe) if pe < 1 else float("nan")
 
 
-def kci(a, b, reps=2000, seed=0):
+def kci(a, b, reps=4000, seed=0):
+    a, b = map(list, zip(*sorted(zip(a, b)))) if a else (a, b)  # CI depends only on the pairs, not their order
     r, n, ks = random.Random(seed), len(a), []
     for _ in range(reps):
         idx = [r.randrange(n) for _ in range(n)]

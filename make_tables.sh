@@ -29,7 +29,8 @@ done > out/decompose.md
 echo "Judge validation and agreement"
 python3 src/validation_report.py > out/validation.md
 {
-  python3 src/judge_agreement.py --a $P --b $KP                          # Table tab:judges
+  python3 src/judge_agreement.py --a $P --b $K                           # Table tab:judges (NVIDIA endpoint)
+  python3 src/judge_agreement.py --a $P --b $KP                          # paid pilot endpoint, for comparison
   python3 src/judge_agreement.py --a $P --b $G                           # primary vs direct API
   python3 src/judge_agreement.py --a $KP --b $K --only /GLM-5.3/         # two Kimi endpoints
   TM_DATASET=cncf python3 src/judge_agreement.py --a $K --b $G           # CNCF
@@ -42,6 +43,9 @@ python3 src/review_stats.py > out/review_stats.md
 python3 src/swap_seeds.py report --seeds 0,1,2,3 > out/swap_seeds.md
 python3 src/budget_curves.py > out/budget_curves.md
 python3 src/cdk_report.py > out/cdk.md
+python3 src/review2_stats.py > out/review2.md
+python3 src/fig1_data.py > out/fig1.md
+{ echo '# ACSE-Eval'; echo; python3 src/missing_report.py; echo '# CNCF'; echo; TM_DATASET=cncf python3 src/missing_report.py; } > out/missing_decisions.md
 python3 src/checklist_cached.py > out/checklist_cached.md
 TM_DATASET=cncf python3 src/cncf_baselines_report.py > out/cncf_baselines.md
 python3 src/pytm_report.py > out/pytm.md

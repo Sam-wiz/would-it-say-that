@@ -31,7 +31,8 @@ print("## H3 as a paired contrast: change in random-swap coverage vs single prom
 print("| Judge | Generator | Setup | n | Δown | Δswap = Δown − Δspec | [95% CI] |")
 print("|---|---|---|---|---|---|---|")
 KEEP = ("droid__", "claude__", "codex__", "agy__")  # the paper's rows; River-served development generators excluded
-gens = sorted(p.name for p in (RUNS / "gen" / "diagram" / "critic").iterdir() if p.name.startswith(KEEP))
+gens = sorted({p.name for x in ("planner", "critic") for p in (RUNS / "gen" / "diagram" / x).iterdir()
+               if p.name.startswith(KEEP)})  # planner-only generators included
 for jn, j in JUDGES.items():
     for g in gens:
         for setup in ("planner", "critic"):
