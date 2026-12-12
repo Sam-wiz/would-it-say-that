@@ -127,7 +127,7 @@ def recall(ref_cands, k=None):
     return sum(any(k is None or c < k for c in cs) for cs in ref_cands) / len(ref_cands)
 
 
-def boot_ci(xs, n=2000, seed=0):
+def boot_ci(xs, n=4000, seed=0):
     rng = random.Random(seed)
     ms = sorted(st.mean(rng.choices(xs, k=len(xs))) for _ in range(n))
     return ms[int(0.025 * n)], ms[int(0.975 * n)]

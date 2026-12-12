@@ -1,4 +1,4 @@
-# Changes since the 9 December snapshot (commit `220f864f`), made 11 December 2026
+# Changes since the 9 December snapshot (commit `220f864f`), made 11-12 December 2026
 
 Corrections from an external review. Tables were rebuilt with `make_tables.sh`; no new model or judge calls.
 
@@ -53,3 +53,40 @@ Corrections from an external review. Tables were rebuilt with `make_tables.sh`; 
   It needs reference-level labels (listed in Future work).
 - Sprint repository (not this one): the Exp 2 residual prompt dropped all checklist_inst rows by name
   de-duplication; recorded in that repository's ERRATA.md.
+
+## Third pass: fourth review round (12 December 2026)
+
+Paper
+- Abstract, C2, Section 4.1, CNCF: "cannot separate" softened to "does not reliably separate"; the abstract's
+  "upper bound" now gives the right reason (stronger lists would shrink it) and reports the margin over the
+  per-service library (+0.11 to +0.17) next to the template margin.
+- Equal budget now leads with the best single 20-threat list (B3; +0.11 to +0.17) and gives k = 5, 10, 15, 20,
+  before the weaker round-robin cap (+0.29 to +0.35). The Conclusion no longer reads "one in three" as the
+  equal-budget figure.
+- Leakage: the "no effect" statement is replaced by a difference-in-differences check, which is inconclusive
+  (up to about 0.13 of B1 specificity against the templates, none against the models); B3 is named the cleaner
+  baseline.
+- "Joint" CIs renamed "judge-choice" CIs; Limitations no longer says the CIs exclude all judge noise, and a
+  two-endpoint repeat-draw estimate is added (per-output SD 0.137; row means differ by -0.05 to +0.06).
+- Over-credit: "the margin is, if anything, understated" replaced by a hedged reading, with the share of
+  judge-credited pairs that humans reject and Clopper-Pearson intervals.
+- Section 3.3 now says the own/swap over-credit similarity holds for model outputs, not templates.
+- Higress: the fixed cloud-native checklist alone covers 10/10 (second judge) and 9/10 (GPT-5.4 mini) of its
+  threats, so its post-cutoff result says little about memorisation.
+- CNCF: disclosed that the strict judge prompt mentions "the same AWS service"; incomplete-reply bounds now
+  cover swap coverage too.
+- Stale "n = 99" and the Table 4 caption removed (comp_stride is complete on 100 systems).
+- Main text rewritten for readability (bullet lists turned into paragraphs, shorter sentences); numbers unchanged.
+
+Code
+- review2_stats.py: sections 6-9 (single-list equal budget, leakage DiD with three controls, two-endpoint
+  judge noise, credit precision with Clopper-Pearson intervals); Holm-over-all column labelled.
+- missing_report.py: scans every judge directory and bounds swap coverage as well as own coverage.
+- decompose.py: a system is kept for the same-model name-only split even if another model's name-only file is
+  missing (no output changed).
+- make_tables.sh passes the pilot arguments to decompose.py explicitly; table numbers in comments and README fixed.
+- run.py bootstrap uses 4,000 resamples, like the paper; generate.py marks the residual prompt as unused.
+- Abstract gives the pooled budget (about 135 threats per system) next to "one in ten"; Appendix E counts all
+  24 validated judge-rule combinations; the worked-example figure now sits next to Section 4.3 and the pilot
+  figure under its appendix heading.
+- Future work no longer asks for a template control in the perturbation test (Appendix I already runs comp_stride).

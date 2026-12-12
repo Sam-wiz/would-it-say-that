@@ -3,8 +3,9 @@
   TM_DATASET=cncf python3 src/missing_report.py > out/missing_decisions.md
 
 Older judge files have no 'missing' field: a reference the judge did not return counts as not covered. This finds
-those references from the raw reply and bounds each row's own coverage: as scored (left-out = miss) and with every
-left-out reference counted as covered. Mean over systems, per judge and rule.
+those references from the raw reply and bounds each row's own and random-swap coverage: as scored (left-out = miss)
+and with every left-out reference counted as covered. Mean over systems, per judge and rule, for every judge
+directory present. A judge whose raw replies are not in the row format is reported as unparsed, not as incomplete.
 """
 import json
 import re
@@ -15,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from run import RUNS  # noqa: E402
 
-JIDS = ["kaggle__openai__gpt-5.4-mini-2026-03-17__r-low", "nvidia__moonshotai__kimi-k3.1-pro__nothink"]
+JIDS = sorted(p.name for p in (RUNS / "judge").iterdir() if p.is_dir())
 
 
 def returned(v):
@@ -33,7 +34,7 @@ for jid in JIDS:
         root = RUNS / "judge" / jid / mode
         if not root.exists():
             continue
-        n_j = n_inc = n_miss = 0
+        n_j = n_inc = n_miss = n_unparsed = 0
         rows = {}
         for p in sorted(root.rglob("*.json")):
             d = json.loads(p.read_text())
@@ -42,21 +43,28 @@ for jid in JIDS:
                 if not isinstance(v, dict) or "ref_cands" not in v or not v.get("n_cand"):
                     continue
                 n = len(v["ref_cands"])
+                if "missing" not in v and not returned(v):
+                    n_unparsed += 1
+                    continue
                 miss = set(v["missing"]) if "missing" in v else set(range(n)) - returned(v)
                 n_j += 1
                 if miss:
                     n_inc += 1
                     n_miss += len(miss)
-                if kind == "own":
+                if kind in ("own", "random"):
                     hit = sum(1 for c in v["ref_cands"] if c)
-                    rows.setdefault(row, []).append((hit / n, (hit + len(miss - {i for i, c in enumerate(v["ref_cands"]) if c})) / n))
-        print(f"## {jid} / {mode}\n\n{n_inc} of {n_j} judgments incomplete, {n_miss} reference decisions missing.\n")
-        changed = [(r, st.mean(a for a, _ in v), st.mean(b for _, b in v)) for r, v in rows.items()]
-        changed = [c for c in changed if c[2] > c[1]]
+                    up = (hit + len(miss - {i for i, c in enumerate(v["ref_cands"]) if c})) / n
+                    rows.setdefault((row, kind), []).append((hit / n, up))
+        if n_j == 0 and n_unparsed == 0:
+            continue
+        print(f"## {jid} / {mode}\n\n{n_inc} of {n_j} judgments incomplete, {n_miss} reference decisions missing"
+              + (f"; {n_unparsed} judgments with raw replies in another format, not checked" if n_unparsed else "") + ".\n")
+        changed = [(r, k, st.mean(a for a, _ in v), st.mean(b for _, b in v)) for (r, k), v in rows.items()]
+        changed = [c for c in changed if c[3] > c[2]]
         if changed:
-            print("| Row | own coverage as scored | if every missing decision were a match | max change |\n|---|---|---|---|")
-            for r, a, b in sorted(changed, key=lambda c: c[1] - c[2]):
-                print(f"| {r} | {a:.3f} | {b:.3f} | +{b - a:.3f} |")
+            print("| Row | list | coverage as scored | if every missing decision were a match | max change |\n|---|---|---|---|---|")
+            for r, k, a, b in sorted(changed, key=lambda c: (c[0], c[1])):
+                print(f"| {r} | {k} | {a:.3f} | {b:.3f} | +{b - a:.3f} |")
         else:
-            print("No row's own coverage changes.")
+            print("No row's own or swap coverage changes.")
         print()

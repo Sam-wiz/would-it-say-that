@@ -55,7 +55,7 @@ def row(rel):
         if a.name_only:
             own_name = covered(f"none/name_only/{model}", s)
             any_name = [covered(f"none/name_only/{x}", s) for x in NAME]
-            if own_name is None or any(x is None for x in any_name):
+            if own_name is None:  # the same-model split needs only this model's name-only output
                 continue
         n = json.loads((J / rel / f"{s}.json").read_text())["own"]["n_ref"]
         gen = set().union(*b["generic"])
@@ -64,7 +64,8 @@ def row(rel):
                   "beyond": len(m - gen - nam) / n, "base_union": len(gen | nam) / n}
         if a.name_only:
             out[s].update(name=len((m & own_name) - gen - nam) / n, rest=len(m - gen - nam - own_name) / n,
-                          rest_any=len(m - gen - nam - set().union(*any_name)) / n)
+                          rest_any=None if any(x is None for x in any_name)
+                          else len(m - gen - nam - set().union(*any_name)) / n)
     return out
 
 
@@ -81,7 +82,8 @@ if a.name_only:
         if not c:
             continue
         M = lambda k: sum(v[k] for v in c.values()) / len(c)  # noqa: E731
-        r1, r2 = boot([v["rest"] for v in c.values()]), boot([v["rest_any"] for v in c.values()])
+        r1 = boot([v["rest"] for v in c.values()])
+        r2 = boot([v["rest_any"] for v in c.values() if v["rest_any"] is not None])
         print(f"| {NICE.get(m, m)} | {len(c)} | {M('own'):.2f} | {M('generic'):.2f} | {M('naming'):.2f} | "
               f"{M('beyond'):.2f} | {M('name'):.2f} | {r1[0]:.2f} [{r1[1]:.2f}, {r1[2]:.2f}] | "
               f"{r2[0]:.2f} [{r2[1]:.2f}, {r2[2]:.2f}] |")

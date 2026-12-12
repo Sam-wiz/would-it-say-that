@@ -12,12 +12,12 @@ templates** that attach canned threats to the system's own components.
 ## Rebuild every table (no API calls)
 
 ```bash
-bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> out/*.md
+bash make_tables.sh        # ~3 minutes, Python 3.10+, standard library only -> out/*.md
 ```
 
 | Output | Paper |
 |---|---|
-| `out/acse_primary.md`, `out/acse_kimi.md`, `out/acse_gpt_direct.md` | Tables 1, 2, ablation, agent setups (per judge) |
+| `out/acse_primary.md`, `out/acse_kimi.md`, `out/acse_gpt_direct.md` | Tables 2, 3 and 5 (ablation), agent setups (per judge) |
 | `out/acse_kimi_paid.md` | Appendix: pilot with a different provider and judge |
 | `out/cncf_kimi.md`, `out/cncf_gpt_direct.md` | CNCF section |
 | `out/templates.md` | Component-template table, order test, baseline union |
@@ -30,9 +30,9 @@ bash make_tables.sh        # ~1 minute, Python 3.10+, standard library only -> o
 | `out/review_stats.md` | H3 as a paired contrast; within-rule Kendall tau |
 | `out/swap_seeds.md` | Margin over the templates under three further random derangements (Appendix: Swap-partner robustness) |
 | `out/budget_curves.md` | Coverage and specificity when each list is cut to its first k threats (six 100-system model rows and five baselines) |
-| `out/review2.md` | Equal-budget union, mined-baseline leakage, judge-and-system bootstrap, over-credit by own/swap, CNCF permutation tests (Appendix: robustness analyses after the second review) |
+| `out/review2.md` | Equal-budget comparisons (capped union and single lists cut to k), mined-baseline leakage (raw and difference in differences), judge-choice bootstrap, repeat-draw judge noise from two Kimi endpoints, over-credit and credit precision by own/swap, CNCF permutation tests (Appendix: robustness analyses) |
 | `out/fig1.md` | Figure 1 data: own vs swap on all 100 systems, both rules, both judges |
-| `out/missing_decisions.md` | Judge replies that left out reference rows, and how much counting them as matches could change coverage (Appendix: model versions) |
+| `out/missing_decisions.md` | Judge replies that left out reference rows, for every judge, and how much counting them as matches could change own and swap coverage (Appendix: model versions) |
 | `out/cdk.md` | Sonnet 5 given the CDK code as well as the diagram, vs diagram only, and what changed in the outputs (Appendix: CDK code) |
 | `out/checklist_cached.md` | Fixed checklist with one cached judgment per reference list (own = swap by construction) |
 | `out/cncf_baselines.md` | CNCF: cloud-native checklist, component-named checklist and per-component templates vs the models (both judges) |

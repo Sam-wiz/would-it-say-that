@@ -50,9 +50,9 @@ Model margin over B1 on the held-out-partner systems only:
 - Gemini 4 Carbon: +0.263 [+0.095, +0.423] (n=19); all systems +0.290 [+0.219, +0.360]
 - Gemini 4 Argon: +0.307 [+0.171, +0.440] (n=19); all systems +0.305 [+0.232, +0.375]
 
-## 3. Margin over each template with judge noise: joint bootstrap over systems and the two judges (strict)
+## 3. Margin over each template with judge choice resampled: systems and one of the two judges per system (strict)
 
-| Row | template | Kimi only | GPT-5.4 mini only | joint (system and judge resampled) |
+| Row | template | Kimi only | GPT-5.4 mini only | judge-choice (system and judge resampled) |
 |---|---|---|---|---|
 | Claude Sonnet 5 | checklist_inst | +0.239 [+0.164, +0.316] | +0.273 [+0.201, +0.346] | +0.256 [+0.182, +0.330] |
 | Claude Sonnet 5 | comp_stride | +0.223 [+0.167, +0.279] | +0.182 [+0.124, +0.240] | +0.203 [+0.144, +0.259] |
@@ -67,7 +67,7 @@ Model margin over B1 on the held-out-partner systems only:
 | Gemini 4 Argon | checklist_inst | +0.255 [+0.181, +0.332] | +0.303 [+0.233, +0.375] | +0.279 [+0.206, +0.353] |
 | Gemini 4 Argon | comp_stride | +0.239 [+0.183, +0.296] | +0.211 [+0.145, +0.277] | +0.225 [+0.162, +0.288] |
 
-Joint CIs above zero: 12 of 12.
+Judge-choice CIs above zero: 12 of 12.
 
 ## 4. Judge over-credit on human-labelled pairs, by source and own vs swap (strict, adjudicated labels)
 
@@ -86,7 +86,7 @@ Cells: pairs the judge credits / pairs humans reject (over-credit), and pairs th
 
 ### Kimi K3.1 Pro: 14 model rows x 4 baselines = 56 tests (smallest attainable exact p with 10 projects: 0.0020)
 
-| Baseline | gaps, project-weighted | gaps, threat-weighted | p < 0.05 unadjusted | Holm within baseline | Holm over all |
+| Baseline | gaps, project-weighted | gaps, threat-weighted | p < 0.05 unadjusted | Holm within baseline | Holm over all (cannot reject at n=10) |
 |---|---|---|---|---|---|
 | CN checklist | +0.58 to +0.72 | +0.53 to +0.69 | 14/14 | 0/14 | 0/14 |
 | CN inst | +0.09 to +0.23 | +0.14 to +0.31 | 1/14 | 0/14 | 0/14 |
@@ -95,10 +95,72 @@ Cells: pairs the judge credits / pairs humans reject (over-credit), and pairs th
 
 ### GPT-5.4 mini (direct): 14 model rows x 4 baselines = 56 tests (smallest attainable exact p with 10 projects: 0.0020)
 
-| Baseline | gaps, project-weighted | gaps, threat-weighted | p < 0.05 unadjusted | Holm within baseline | Holm over all |
+| Baseline | gaps, project-weighted | gaps, threat-weighted | p < 0.05 unadjusted | Holm within baseline | Holm over all (cannot reject at n=10) |
 |---|---|---|---|---|---|
 | CN checklist | +0.42 to +0.61 | +0.31 to +0.66 | 14/14 | 5/14 | 0/14 |
 | CN inst | +0.07 to +0.26 | -0.09 to +0.26 | 8/14 | 0/14 | 0/14 |
 | CN stride | +0.23 to +0.42 | +0.18 to +0.54 | 14/14 | 14/14 | 0/14 |
 | AWS checklist | +0.42 to +0.61 | +0.31 to +0.66 | 13/14 | 1/14 | 0/14 |
+
+## 6. Equal budget against single lists: every row cut to its first k threats (100 systems, strict)
+
+Cut after judging (the judge saw the full list), so this approximates scoring a k-item list.
+
+### Kimi K3.1 Pro: single baselines judged on all 100 systems: checklist_inst, comp_stride, B1, B3
+
+| k | best single baseline (spec) | B3 spec | model specs | margin over B3, range of 6 models (CIs above 0) | margin over best single (CIs above 0) |
+|---|---|---|---|---|---|
+| 5 | B3 (+0.19) | +0.19 | +0.21 to +0.33 | +0.02 to +0.14 (5/6) | +0.02 to +0.14 (5/6) |
+| 10 | B3 (+0.30) | +0.30 | +0.35 to +0.47 | +0.05 to +0.17 (5/6) | +0.05 to +0.17 (5/6) |
+| 15 | B3 (+0.37) | +0.37 | +0.47 to +0.56 | +0.10 to +0.19 (6/6) | +0.10 to +0.19 (6/6) |
+| 20 | B3 (+0.41) | +0.41 | +0.52 to +0.58 | +0.11 to +0.17 (6/6) | +0.11 to +0.17 (6/6) |
+
+### GPT-5.4 mini (direct): single baselines judged on all 100 systems: checklist_inst, comp_stride
+
+| k | best single baseline (spec) | B3 spec | model specs | margin over B3, range of 6 models (CIs above 0) | margin over best single (CIs above 0) |
+|---|---|---|---|---|---|
+| 5 | comp_stride (+0.12) | not judged | +0.17 to +0.28 | not judged | +0.05 to +0.16 (6/6) |
+| 10 | comp_stride (+0.21) | not judged | +0.27 to +0.41 | not judged | +0.06 to +0.21 (6/6) |
+| 15 | comp_stride (+0.26) | not judged | +0.36 to +0.49 | not judged | +0.10 to +0.23 (6/6) |
+| 20 | comp_stride (+0.30) | not judged | +0.41 to +0.51 | not judged | +0.11 to +0.21 (6/6) |
+
+## 7. Mined-baseline leakage as a difference in differences (Kimi, strict, 100 systems)
+
+(row minus control) on the 81 systems whose random partner is in a training fold, minus the same on the 19 whose partner is held out. Leakage would let the row copy the partner's threats, raise its swap coverage and lower its specificity, so it would make this negative. Three controls that cannot leak: comp_stride, B3, and the mean of the six model rows.
+
+| Row | DiD vs comp_stride [95% CI] | DiD vs B3 [95% CI] | DiD vs 6-model mean [95% CI] |
+|---|---|---|---|
+| B1 | -0.130 [-0.242, -0.013] | -0.125 [-0.254, +0.009] | -0.026 [-0.162, +0.113] |
+| B2 nn1 | -0.162 [-0.313, +0.010] | -0.158 [-0.323, +0.023] | -0.058 [-0.184, +0.069] |
+| B2 nn2 | -0.091 [-0.245, +0.088] | -0.086 [-0.258, +0.103] | +0.014 [-0.138, +0.166] |
+| B2 nn3 | -0.112 [-0.253, +0.044] | -0.107 [-0.273, +0.064] | -0.007 [-0.135, +0.121] |
+| comp_stride | — | +0.005 [-0.086, +0.099] | +0.104 [-0.011, +0.216] |
+| B3 | -0.005 [-0.099, +0.086] | — | +0.100 [-0.026, +0.221] |
+
+For reference, the 6-model mean specificity is +0.563 on held-out-partner systems and +0.566 on the others.
+
+## 8. Repeat-draw judge noise: Kimi K3.1 Pro through two endpoints (pilot rows, strict)
+
+70 (row, system) outputs scored by both endpoints over 5 rows.
+
+- Per-output specificity difference (paid minus NVIDIA): mean +0.000, SD 0.137; own coverage difference: mean -0.018, SD 0.074.
+- Row-mean specificity difference over rows with at least 10 shared systems (3 rows): -0.049 to +0.062.
+- For scale: SD of per-output specificity across outputs under one endpoint is 0.423; the endpoint difference adds about 0.097 of noise per single draw (SD of difference / sqrt 2).
+
+Model minus fixed checklist (pilot single rows), resampling systems and, per system, one of the two endpoints:
+
+| Row | paid endpoint | NVIDIA endpoint | endpoint resampled |
+|---|---|---|---|
+| GLM-5.3 (n=20) | +0.668 [+0.487, +0.828] | +0.608 [+0.414, +0.787] | +0.638 [+0.463, +0.812] |
+
+## 9. Precision of judge credits on human-labelled pairs: P(humans reject | judge credits), Clopper-Pearson 95%
+
+| Judge | source | own | swap (random + nearest) |
+|---|---|---|---|
+| primary GPT-5.4 mini | model | 7/19 [0.16, 0.62] | 14/24 [0.37, 0.78] |
+| primary GPT-5.4 mini | template | 0/0 | 0/0 |
+| Kimi K3.1 Pro | model | 4/12 [0.10, 0.65] | 5/11 [0.17, 0.77] |
+| Kimi K3.1 Pro | template | 3/6 [0.12, 0.88] | 0/3 [0.00, 0.71] |
+| direct-API GPT-5.4 mini | model | 2/9 [0.03, 0.60] | 6/9 [0.30, 0.93] |
+| direct-API GPT-5.4 mini | template | 6/9 [0.30, 0.93] | 1/4 [0.01, 0.81] |
 

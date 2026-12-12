@@ -158,7 +158,10 @@ BASELINE_ROWS = ["none/generic/fixed", "diagram/template/checklist_inst", "diagr
 
 
 def baseline_threats(system: str) -> list[dict]:
-    """Own-system outputs of the Exp 1 baselines, de-duplicated by name (Exp 2 residual prompt)."""
+    """Own-system outputs of the Exp 1 baselines, de-duplicated by name (Exp 2 residual prompt).
+
+    Not used for any result in the paper: the residual prompt was run only in the sprint report, and this name-only
+    de-duplication drops every checklist_inst item there (see the sprint ERRATA)."""
     root, seen, out = os.path.dirname(os.path.dirname(os.path.abspath(__file__))), set(), []
     for rel in BASELINE_ROWS:
         p = os.path.join(root, "runs", "gen", rel, f"{system}.json")

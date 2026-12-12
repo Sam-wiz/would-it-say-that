@@ -9,7 +9,7 @@ K=nvidia__moonshotai__kimi-k3.1-pro__nothink         # second judge
 G=kaggle__openai__gpt-5.4-mini-2026-03-17__r-low     # GPT-5.4 mini, direct API
 KP=moonshotai__Kimi-K3.1-Pro__nothink               # second judge, paid endpoint (pilot appendix)
 
-echo "ACSE-Eval tables (Tables 1-2, 4-5, appendix setups) per judge"
+echo "ACSE-Eval tables (Tables 2, 3 and 5, appendix setups) per judge"
 python3 src/tables.py --jid $P  --out out/acse_primary.md
 python3 src/tables.py --jid $K  --out out/acse_kimi.md
 python3 src/tables.py --jid $G  --out out/acse_gpt_direct.md
@@ -17,13 +17,13 @@ python3 src/tables.py --jid $KP --out out/acse_kimi_paid.md
 echo "CNCF tables"
 TM_DATASET=cncf python3 src/tables.py --jid $K --out out/cncf_kimi.md
 TM_DATASET=cncf python3 src/tables.py --jid $G --out out/cncf_gpt_direct.md
-echo "Component templates, order test, baseline union (Section 4.3, Table 3)"
+echo "Component templates, order test, baseline union (Section 4.3, Table 4)"
 python3 src/templates_report.py > out/templates.md
-echo "Coverage decomposition and name-only split"
+echo "Coverage decomposition and name-only split (20 pilot systems, shared-wrapper rows)"
 for j in $K $G; do
   for m in strict_v2 lenient; do
-    echo "## $j $m"; python3 src/decompose.py --jid $j --mode $m
-    echo; python3 src/decompose.py --jid $j --mode $m --name-only; echo
+    echo "## $j $m"; python3 src/decompose.py --jid $j --mode $m --n 20 --rows droid
+    echo; python3 src/decompose.py --jid $j --mode $m --n 20 --rows droid --name-only; echo
   done
 done > out/decompose.md
 echo "Judge validation and agreement"
